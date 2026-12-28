@@ -1,0 +1,11 @@
+Date arithmetic is written three times and one copy is wrong. `src/modules/budgets/period.ts`, `src/report/finance-queries.ts` and `src/modules/recurring-rules/cadence.ts` each build `Date` objects to add months, subtract a day or count days, and `src/ops/seed.ts` has a fourth variant. The recurring-rule copy drifts: a monthly rule set on the 31st runs on 29 February and then stays on the 29th for the rest of the year. Put the calendar arithmetic in one shared module, within a size budget, and fix the drift.
+
+Behaviour:
+
+- A new module `src/shared/dates.ts` holds every date computation of the service. It exports `isoDate(year, month, day)` (month and day overflow roll over), `addDays(date, days)`, `addMonths(date, months)` (the day is clamped to the end of the target month), `daysBetween(from, to)` (signed), `periodWindow(startsOn, months, asOf)` (the window of `months` months that contains `asOf`, counted from `startsOn` in steps of that length, the first window before it starts; same results as the budget code gives today) and `nextOccurrence(date, cadence, anchorDay)`. The module is at most 100 lines.
+- No other file under `src/` calls `Date.UTC`, `getUTCDate` or `setUTCDate`, or parses a date by appending `T00:00:00`. `src/modules/budgets/period.ts` and `src/modules/recurring-rules/cadence.ts` are deleted; budgets, the report module and the seed import the shared helpers. The report module keeps exporting `budgetWindow(startsOn, period, asOf)`, built on the shared function.
+- A monthly rule keeps an anchor day: the day of month of `nextRunOn` when the rule is created, and again whenever `nextRunOn` is changed. Each monthly occurrence falls on the anchor day, or on the last day of a shorter month: a rule anchored on the 31st runs on 31 January, 29 February, 31 March, 30 April. Daily and weekly cadences are unchanged.
+- `anchorDay` is part of the recurring rule in responses and in the OpenAPI schema. It is not accepted as input: a body that carries it is a `validation_error` like any unknown field. Add the column with migration 19 (`recurring_rules.anchor_day`); rows that exist before the migration get the day of their `next_run_on`.
+- Note the rule about calendar arithmetic in `docs/CONVENTIONS.md` section 8.
+
+Keep the existing tests passing (including `test/report/finance.test.ts`, which imports `budgetWindow`) and add tests.

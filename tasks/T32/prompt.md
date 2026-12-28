@@ -1,0 +1,11 @@
+Webhook dispatch is not safe when two dispatchers run at once, and it gives up after one attempt. The scheduler enqueues `webhooks.dispatch` on a timer while operators also call `POST /webhooks/dispatch`; when the two overlap, both read the same unpublished events and every subscriber receives each event twice. A delivery that fails is never retried, and the event is marked published even though nobody received it. Make dispatch exactly-once per webhook and event, with retries.
+
+Behaviour:
+
+- A `(webhook, event)` pair is delivered at most once, however many dispatchers run at the same time. Each dispatcher claims the pair before it sends: a delivery row is created once per pair, enforced by a unique index on `webhook_deliveries (webhook_id, event_id)`, and only the dispatcher that created the row sends the request. Add the index with a new migration (the next version) that also lets `status` hold the new value `dead`.
+- A delivery that fails (a non-2xx reply or a transport error) keeps its row with status `failed` and is retried on later dispatch runs, one attempt per run, until it is delivered or until it has failed `5` times. The fifth failure sets its status to `dead`. `attempts` counts every attempt, and the webhook's `failureCount` counts every failed attempt, as today. A webhook that is not active is not retried. Two dispatchers never retry the same delivery twice.
+- An event is marked published only when none of its deliveries is `pending` or `failed`: a `failed` delivery holds the event for retry, a `dead` one does not. An event with no active subscriber is published at once. A webhook that already has the event does not receive it again while another webhook's delivery is retried.
+- A delivery that succeeds after failures has status `delivered`, `attempts` equal to the number of attempts made and `deliveredAt` the time of the success. The dispatch result keeps its shape `{ events, deliveries, delivered, failed }`, where `deliveries` counts the attempts of the run and `failed` includes attempts that made a delivery dead.
+- `POST /webhooks/:id/ping` keeps working as it does today.
+
+One existing test expects an event to be published after its only delivery failed; update it. Keep the rest passing and add tests, including one with two dispatchers running at the same time.

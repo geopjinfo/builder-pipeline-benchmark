@@ -1,0 +1,235 @@
+diff --git a/src/jobs/queue.ts b/src/jobs/queue.ts
+index a9becaf..5b13f21 100644
+--- a/src/jobs/queue.ts
++++ b/src/jobs/queue.ts
+@@ -53,6 +53,7 @@ export class JobQueue {
+   private readonly pollIntervalMs: number;
+   private readonly handlers = new Map<string, Registration>();
+   private readonly inFlight = new Set<Promise<void>>();
++  private readonly invocations = new Map<string, Promise<void>>();
+   private running = false;
+   private loop: Promise<void> | undefined;
+ 
+@@ -225,14 +226,22 @@ export class JobQueue {
+   }
+ 
+   private async process(job: Job): Promise<void> {
++    // A previous attempt of this job may still be running after its timeout; do not overlap with it.
++    const previous = this.invocations.get(job.id);
++    if (previous) {
++      await previous;
++    }
++
+     const registration = this.handlers.get(job.type);
+     const startedAt = this.clock.now();
+     const attempt = job.attempts + 1;
++    const controller = new AbortController();
+     const context: JobContext = {
+       jobId: job.id,
+       attempt,
+       maxAttempts: job.maxAttempts,
+       enqueuedAt: job.createdAt,
++      signal: controller.signal,
+     };
+ 
+     this.metrics.recordStart(job.type);
+@@ -243,9 +252,22 @@ export class JobQueue {
+       return;
+     }
+ 
++    const execution = Promise.resolve().then(() => registration.handler(job.payload, context));
++    const invocation: Promise<void> = execution.then(
++      () => undefined,
++      () => undefined,
++    );
++    this.invocations.set(job.id, invocation);
++    void invocation.then(() => {
++      if (this.invocations.get(job.id) === invocation) {
++        this.invocations.delete(job.id);
++      }
++    });
++
++    // The attempt is settled exactly once, by whichever comes first: the handler or the timeout.
++    // A handler that settles after the timeout fired is ignored here; its signal tells it to stop.
+     try {
+-      const execution = Promise.resolve().then(() => registration.handler(job.payload, context));
+-      await withTimeout(execution, job.timeoutMs, job.id);
++      await withTimeout(execution, job.timeoutMs, job.id, (error) => controller.abort(error));
+       await this.succeed(job, attempt, startedAt);
+     } catch (error) {
+       await this.fail(job, attempt, error, startedAt);
+diff --git a/src/jobs/timeout.ts b/src/jobs/timeout.ts
+index 00f5f6a..4d88536 100644
+--- a/src/jobs/timeout.ts
++++ b/src/jobs/timeout.ts
+@@ -1,12 +1,21 @@
+ import { JobTimeoutError } from './types.js';
+ 
+-export function withTimeout<T>(promise: Promise<T>, timeoutMs: number, jobId: string): Promise<T> {
++export function withTimeout<T>(
++  promise: Promise<T>,
++  timeoutMs: number,
++  jobId: string,
++  onTimeout?: (error: JobTimeoutError) => void,
++): Promise<T> {
+   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+     return promise;
+   }
+   let timer: NodeJS.Timeout | undefined;
+   const timeout = new Promise<never>((_resolve, reject) => {
+-    timer = setTimeout(() => reject(new JobTimeoutError(jobId, timeoutMs)), timeoutMs);
++    timer = setTimeout(() => {
++      const error = new JobTimeoutError(jobId, timeoutMs);
++      onTimeout?.(error);
++      reject(error);
++    }, timeoutMs);
+     timer.unref();
+   });
+   return Promise.race([promise, timeout]).finally(() => {
+diff --git a/src/jobs/types.ts b/src/jobs/types.ts
+index 2fd7eb7..89b5dd2 100644
+--- a/src/jobs/types.ts
++++ b/src/jobs/types.ts
+@@ -23,6 +23,8 @@ export interface JobContext {
+   attempt: number;
+   maxAttempts: number;
+   enqueuedAt: string;
++  /** Aborted with a JobTimeoutError as reason when the attempt times out. */
++  signal: AbortSignal;
+ }
+ 
+ export type JobHandler<P extends JobPayload = JobPayload, R = unknown> = (
+diff --git a/test/jobs/queue.test.ts b/test/jobs/queue.test.ts
+index f222a63..613e58a 100644
+--- a/test/jobs/queue.test.ts
++++ b/test/jobs/queue.test.ts
+@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
+ import { describe, it } from 'node:test';
+ import { JobQueue, type JobQueueOptions } from '../../src/jobs/queue.js';
+ import { MemoryJobStore } from '../../src/jobs/store/memory.js';
+-import { JobTimeoutError } from '../../src/jobs/types.js';
++import { JobTimeoutError, type JobContext } from '../../src/jobs/types.js';
+ import { createManualClock } from '../../src/shared/clock.js';
+ 
+ function makeQueue(overrides: JobQueueOptions = {}, useSystemClock = false) {
+@@ -46,7 +46,10 @@ describe('JobQueue', () => {
+     });
+     const { job } = await queue.enqueue('ctx', {}, { maxAttempts: 5 });
+     await queue.drain();
+-    assert.deepEqual(context, { jobId: job.id, attempt: 1, maxAttempts: 5, enqueuedAt: job.createdAt });
++    const { signal, ...rest } = context as JobContext;
++    assert.ok(signal instanceof AbortSignal);
++    assert.equal(signal.aborted, false);
++    assert.deepEqual(rest, { jobId: job.id, attempt: 1, maxAttempts: 5, enqueuedAt: job.createdAt });
+   });
+ 
+   it('deduplicates by idempotency key', async () => {
+@@ -145,6 +148,108 @@ describe('JobQueue', () => {
+     await wait(80);
+   });
+ 
++  it('aborts the context signal on timeout so side effects happen once', async () => {
++    const { queue } = makeQueue();
++    const notifications: number[] = [];
++    const reasons: unknown[] = [];
++    queue.register('notify', async (_payload, ctx) => {
++      if (ctx.attempt === 1) {
++        await wait(30);
++      }
++      // Optional chaining only so that this test can run against the unfixed queue, where there is no signal.
++      if (ctx.signal?.aborted) {
++        reasons.push(ctx.signal.reason);
++        return;
++      }
++      notifications.push(ctx.attempt);
++    });
++    const { job } = await queue.enqueue('notify', {}, { timeoutMs: 10, maxAttempts: 2 });
++    await queue.drain();
++    await wait(50);
++
++    assert.deepEqual(notifications, [2]);
++    assert.equal(reasons.length, 1);
++    assert.ok(reasons[0] instanceof JobTimeoutError);
++    assert.equal((reasons[0] as JobTimeoutError).timeoutMs, 10);
++    const stored = await queue.getJob(job.id);
++    assert.equal(stored?.status, 'succeeded');
++    assert.equal(stored?.attempts, 2);
++    assert.equal(queue.metrics.get('timedOut'), 1);
++    assert.equal(queue.metrics.get('retried'), 1);
++  });
++
++  it('fires the abort event on the signal when the attempt times out', async () => {
++    const { queue } = makeQueue();
++    let aborted = false;
++    queue.register('listen', async (_payload, ctx) => {
++      if (ctx.attempt > 1) return;
++      await new Promise<void>((resolve) => {
++        ctx.signal.addEventListener('abort', () => {
++          aborted = true;
++          resolve();
++        });
++      });
++    });
++    await queue.enqueue('listen', {}, { timeoutMs: 10, maxAttempts: 2 });
++    const keepAlive = wait(50); // the timeout timer is unref'd, so keep the event loop alive
++    await queue.drain();
++    await keepAlive;
++    assert.equal(aborted, true);
++  });
++
++  it('ignores a handler that settles after its attempt timed out', async () => {
++    const { queue } = makeQueue();
++    queue.register('late', async (_payload, ctx) => {
++      if (ctx.attempt === 1) {
++        await wait(30);
++        throw new Error('late failure');
++      }
++    });
++    const { job } = await queue.enqueue('late', {}, { timeoutMs: 10, maxAttempts: 2 });
++    await queue.drain();
++    await wait(50);
++
++    const stored = await queue.getJob(job.id);
++    assert.equal(stored?.status, 'succeeded');
++    assert.equal(stored?.attempts, 2);
++    assert.equal(stored?.lastError, null);
++    assert.equal(queue.metrics.get('succeeded'), 1);
++    assert.equal(queue.metrics.get('failed'), 1);
++    assert.equal(queue.metrics.get('retried'), 1);
++    assert.equal(queue.metrics.get('timedOut'), 1);
++
++    const { queue: dead } = makeQueue();
++    dead.register('late-ok', async () => {
++      await wait(30);
++      return 'done';
++    });
++    const { job: deadJob } = await dead.enqueue('late-ok', {}, { timeoutMs: 10, maxAttempts: 1 });
++    await dead.drain();
++    await wait(50);
++    const deadStored = await dead.getJob(deadJob.id);
++    assert.equal(deadStored?.status, 'dead');
++    assert.equal(deadStored?.attempts, 1);
++    assert.match(deadStored?.lastError ?? '', /timed out/);
++    assert.equal(dead.metrics.get('succeeded'), 0);
++    assert.equal(dead.metrics.get('dead'), 1);
++  });
++
++  it('does not start the retry while the timed-out invocation is still running', async () => {
++    const { queue } = makeQueue();
++    const events: string[] = [];
++    queue.register('overlap', async (_payload, ctx) => {
++      events.push(`start ${ctx.attempt}`);
++      if (ctx.attempt === 1) {
++        await wait(30);
++      }
++      events.push(`end ${ctx.attempt}`);
++    });
++    const { job } = await queue.enqueue('overlap', {}, { timeoutMs: 10, maxAttempts: 2 });
++    await queue.drain();
++    assert.deepEqual(events, ['start 1', 'end 1', 'start 2', 'end 2']);
++    assert.equal((await queue.getJob(job.id))?.attempts, 2);
++  });
++
+   it('uses the per-type handler options as defaults', async () => {
+     const { queue } = makeQueue({ maxAttempts: 3, timeoutMs: 1000 });
+     queue.register('custom', async () => {}, { maxAttempts: 7, timeoutMs: 50 });

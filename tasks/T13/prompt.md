@@ -1,0 +1,17 @@
+`src/jobs/queue.ts` is about 320 lines. It holds the `JobQueue` class with enqueue, polling, the whole attempt lifecycle (start, success, failure, timeout, retry scheduling, dead-lettering) and the metrics bookkeeping for each attempt. Move the attempt lifecycle into a new module `src/jobs/attempt.ts` without changing behaviour.
+
+`src/jobs/attempt.ts` exports these named functions and types:
+
+- `interface AttemptDeps { store: JobStore; metrics: JobMetrics; logger: Logger; clock: Clock; backoff: BackoffOptions }`: what the lifecycle needs from the queue.
+- `type AttemptOutcome = { status: 'succeeded' } | { status: 'failed'; error: unknown }`.
+- `startAttempt(job, deps)` returns `{ attempt, startedAt, context }`: the attempt number (`job.attempts + 1`), the clock time at the start (`startedAt` is the `Date` returned by `clock.now()`, not an ISO string) and the `JobContext` for the handler. It records the start in the metrics and writes the "job started" debug log.
+- `runAttempt(job, handler, context)` returns a `Promise<AttemptOutcome>`. It runs the handler with the job payload and the context under the job's `timeoutMs` (through `withTimeout`). A handler that resolves gives `{ status: 'succeeded' }`. A handler that throws or times out gives `{ status: 'failed', error }` with the thrown error (a `JobTimeoutError` on timeout). When `handler` is `undefined` the outcome is failed with an `UnknownJobTypeError` for the job type, and nothing runs.
+- `finishAttempt(job, attempt, outcome, startedAt, deps)` applies the outcome. On success it stores the job as `succeeded` with the attempt count, a null `lastError`, and `updatedAt`/`finishedAt` set to the current clock time, records the success and its duration in the metrics and writes the "job succeeded" info log. On failure it records the failure and its duration in the metrics, increments `timedOut` for a `JobTimeoutError`, then calls `markDead` when the attempt reached `job.maxAttempts` or the error is an `UnknownJobTypeError`, and `scheduleRetry` otherwise.
+- `scheduleRetry(job, attempt, error, now, deps)` stores the job as `pending` with the attempt count, `lastError` set to the error message, `runAt` set to `now` plus the backoff delay for that attempt (`backoffDelay`), `updatedAt` set to `now` and `finishedAt` null, increments the `retried` counter and writes the "job failed, retry scheduled" warning.
+- `markDead(job, attempt, error, now, deps)` stores the job as `dead` with the attempt count, `lastError` set to the error message, `updatedAt` and `finishedAt` set to `now`, increments the `dead` counter and writes the "job moved to dead letters" warning.
+
+In `scheduleRetry` and `markDead`, `now` is a `Date` from `clock.now()`, and `error` is `unknown` (whatever the handler threw, or a plain string); `lastError` is its message, computed with `errorMessage` as the queue does today.
+
+`src/jobs/queue.ts` keeps the public `JobQueue` class and `createJobQueue`, with `enqueue`, `drain`, `processOne`, `start`/`stop`, the handler registry, the store and the metrics wiring. Its private `process` method calls the three lifecycle steps from `attempt.ts`. It must be under 250 lines.
+
+Every public export of `src/jobs/index.ts` stays unchanged; do not add the new module to it. Every stored job, metric, log line and return value stays byte-for-byte identical. The existing tests must pass unchanged. No new dependencies.

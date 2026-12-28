@@ -1,0 +1,288 @@
+diff --git a/src/jobs/attempt.ts b/src/jobs/attempt.ts
+new file mode 100644
+index 0000000..e1ad3ac
+--- /dev/null
++++ b/src/jobs/attempt.ts
+@@ -0,0 +1,124 @@
++import type { Clock } from '../shared/clock.js';
++import { errorMessage } from '../shared/errors.js';
++import type { Logger } from '../shared/logger.js';
++import { backoffDelay, type BackoffOptions } from './backoff.js';
++import type { JobMetrics } from './metrics.js';
++import { withTimeout } from './timeout.js';
++import { JobTimeoutError, UnknownJobTypeError, type Job, type JobContext, type JobHandler, type JobStore } from './types.js';
++
++export interface AttemptDeps {
++  store: JobStore;
++  metrics: JobMetrics;
++  logger: Logger;
++  clock: Clock;
++  backoff: BackoffOptions;
++}
++
++export interface StartedAttempt {
++  attempt: number;
++  startedAt: Date;
++  context: JobContext;
++}
++
++export type AttemptOutcome = { status: 'succeeded' } | { status: 'failed'; error: unknown };
++
++export function startAttempt(job: Job, deps: AttemptDeps): StartedAttempt {
++  const startedAt = deps.clock.now();
++  const attempt = job.attempts + 1;
++  const context: JobContext = {
++    jobId: job.id,
++    attempt,
++    maxAttempts: job.maxAttempts,
++    enqueuedAt: job.createdAt,
++  };
++  deps.metrics.recordStart(job.type);
++  deps.logger.debug('job started', { jobId: job.id, type: job.type, attempt });
++  return { attempt, startedAt, context };
++}
++
++export async function runAttempt(job: Job, handler: JobHandler | undefined, context: JobContext): Promise<AttemptOutcome> {
++  if (!handler) {
++    return { status: 'failed', error: new UnknownJobTypeError(job.type) };
++  }
++  try {
++    const execution = Promise.resolve().then(() => handler(job.payload, context));
++    await withTimeout(execution, job.timeoutMs, job.id);
++    return { status: 'succeeded' };
++  } catch (error) {
++    return { status: 'failed', error };
++  }
++}
++
++export async function finishAttempt(
++  job: Job,
++  attempt: number,
++  outcome: AttemptOutcome,
++  startedAt: Date,
++  deps: AttemptDeps,
++): Promise<void> {
++  const now = deps.clock.now();
++  const durationMs = now.getTime() - startedAt.getTime();
++
++  if (outcome.status === 'succeeded') {
++    await deps.store.update({
++      ...job,
++      status: 'succeeded',
++      attempts: attempt,
++      lastError: null,
++      updatedAt: now.toISOString(),
++      finishedAt: now.toISOString(),
++    });
++    deps.metrics.recordSuccess(job.type, durationMs);
++    deps.logger.info('job succeeded', { jobId: job.id, type: job.type, attempt, durationMs });
++    return;
++  }
++
++  deps.metrics.recordFailure(job.type, durationMs);
++  if (outcome.error instanceof JobTimeoutError) {
++    deps.metrics.increment('timedOut');
++  }
++
++  const exhausted = attempt >= job.maxAttempts || outcome.error instanceof UnknownJobTypeError;
++  if (exhausted) {
++    await markDead(job, attempt, outcome.error, now, deps);
++  } else {
++    await scheduleRetry(job, attempt, outcome.error, now, deps);
++  }
++}
++
++export async function scheduleRetry(job: Job, attempt: number, error: unknown, now: Date, deps: AttemptDeps): Promise<void> {
++  const message = errorMessage(error);
++  const delayMs = backoffDelay(attempt, deps.backoff);
++  const runAt = new Date(now.getTime() + delayMs);
++  await deps.store.update({
++    ...job,
++    status: 'pending',
++    attempts: attempt,
++    lastError: message,
++    runAt: runAt.toISOString(),
++    updatedAt: now.toISOString(),
++    finishedAt: null,
++  });
++  deps.metrics.increment('retried');
++  deps.logger.warn('job failed, retry scheduled', {
++    jobId: job.id,
++    type: job.type,
++    attempt,
++    error: message,
++    runAt: runAt.toISOString(),
++  });
++}
++
++export async function markDead(job: Job, attempt: number, error: unknown, now: Date, deps: AttemptDeps): Promise<void> {
++  const message = errorMessage(error);
++  await deps.store.update({
++    ...job,
++    status: 'dead',
++    attempts: attempt,
++    lastError: message,
++    updatedAt: now.toISOString(),
++    finishedAt: now.toISOString(),
++  });
++  deps.metrics.increment('dead');
++  deps.logger.warn('job moved to dead letters', { jobId: job.id, type: job.type, attempt, error: message });
++}
+diff --git a/src/jobs/queue.ts b/src/jobs/queue.ts
+index a9becaf..0509f1c 100644
+--- a/src/jobs/queue.ts
++++ b/src/jobs/queue.ts
+@@ -1,23 +1,19 @@
+ import { randomUUID } from 'node:crypto';
+ import { systemClock, type Clock } from '../shared/clock.js';
+-import { errorMessage } from '../shared/errors.js';
+ import { silentLogger, type Logger } from '../shared/logger.js';
+-import { backoffDelay, defaultBackoff, validateBackoff, type BackoffOptions } from './backoff.js';
++import { finishAttempt, runAttempt, startAttempt, type AttemptDeps } from './attempt.js';
++import { defaultBackoff, validateBackoff, type BackoffOptions } from './backoff.js';
+ import { JobMetrics } from './metrics.js';
+ import { MemoryJobStore } from './store/memory.js';
+-import { withTimeout } from './timeout.js';
+-import {
+-  JobTimeoutError,
+-  UnknownJobTypeError,
+-  type EnqueueOptions,
+-  type EnqueueResult,
+-  type HandlerOptions,
+-  type Job,
+-  type JobContext,
+-  type JobHandler,
+-  type JobPayload,
+-  type JobStore,
+-  type StatusCounts,
++import type {
++  EnqueueOptions,
++  EnqueueResult,
++  HandlerOptions,
++  Job,
++  JobHandler,
++  JobPayload,
++  JobStore,
++  StatusCounts,
+ } from './types.js';
+ 
+ export interface JobQueueOptions {
+@@ -52,6 +48,7 @@ export class JobQueue {
+   private readonly concurrency: number;
+   private readonly pollIntervalMs: number;
+   private readonly handlers = new Map<string, Registration>();
++  private readonly deps: AttemptDeps;
+   private readonly inFlight = new Set<Promise<void>>();
+   private running = false;
+   private loop: Promise<void> | undefined;
+@@ -66,6 +63,13 @@ export class JobQueue {
+     validateBackoff(this.backoff);
+     this.concurrency = Math.max(1, options.concurrency ?? 1);
+     this.pollIntervalMs = Math.max(1, options.pollIntervalMs ?? 250);
++    this.deps = {
++      store: this.store,
++      metrics: this.metrics,
++      logger: this.logger,
++      clock: this.clock,
++      backoff: this.backoff,
++    };
+   }
+ 
+   register<P extends JobPayload>(type: string, handler: JobHandler<P>, options: HandlerOptions = {}): void {
+@@ -226,93 +230,9 @@ export class JobQueue {
+ 
+   private async process(job: Job): Promise<void> {
+     const registration = this.handlers.get(job.type);
+-    const startedAt = this.clock.now();
+-    const attempt = job.attempts + 1;
+-    const context: JobContext = {
+-      jobId: job.id,
+-      attempt,
+-      maxAttempts: job.maxAttempts,
+-      enqueuedAt: job.createdAt,
+-    };
+-
+-    this.metrics.recordStart(job.type);
+-    this.logger.debug('job started', { jobId: job.id, type: job.type, attempt });
+-
+-    if (!registration) {
+-      await this.fail(job, attempt, new UnknownJobTypeError(job.type), startedAt);
+-      return;
+-    }
+-
+-    try {
+-      const execution = Promise.resolve().then(() => registration.handler(job.payload, context));
+-      await withTimeout(execution, job.timeoutMs, job.id);
+-      await this.succeed(job, attempt, startedAt);
+-    } catch (error) {
+-      await this.fail(job, attempt, error, startedAt);
+-    }
+-  }
+-
+-  private async succeed(job: Job, attempt: number, startedAt: Date): Promise<void> {
+-    const now = this.clock.now();
+-    const durationMs = now.getTime() - startedAt.getTime();
+-    await this.store.update({
+-      ...job,
+-      status: 'succeeded',
+-      attempts: attempt,
+-      lastError: null,
+-      updatedAt: now.toISOString(),
+-      finishedAt: now.toISOString(),
+-    });
+-    this.metrics.recordSuccess(job.type, durationMs);
+-    this.logger.info('job succeeded', { jobId: job.id, type: job.type, attempt, durationMs });
+-  }
+-
+-  private async fail(job: Job, attempt: number, error: unknown, startedAt: Date): Promise<void> {
+-    const now = this.clock.now();
+-    const durationMs = now.getTime() - startedAt.getTime();
+-    const message = errorMessage(error);
+-    const timedOut = error instanceof JobTimeoutError;
+-    const unknownType = error instanceof UnknownJobTypeError;
+-
+-    this.metrics.recordFailure(job.type, durationMs);
+-    if (timedOut) {
+-      this.metrics.increment('timedOut');
+-    }
+-
+-    const exhausted = attempt >= job.maxAttempts || unknownType;
+-    if (exhausted) {
+-      await this.store.update({
+-        ...job,
+-        status: 'dead',
+-        attempts: attempt,
+-        lastError: message,
+-        updatedAt: now.toISOString(),
+-        finishedAt: now.toISOString(),
+-      });
+-      this.metrics.increment('dead');
+-      this.logger.warn('job moved to dead letters', { jobId: job.id, type: job.type, attempt, error: message });
+-      return;
+-    }
+-
+-    const delayMs = backoffDelay(attempt, this.backoff);
+-    const runAt = new Date(now.getTime() + delayMs);
+-    await this.store.update({
+-      ...job,
+-      status: 'pending',
+-      attempts: attempt,
+-      lastError: message,
+-      runAt: runAt.toISOString(),
+-      updatedAt: now.toISOString(),
+-      finishedAt: null,
+-    });
+-    this.metrics.increment('retried');
+-    this.logger.warn('job failed, retry scheduled', {
+-      jobId: job.id,
+-      type: job.type,
+-      attempt,
+-      error: message,
+-      runAt: runAt.toISOString(),
+-    });
++    const { attempt, startedAt, context } = startAttempt(job, this.deps);
++    const outcome = await runAttempt(job, registration?.handler, context);
++    await finishAttempt(job, attempt, outcome, startedAt, this.deps);
+   }
+ }
+ 

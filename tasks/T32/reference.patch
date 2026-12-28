@@ -1,0 +1,257 @@
+diff --git a/src/core/events.ts b/src/core/events.ts
+index 6ca9aa6..c105354 100644
+--- a/src/core/events.ts
++++ b/src/core/events.ts
+@@ -77,6 +77,11 @@ export class EventOutbox {
+     ).map(toEvent);
+   }
+ 
++  find(id: string): DomainEvent | undefined {
++    const row = queryOne<EventRow>(this.db, `SELECT ${columns} FROM domain_events WHERE id = ?`, [id]);
++    return row ? toEvent(row) : undefined;
++  }
++
+   markPublished(id: string): void {
+     execute(this.db, 'UPDATE domain_events SET published_at = ? WHERE id = ? AND published_at IS NULL', [
+       this.clock.now().toISOString(),
+diff --git a/src/modules/index.ts b/src/modules/index.ts
+index 25de804..18e69a1 100644
+--- a/src/modules/index.ts
++++ b/src/modules/index.ts
+@@ -21,7 +21,7 @@ import { migration as exchangeRatesMigration, ExchangeRateRepository, ExchangeRa
+ import { migration as reconciliationsMigration, ReconciliationRepository, ReconciliationService, registerReconciliationRoutes } from './reconciliations/index.js';
+ import { migration as transfersMigration, TransferRepository, TransferService, registerTransferRoutes } from './transfers/index.js';
+ import { migration as recurringRulesMigration, RecurringRuleRepository, RecurringRuleService, registerRecurringRuleRoutes } from './recurring-rules/index.js';
+-import { migration as webhooksMigration, WebhookRepository, WebhookService, registerWebhookRoutes } from './webhooks/index.js';
++import { migration as webhooksMigration, WebhookRepository, WebhookService, registerWebhookRoutes , webhookDeliveryRetriesMigration } from './webhooks/index.js';
+ import { migration as attachmentsMigration, AttachmentRepository, AttachmentService, registerAttachmentRoutes } from './attachments/index.js';
+ import { migration as notesMigration, NoteRepository, NoteService, registerNoteRoutes } from './notes/index.js';
+ import { jobsMigration } from './jobs-migration.js';
+@@ -47,6 +47,7 @@ export const moduleMigrations: Migration[] = [
+   transfersMigration,
+   recurringRulesMigration,
+   webhooksMigration,
++  webhookDeliveryRetriesMigration,
+   attachmentsMigration,
+   notesMigration,
+   jobsMigration,
+diff --git a/src/modules/webhooks/index.ts b/src/modules/webhooks/index.ts
+index b4cbb50..e536348 100644
+--- a/src/modules/webhooks/index.ts
++++ b/src/modules/webhooks/index.ts
+@@ -1,4 +1,5 @@
+ export { migration } from './migration.js';
++export { webhookDeliveryRetriesMigration } from './migration-retries.js';
+ export { WebhookRepository } from './repository.js';
+ export type { Webhook, WebhookFilter } from './repository.js';
+ export { WebhookService } from './service.js';
+diff --git a/src/modules/webhooks/migration-retries.ts b/src/modules/webhooks/migration-retries.ts
+new file mode 100644
+index 0000000..cad46fa
+--- /dev/null
++++ b/src/modules/webhooks/migration-retries.ts
+@@ -0,0 +1,30 @@
++import type { Migration } from '../../core/migrations.js';
++
++/**
++ * Deliveries are retried, so a delivery row is the one record of a (webhook, event) pair: a unique index keeps two
++ * dispatchers from creating it twice, and `dead` marks a delivery that failed its last allowed attempt.
++ */
++export const webhookDeliveryRetriesMigration: Migration = {
++  version: 19,
++  name: 'webhook_delivery_retries',
++  up: `
++    CREATE TABLE webhook_deliveries_v2 (
++      id TEXT PRIMARY KEY,
++      webhook_id TEXT NOT NULL REFERENCES webhooks (id) ON DELETE CASCADE,
++      event_id TEXT NOT NULL,
++      event_name TEXT NOT NULL,
++      status TEXT NOT NULL CHECK (status IN ('pending', 'delivered', 'failed', 'dead')),
++      attempts INTEGER NOT NULL DEFAULT 0,
++      response_status INTEGER,
++      last_error TEXT,
++      created_at TEXT NOT NULL,
++      delivered_at TEXT
++    );
++    INSERT INTO webhook_deliveries_v2 SELECT id, webhook_id, event_id, event_name, status, attempts, response_status, last_error, created_at, delivered_at FROM webhook_deliveries;
++    DROP TABLE webhook_deliveries;
++    ALTER TABLE webhook_deliveries_v2 RENAME TO webhook_deliveries;
++    CREATE INDEX webhook_deliveries_webhook_idx ON webhook_deliveries (webhook_id, created_at);
++    CREATE INDEX webhook_deliveries_event_idx ON webhook_deliveries (event_id);
++    CREATE UNIQUE INDEX webhook_deliveries_pair_idx ON webhook_deliveries (webhook_id, event_id);
++  `,
++};
+diff --git a/src/modules/webhooks/repository.ts b/src/modules/webhooks/repository.ts
+index e31c156..a2984a8 100644
+--- a/src/modules/webhooks/repository.ts
++++ b/src/modules/webhooks/repository.ts
+@@ -9,7 +9,7 @@ export interface WebhookDelivery {
+   webhookId: string;
+   eventId: string;
+   eventName: string;
+-  status: 'pending' | 'delivered' | 'failed';
++  status: 'pending' | 'delivered' | 'failed' | 'dead';
+   attempts: number;
+   responseStatus: number | null;
+   lastError: string | null;
+@@ -214,9 +214,38 @@ export class WebhookRepository {
+     return delivery;
+   }
+ 
+-  finishDelivery(id: string, status: 'delivered' | 'failed', responseStatus: number | null, lastError: string | null): WebhookDelivery | undefined {
++  /**
++   * Claims the (webhook, event) pair for this dispatcher: the row is created once, so a second dispatcher that runs at
++   * the same time gets `undefined` and leaves the pair alone.
++   */
++  claimDelivery(webhookId: string, eventId: string, eventName: string): WebhookDelivery | undefined {
++    const delivery: WebhookDelivery = { id: randomUUID(), webhookId, eventId, eventName, status: 'pending', attempts: 0, responseStatus: null, lastError: null, createdAt: this.clock.now().toISOString(), deliveredAt: null };
++    const result = execute(this.db, `INSERT OR IGNORE INTO webhook_deliveries (${deliveryColumns}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, [delivery.id, webhookId, eventId, eventName, 'pending', 0, null, null, delivery.createdAt, null]);
++    return result.changes === 1 ? delivery : undefined;
++  }
++
++  /** Failed deliveries that may be retried, oldest first; only active webhooks are retried. */
++  retryable(maxAttempts: number, limit: number): WebhookDelivery[] {
++    return queryAll<WebhookDeliveryRow>(this.db, `SELECT d.${deliveryColumns.split(', ').join(', d.')} FROM webhook_deliveries d JOIN webhooks w ON w.id = d.webhook_id WHERE d.status = 'failed' AND d.attempts < ? AND w.active = 1 ORDER BY d.created_at, d.id LIMIT ?`, [maxAttempts, limit]).map(toDelivery);
++  }
++
++  /** Claims a failed delivery for a retry: the first dispatcher to move it back to pending gets it. */
++  claimRetry(id: string): boolean {
++    return execute(this.db, "UPDATE webhook_deliveries SET status = 'pending' WHERE id = ? AND status = 'failed'", [id]).changes === 1;
++  }
++
++  /** Deliveries of an event that are still pending or waiting for a retry. */
++  openForEvent(eventId: string): number {
++    const row = queryOne<{ count: number }>(this.db, "SELECT COUNT(*) AS count FROM webhook_deliveries WHERE event_id = ? AND status IN ('pending', 'failed')", [eventId]);
++    return Number(row?.count ?? 0);
++  }
++
++  finishDelivery(id: string, status: 'delivered' | 'failed', responseStatus: number | null, lastError: string | null, maxAttempts = Number.POSITIVE_INFINITY): WebhookDelivery | undefined {
+     const now = this.clock.now().toISOString();
+-    execute(this.db, 'UPDATE webhook_deliveries SET status = ?, attempts = attempts + 1, response_status = ?, last_error = ?, delivered_at = ? WHERE id = ?', [status, responseStatus, lastError, status === 'delivered' ? now : null, id]);
++    const current = queryOne<{ attempts: number }>(this.db, 'SELECT attempts FROM webhook_deliveries WHERE id = ?', [id]);
++    const attempts = Number(current?.attempts ?? 0) + 1;
++    const finalStatus = status === 'failed' && attempts >= maxAttempts ? 'dead' : status;
++    execute(this.db, 'UPDATE webhook_deliveries SET status = ?, attempts = ?, response_status = ?, last_error = ?, delivered_at = ? WHERE id = ?', [finalStatus, attempts, responseStatus, lastError, status === 'delivered' ? now : null, id]);
+     const row = queryOne<WebhookDeliveryRow>(this.db, `SELECT ${deliveryColumns} FROM webhook_deliveries WHERE id = ?`, [id]);
+     return row ? toDelivery(row) : undefined;
+   }
+diff --git a/src/modules/webhooks/service.ts b/src/modules/webhooks/service.ts
+index 2e14e07..cc1748a 100644
+--- a/src/modules/webhooks/service.ts
++++ b/src/modules/webhooks/service.ts
+@@ -36,6 +36,9 @@ export interface DispatchResult {
+   failed: number;
+ }
+ 
++/** A delivery that fails this many times is dead and no longer holds its event. */
++export const maxDeliveryAttempts = 5;
++
+ export function signPayload(secret: string, timestamp: string, body: string): string {
+   return `sha256=${createHmac('sha256', secret).update(`${timestamp}.${body}`).digest('hex')}`;
+ }
+@@ -118,22 +121,42 @@ export class WebhookService {
+   }
+ 
+   /**
+-   * Delivers the unpublished outbox events to every active subscribed webhook, then marks each event published.
++   * Delivers the unpublished outbox events to every active subscribed webhook and retries earlier failures. Each
++   * (webhook, event) pair is claimed before it is sent, so two dispatchers running at once never send it twice. An
++   * event is marked published once no delivery of it is pending or waiting for a retry; a delivery that fails
++   * `maxDeliveryAttempts` times is dead and no longer holds the event.
+    */
+   async dispatchPending(limit: number, actor: Actor, requestId: string | null): Promise<DispatchResult> {
+     const events = this.deps.events.unpublished(limit);
++    // retries are chosen before the new deliveries, so a delivery gets at most one attempt per run
++    const retries = this.deps.repos.webhooks.retryable(maxDeliveryAttempts, limit);
+     const result: DispatchResult = { events: events.length, deliveries: 0, delivered: 0, failed: 0 };
++    const touched = new Set<string>();
+     for (const event of events) {
++      touched.add(event.id);
+       for (const hook of this.deps.repos.webhooks.activeFor(event.name)) {
+-        const delivery = await this.deliver(hook, event);
+-        result.deliveries += 1;
+-        if (delivery.status === 'delivered') {
+-          result.delivered += 1;
+-        } else {
+-          result.failed += 1;
++        const claimed = transaction(this.deps.db, () => this.deps.repos.webhooks.claimDelivery(hook.id, event.id, event.name));
++        if (!claimed) {
++          continue;
+         }
++        this.count(result, await this.attempt(hook, event, claimed));
++      }
++    }
++    for (const delivery of retries) {
++      const hook = this.deps.repos.webhooks.findById(delivery.webhookId);
++      const event = this.deps.events.find(delivery.eventId);
++      if (!hook || !event || !transaction(this.deps.db, () => this.deps.repos.webhooks.claimRetry(delivery.id))) {
++        continue;
+       }
+-      this.deps.events.markPublished(event.id);
++      touched.add(event.id);
++      this.count(result, await this.attempt(hook, event, delivery));
++    }
++    for (const eventId of touched) {
++      transaction(this.deps.db, () => {
++        if (this.deps.repos.webhooks.openForEvent(eventId) === 0) {
++          this.deps.events.markPublished(eventId);
++        }
++      });
+     }
+     if (result.deliveries > 0) {
+       this.deps.audit.record({ actor, action: 'webhook.dispatched', entityType: 'webhook', entityId: 'batch', after: result, requestId });
+@@ -141,11 +164,20 @@ export class WebhookService {
+     return result;
+   }
+ 
++  private count(result: DispatchResult, delivery: WebhookDelivery): void {
++    result.deliveries += 1;
++    if (delivery.status === 'delivered') {
++      result.delivered += 1;
++    } else {
++      result.failed += 1;
++    }
++  }
++
+   /** Sends a synthetic `webhook.ping` event to one webhook. */
+   async ping(id: string): Promise<WebhookDelivery> {
+     const hook = this.get(id);
+     const event: DomainEvent = { id: `ping-${this.deps.clock.now().getTime()}`, name: 'webhook.ping', entityType: 'webhook', entityId: hook.id, payload: { webhookId: hook.id }, occurredAt: this.deps.clock.now().toISOString(), publishedAt: null };
+-    return this.deliver(hook, event);
++    return this.attempt(hook, event, this.deps.repos.webhooks.createDelivery(hook.id, event.id, event.name));
+   }
+ 
+   deliveries(id: string, page: Page): PageResult<WebhookDelivery> {
+@@ -153,8 +185,8 @@ export class WebhookService {
+     return this.deps.repos.webhooks.deliveries(id, page);
+   }
+ 
+-  private async deliver(hook: Webhook, event: DomainEvent): Promise<WebhookDelivery> {
+-    const delivery = this.deps.repos.webhooks.createDelivery(hook.id, event.id, event.name);
++  /** Sends one attempt of an existing delivery row and records its outcome. */
++  private async attempt(hook: Webhook, event: DomainEvent, delivery: WebhookDelivery): Promise<WebhookDelivery> {
+     const timestamp = this.deps.clock.now().toISOString();
+     const body = JSON.stringify({ id: event.id, name: event.name, entityType: event.entityType, entityId: event.entityId, payload: event.payload, occurredAt: event.occurredAt });
+     const headers = {
+@@ -176,7 +208,7 @@ export class WebhookService {
+     } catch (error) {
+       lastError = error instanceof Error ? error.message : String(error);
+     }
+-    const finished = this.deps.repos.webhooks.finishDelivery(delivery.id, status, responseStatus, lastError);
++    const finished = this.deps.repos.webhooks.finishDelivery(delivery.id, status, responseStatus, lastError, maxDeliveryAttempts);
+     this.deps.repos.webhooks.noteResult(hook.id, status === 'delivered');
+     return finished ?? delivery;
+   }
+diff --git a/test/integration/jobs-and-webhooks.test.ts b/test/integration/jobs-and-webhooks.test.ts
+index 0e7302e..b7e0681 100644
+--- a/test/integration/jobs-and-webhooks.test.ts
++++ b/test/integration/jobs-and-webhooks.test.ts
+@@ -74,6 +74,7 @@ describe('jobs and webhooks', () => {
+     const deliveries = await ctx.app.inject({ method: 'GET', url: `/webhooks/${hooks.json().data[0].id}/deliveries`, headers: ctx.headers });
+     assert.equal(deliveries.json().data[0].status, 'failed');
+     assert.equal(deliveries.json().data[0].lastError, 'socket hang up');
+-    assert.equal(ctx.app.events.unpublished().length, 0);
++    // the failed delivery holds the event for a retry
++    assert.equal(ctx.app.events.unpublished().length, 1);
+   });
+ });

@@ -1,0 +1,14 @@
+The dashboard team wants reports from the API, not from a shell on the server. The monthly report over a full ledger takes seconds, so the request must not block: queue the report as a job, let the job queue render it, and serve the output when it is done. This change crosses the three modules: the API (`src/api`), the job queue (`src/jobs`) and the reporting code (`src/report`).
+
+Behaviour:
+
+- `POST /reports` takes a JSON body with the same options as the reporting CLI: `kind` (`monthly`, `categories` or `accounts`, required), `format` (`text`, `json` or `csv`, default `text`), `from` and `to` (`YYYY-MM`, `from` not after `to`), `limit` (integer 1 to 1000, default 10, used by the `accounts` kind) and `currency` (three uppercase letters). Unknown fields are rejected. A bad body is a `validation_error` (400) and queues nothing. A good body answers 202 with `{ "id", "status": "queued", "kind", "format", "requestedAt" }`, where `requestedAt` comes from the application clock. The queue that `buildApp` creates uses the same application clock, so job times and `finishedAt` come from it too.
+- `GET /reports/:id` answers `{ "id", "status", "kind", "format", "requestedAt", "finishedAt", "error" }`. `status` follows the job: `queued` while the job is pending, `running` while it runs, `done` when it succeeded, `failed` when the job is dead. `finishedAt` is the job's finish time or `null`. `error` is the job's last error when the status is `failed`, otherwise `null`.
+- `GET /reports/:id/output` answers 200 with the rendered report as the body and the format's content type (`contentTypeFor` in `src/report/report.ts`), once the status is `done`. Before that it answers 409 `conflict` with the message `Report <id> is not finished`.
+- An unknown report id is `not_found` (404) with the message `Report <id> not found`; an id that is not a UUID is a `validation_error`. The three routes need an API key like the other routes.
+- The rendering is the one the CLI does: the same queries over the same database, the same options, the same renderers, so the output equals what `npm run report` prints for the same options.
+- `buildApp` creates one `JobQueue` with a `SqliteJobStore` on the application's database (the `jobs` table already exists), registers a handler for the job type `report.render`, and exposes the queue as `app.jobs`, like `app.repos`. `buildApp` does not start the queue; `src/api/server.ts` starts it after the app is built and stops it on shutdown. Tests and callers that want the work done now call `app.jobs.drain()`.
+- Store the queued report (its options and, when done, its output) in a new table `reports` created by a new migration in `src/api/migrations.ts` (the next version). The table list asserted in `test/api/migrations.test.ts` gains the new table.
+- Document the three routes in `README.md`.
+
+Add tests.

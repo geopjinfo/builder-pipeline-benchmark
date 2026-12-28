@@ -1,0 +1,563 @@
+diff --git a/README.md b/README.md
+index 472eb39..8fe8e95 100644
+--- a/README.md
++++ b/README.md
+@@ -85,10 +85,13 @@ Amounts are integers in cents; positive values are inflows and negative values a
+ Errors always have the shape:
+ 
+ ```json
+-{ "error": { "code": "validation_error", "message": "Invalid entry", "details": [] } }
++{ "error": { "code": "validation_error", "message": "Invalid entry", "details": [], "requestId": "…" } }
+ ```
+ 
+-Every response carries an `x-request-id` header.
++Every response carries an `x-request-id` header, and every error body repeats it as `error.requestId`. A caller may
++send its own `x-request-id`; the client library sends one on every call and reports it on a `ClientError`. The server
++writes one `request completed` log line per request (request id, method, templated route, status, duration, actor) and
++serves request metrics at `GET /metrics`.
+ 
+ ## Command-line tools
+ 
+diff --git a/docs/CONVENTIONS.md b/docs/CONVENTIONS.md
+index 2f4bab0..25214b6 100644
+--- a/docs/CONVENTIONS.md
++++ b/docs/CONVENTIONS.md
+@@ -82,7 +82,18 @@ A missing or unknown key is 401 before any permission check. The 401 body never
+ - Each `README.md` route table, this document and the two catalogues are the public contract. Code wins when they
+   disagree, and the document is then fixed in the same change.
+ 
+-## 8. Code style
++## 8. Tracing
++
++- The request id (`x-request-id`, kept when the caller sends one) is the trace of everything a request does: every
++  audit row, domain event and webhook delivery it produces carries it as `requestId`, and `GET /audit` and
++  `GET /events` filter by it. A job's trace is its job id: the rows a job writes carry it the same way.
++- Every request leaves one `request completed` line at info: `requestId`, `method`, `route` (the template, never a
++  URL with ids in it), `statusCode`, `durationMs`, `actorId` (`anonymous` when there is no key). Error bodies carry
++  `error.requestId`.
++- A webhook delivery sends `x-request-id` and `x-ledger-delivery` and repeats `requestId` in the body; the delivery
++  row keeps it.
++
++## 9. Code style
+ 
+ - TypeScript strict, `exactOptionalPropertyTypes` and `noUncheckedIndexedAccess` on. No `any`.
+ - Amounts are integers in minor units (`amountCents`, `totalCents`). Never a float.
+diff --git a/src/api/app.ts b/src/api/app.ts
+index c63b08f..c09b677 100644
+--- a/src/api/app.ts
++++ b/src/api/app.ts
+@@ -22,6 +22,8 @@ import {
+ } from '../modules/index.js';
+ import { systemClock, type Clock } from '../shared/clock.js';
+ import { createLogger, type Logger } from '../shared/logger.js';
++import { runWithTrace } from '../shared/trace.js';
++import { registerMetrics } from './plugins/metrics.js';
+ 
+ export interface BuildAppOptions {
+   /** Observes every route as it is registered (tests use it to compare the route table with the OpenAPI document). */
+@@ -80,16 +82,23 @@ export function buildApp(options: BuildAppOptions): LedgerApp {
+     app.addHook('onRoute', options.onRoute);
+   }
+   registerRequestId(app);
++  // The request id is the trace of everything the request does: audit rows, events and deliveries read it.
++  app.addHook('onRequest', (request, _reply, done) => {
++    runWithTrace(request.id, done);
++  });
+   registerErrorHandler(app, logger);
+   registerAuth(app, { apiKeys: repos.apiKeys });
++  registerMetrics(app);
+ 
++  // One line per request at info, with the templated route (never the URL with ids in it) and the actor.
+   app.addHook('onResponse', async (request, reply) => {
+-    logger.debug('request completed', {
++    logger.info('request completed', {
+       requestId: request.id,
+       method: request.method,
+-      url: request.url,
++      route: request.routeOptions.url ?? request.url,
+       statusCode: reply.statusCode,
+       durationMs: Math.round(reply.elapsedTime),
++      actorId: request.actor?.id ?? 'anonymous',
+     });
+   });
+ 
+diff --git a/src/api/plugins/error-handler.ts b/src/api/plugins/error-handler.ts
+index bfcddfa..542121e 100644
+--- a/src/api/plugins/error-handler.ts
++++ b/src/api/plugins/error-handler.ts
+@@ -43,17 +43,18 @@ export function registerErrorHandler(app: FastifyInstance, logger: Logger): void
+       logger.error('request failed', {
+         requestId: request.id,
+         method: request.method,
+-        url: request.url,
++        route: request.routeOptions.url ?? request.url,
+         error: error instanceof Error ? error.message : String(error),
+       });
+     }
+     const body: ErrorBody = appError.toBody();
++    body.error.requestId = request.id;
+     return reply.status(appError.statusCode).send(body);
+   });
+ 
+   app.setNotFoundHandler((request, reply) => {
+     const body: ErrorBody = {
+-      error: { code: 'not_found', message: `Route ${request.method} ${request.url} not found` },
++      error: { code: 'not_found', message: `Route ${request.method} ${request.url} not found`, requestId: request.id },
+     };
+     return reply.status(404).send(body);
+   });
+diff --git a/src/api/routes/audit.ts b/src/api/routes/audit.ts
+index a608f89..b17e26c 100644
+--- a/src/api/routes/audit.ts
++++ b/src/api/routes/audit.ts
+@@ -11,6 +11,7 @@ const listAuditQuerySchema = pageQuerySchema
+   .extend({
+     action: z.string().trim().min(1).max(100).optional(),
+     actorId: z.string().trim().min(1).max(100).optional(),
++    requestId: z.string().trim().min(1).max(128).optional(),
+   })
+   .strict();
+ 
+@@ -22,12 +23,13 @@ const entityParamsSchema = z.object({
+ export function registerAuditRoutes(app: FastifyInstance, options: AuditRouteOptions): void {
+   app.get('/audit', { config: { permission: 'audit:read' } }, async (request) => {
+     const query = parseWith(listAuditQuerySchema, request.query, 'query');
+-    const filter: { action?: string; actorId?: string; limit: number; offset: number } = {
++    const filter: { action?: string; actorId?: string; requestId?: string; limit: number; offset: number } = {
+       limit: query.limit,
+       offset: query.offset,
+     };
+     if (query.action) filter.action = query.action;
+     if (query.actorId) filter.actorId = query.actorId;
++    if (query.requestId) filter.requestId = query.requestId;
+     return toListResponse(options.audit.list(filter), query);
+   });
+ 
+diff --git a/src/api/routes/events.ts b/src/api/routes/events.ts
+index 3316594..199bdc9 100644
+--- a/src/api/routes/events.ts
++++ b/src/api/routes/events.ts
+@@ -11,6 +11,7 @@ export interface EventRouteOptions {
+ const listEventsQuerySchema = pageQuerySchema
+   .extend({
+     name: z.string().trim().min(1).max(100).optional(),
++    requestId: z.string().trim().min(1).max(128).optional(),
+     unpublished: z.enum(['true', 'false']).transform((value) => value === 'true').optional(),
+   })
+   .strict();
+@@ -22,7 +23,7 @@ const idParamsSchema = z.object({ id: z.string().trim().min(1).max(100) });
+ export function registerEventRoutes(app: FastifyInstance, options: EventRouteOptions): void {
+   app.get('/events', { config: { permission: 'events:read' } }, async (request) => {
+     const query = parseWith(listEventsQuerySchema, request.query, 'query');
+-    let rows = query.name ? options.events.byName(query.name) : query.unpublished ? options.events.unpublished(1000) : options.events.recent(1000);
++    let rows = query.requestId ? options.events.byRequestId(query.requestId) : query.name ? options.events.byName(query.name) : query.unpublished ? options.events.unpublished(1000) : options.events.recent(1000);
+     if (query.unpublished === true) rows = rows.filter((row) => row.publishedAt === null);
+     if (query.unpublished === false) rows = rows.filter((row) => row.publishedAt !== null);
+     const page = rows.slice(query.offset, query.offset + query.limit);
+diff --git a/src/cli/main.ts b/src/cli/main.ts
+index e0c1cbc..1f07b99 100644
+--- a/src/cli/main.ts
++++ b/src/cli/main.ts
+@@ -56,7 +56,7 @@ export async function runLedgerCli(argv: string[], io: CliIo): Promise<number> {
+       return 2;
+     }
+     if (error instanceof ClientError) {
+-      io.stderr(JSON.stringify({ error: { status: error.status, code: error.code, message: error.message, details: error.details } }, null, 2) + '\n');
++      io.stderr(JSON.stringify({ error: { status: error.status, code: error.code, message: error.message, details: error.details, requestId: error.requestId } }, null, 2) + '\n');
+       return error.status === 0 ? 3 : 1;
+     }
+     throw error;
+diff --git a/src/client/http.ts b/src/client/http.ts
+index 6b293c3..d8f3079 100644
+--- a/src/client/http.ts
++++ b/src/client/http.ts
+@@ -1,3 +1,4 @@
++import { randomUUID } from 'node:crypto';
+ import type { ErrorBody, ErrorCode } from '../shared/errors.js';
+ 
+ export interface HttpClientOptions {
+@@ -22,6 +23,8 @@ export class ClientError extends Error {
+     readonly code: ErrorCode | 'network_error' | 'unknown',
+     message: string,
+     readonly details?: unknown,
++    /** The `x-request-id` of the failed call, to quote when asking the operator. */
++    readonly requestId?: string,
+   ) {
+     super(message);
+     this.name = 'ClientError';
+@@ -55,6 +58,9 @@ export class HttpClient {
+       }
+     }
+     const headers: Record<string, string> = { accept: 'application/json', ...options.headers };
++    // every call carries a request id the server keeps, so a failure can be found in its log
++    headers['x-request-id'] ??= randomUUID();
++    const requestId = headers['x-request-id'];
+     if (this.apiKey) {
+       headers['x-api-key'] = this.apiKey;
+     }
+@@ -71,7 +77,7 @@ export class HttpClient {
+       }
+       response = await this.fetchImpl(url, init);
+     } catch (error) {
+-      throw new ClientError(0, 'network_error', error instanceof Error ? error.message : String(error));
++      throw new ClientError(0, 'network_error', error instanceof Error ? error.message : String(error), undefined, requestId);
+     } finally {
+       clearTimeout(timer);
+     }
+@@ -79,7 +85,7 @@ export class HttpClient {
+     const parsed: unknown = text.length > 0 && (response.headers.get('content-type') ?? '').includes('json') ? JSON.parse(text) : text;
+     if (!response.ok) {
+       const error = (parsed as Partial<ErrorBody>)?.error;
+-      throw new ClientError(response.status, error?.code ?? 'unknown', error?.message ?? `HTTP ${response.status}`, error?.details);
++      throw new ClientError(response.status, error?.code ?? 'unknown', error?.message ?? `HTTP ${response.status}`, error?.details, response.headers.get('x-request-id') ?? requestId);
+     }
+     return { status: response.status, headers: response.headers, body: parsed as T };
+   }
+diff --git a/src/core/audit.ts b/src/core/audit.ts
+index c4fc762..8e2813a 100644
+--- a/src/core/audit.ts
++++ b/src/core/audit.ts
+@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
+ import { execute, queryAll, queryOne, type Database } from './db.js';
+ import type { Clock } from '../shared/clock.js';
+ import { systemClock } from '../shared/clock.js';
++import { currentRequestId } from '../shared/trace.js';
+ 
+ /** Who did it. Routes build it from the request; jobs use `{ kind: 'job', id: '<job type>' }`. */
+ export interface Actor {
+@@ -82,7 +83,7 @@ export class AuditLog {
+       entityId: input.entityId,
+       before: input.before ?? null,
+       after: input.after ?? null,
+-      requestId: input.requestId ?? null,
++      requestId: input.requestId ?? currentRequestId(),
+       recordedAt: this.clock.now().toISOString(),
+     };
+     execute(this.db, `INSERT INTO audit_log (${columns}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, [
+@@ -108,13 +109,17 @@ export class AuditLog {
+     ).map(toRow);
+   }
+ 
+-  list(filter: { action?: string; actorId?: string; limit: number; offset: number }): { items: AuditRow[]; total: number } {
++  list(filter: { action?: string; actorId?: string; requestId?: string; limit: number; offset: number }): { items: AuditRow[]; total: number } {
+     const where: string[] = [];
+     const params: unknown[] = [];
+     if (filter.action) {
+       where.push('action = ?');
+       params.push(filter.action);
+     }
++    if (filter.requestId) {
++      where.push('request_id = ?');
++      params.push(filter.requestId);
++    }
+     if (filter.actorId) {
+       where.push('actor_id = ?');
+       params.push(filter.actorId);
+diff --git a/src/core/events.ts b/src/core/events.ts
+index 6ca9aa6..a987a6b 100644
+--- a/src/core/events.ts
++++ b/src/core/events.ts
+@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
+ import { execute, queryAll, queryOne, type Database } from './db.js';
+ import type { Clock } from '../shared/clock.js';
+ import { systemClock } from '../shared/clock.js';
++import { currentRequestId } from '../shared/trace.js';
+ 
+ /**
+  * The domain event outbox (CONVENTIONS.md §5). A service publishes an event in the same transaction as the change
+@@ -16,6 +17,8 @@ export interface DomainEvent {
+   payload: unknown;
+   occurredAt: string;
+   publishedAt: string | null;
++  /** The request or job that published the event; null for events older than the tracing migration. */
++  requestId: string | null;
+ }
+ 
+ interface EventRow {
+@@ -26,9 +29,10 @@ interface EventRow {
+   payload_json: string;
+   occurred_at: string;
+   published_at: string | null;
++  request_id: string | null;
+ }
+ 
+-const columns = 'id, name, entity_type, entity_id, payload_json, occurred_at, published_at';
++const columns = 'id, name, entity_type, entity_id, payload_json, occurred_at, published_at, request_id';
+ 
+ function toEvent(row: EventRow): DomainEvent {
+   return {
+@@ -39,6 +43,7 @@ function toEvent(row: EventRow): DomainEvent {
+     payload: JSON.parse(row.payload_json),
+     occurredAt: row.occurred_at,
+     publishedAt: row.published_at,
++    requestId: row.request_id,
+   };
+ }
+ 
+@@ -57,14 +62,16 @@ export class EventOutbox {
+       payload,
+       occurredAt: this.clock.now().toISOString(),
+       publishedAt: null,
++      requestId: currentRequestId(),
+     };
+-    execute(this.db, `INSERT INTO domain_events (${columns}) VALUES (?, ?, ?, ?, ?, ?, NULL)`, [
++    execute(this.db, `INSERT INTO domain_events (${columns}) VALUES (?, ?, ?, ?, ?, ?, NULL, ?)`, [
+       event.id,
+       event.name,
+       event.entityType,
+       event.entityId,
+       JSON.stringify(event.payload),
+       event.occurredAt,
++      event.requestId,
+     ]);
+     return event;
+   }
+@@ -98,6 +105,11 @@ export class EventOutbox {
+     ]).map(toEvent);
+   }
+ 
++  /** Every event one request or job published, oldest first. */
++  byRequestId(requestId: string): DomainEvent[] {
++    return queryAll<EventRow>(this.db, `SELECT ${columns} FROM domain_events WHERE request_id = ? ORDER BY occurred_at, rowid`, [requestId]).map(toEvent);
++  }
++
+   /** Newest events first, for the operator views. */
+   recent(limit = 100): DomainEvent[] {
+     const rows = queryAll<EventRow>(this.db, `SELECT ${columns} FROM domain_events ORDER BY occurred_at DESC, id LIMIT ?`, [limit]);
+diff --git a/src/core/migrations.ts b/src/core/migrations.ts
+index 5b940c7..d6ab9fd 100644
+--- a/src/core/migrations.ts
++++ b/src/core/migrations.ts
+@@ -2,6 +2,7 @@ import { execute, queryAll, transaction, type Database } from './db.js';
+ import { auditMigration } from './audit.js';
+ import { eventsMigration } from './events.js';
+ import { idempotencyMigration } from './idempotency.js';
++import { tracingMigration } from './tracing.js';
+ import { moduleMigrations } from '../modules/index.js';
+ 
+ export interface Migration {
+@@ -15,7 +16,7 @@ export interface Migration {
+  * see src/modules/index.ts); core tables start at 100. A migration is never edited once it has shipped: a schema
+  * change is a new version (CONVENTIONS.md §3).
+  */
+-export const migrations: Migration[] = [...moduleMigrations, auditMigration, eventsMigration, idempotencyMigration].sort(
++export const migrations: Migration[] = [...moduleMigrations, auditMigration, eventsMigration, idempotencyMigration, tracingMigration].sort(
+   (a, b) => a.version - b.version,
+ );
+ 
+diff --git a/src/core/tracing.ts b/src/core/tracing.ts
+new file mode 100644
+index 0000000..76975de
+--- /dev/null
++++ b/src/core/tracing.ts
+@@ -0,0 +1,12 @@
++import type { Migration } from './migrations.js';
++
++/** The request (or job) id travels with the rows it produced: events and webhook deliveries get a column for it. */
++export const tracingMigration: Migration = {
++  version: 103,
++  name: 'tracing_request_ids',
++  up: `
++    ALTER TABLE domain_events ADD COLUMN request_id TEXT;
++    ALTER TABLE webhook_deliveries ADD COLUMN request_id TEXT;
++    CREATE INDEX domain_events_request_idx ON domain_events (request_id);
++  `,
++};
+diff --git a/src/jobs/queue.ts b/src/jobs/queue.ts
+index a9becaf..e1c21bf 100644
+--- a/src/jobs/queue.ts
++++ b/src/jobs/queue.ts
+@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
+ import { systemClock, type Clock } from '../shared/clock.js';
+ import { errorMessage } from '../shared/errors.js';
+ import { silentLogger, type Logger } from '../shared/logger.js';
++import { runWithTrace } from '../shared/trace.js';
+ import { backoffDelay, defaultBackoff, validateBackoff, type BackoffOptions } from './backoff.js';
+ import { JobMetrics } from './metrics.js';
+ import { MemoryJobStore } from './store/memory.js';
+@@ -244,7 +245,8 @@ export class JobQueue {
+     }
+ 
+     try {
+-      const execution = Promise.resolve().then(() => registration.handler(job.payload, context));
++      // the job id is the trace of everything the handler writes (audit rows, events, deliveries)
++      const execution = runWithTrace(job.id, () => Promise.resolve().then(() => registration.handler(job.payload, context)));
+       await withTimeout(execution, job.timeoutMs, job.id);
+       await this.succeed(job, attempt, startedAt);
+     } catch (error) {
+diff --git a/src/modules/recurring-rules/jobs.ts b/src/modules/recurring-rules/jobs.ts
+index d8c8e66..ba9ad0f 100644
+--- a/src/modules/recurring-rules/jobs.ts
++++ b/src/modules/recurring-rules/jobs.ts
+@@ -8,9 +8,9 @@ export const materializeJobType = 'recurring.materialize';
+  * with the date as the idempotency key.
+  */
+ export function registerRecurringJobs(queue: JobQueue, context: JobContext): void {
+-  queue.register(materializeJobType, async (payload: { asOf?: string }) => {
++  queue.register(materializeJobType, async (payload: { asOf?: string }, job) => {
+     const asOf = payload.asOf ?? context.clock.now().toISOString().slice(0, 10);
+-    const result = context.services.recurringRules.runDue(asOf, { kind: 'job', id: materializeJobType }, null);
++    const result = context.services.recurringRules.runDue(asOf, { kind: 'job', id: materializeJobType }, job.jobId);
+     context.logger.info('recurring rules materialized', { asOf, rules: result.rules, entriesCreated: result.entriesCreated });
+     return result;
+   });
+diff --git a/src/modules/webhooks/jobs.ts b/src/modules/webhooks/jobs.ts
+index 4da05c6..a5177de 100644
+--- a/src/modules/webhooks/jobs.ts
++++ b/src/modules/webhooks/jobs.ts
+@@ -5,8 +5,8 @@ export const dispatchJobType = 'webhooks.dispatch';
+ 
+ /** The dispatch job drains the outbox to the subscribed webhooks, up to `limit` events per run. */
+ export function registerWebhookJobs(queue: JobQueue, context: JobContext): void {
+-  queue.register(dispatchJobType, async (payload: { limit?: number }) => {
+-    const result = await context.services.webhooks.dispatchPending(payload.limit ?? 100, { kind: 'job', id: dispatchJobType }, null);
++  queue.register(dispatchJobType, async (payload: { limit?: number }, job) => {
++    const result = await context.services.webhooks.dispatchPending(payload.limit ?? 100, { kind: 'job', id: dispatchJobType }, job.jobId);
+     if (result.deliveries > 0) {
+       context.logger.info('webhooks dispatched', { ...result });
+     }
+diff --git a/src/modules/webhooks/repository.ts b/src/modules/webhooks/repository.ts
+index e31c156..26fc0b7 100644
+--- a/src/modules/webhooks/repository.ts
++++ b/src/modules/webhooks/repository.ts
+@@ -15,6 +15,8 @@ export interface WebhookDelivery {
+   lastError: string | null;
+   createdAt: string;
+   deliveredAt: string | null;
++  /** The request or job whose event this delivery carries. */
++  requestId: string | null;
+ }
+ 
+ interface WebhookDeliveryRow {
+@@ -28,9 +30,10 @@ interface WebhookDeliveryRow {
+   last_error: string | null;
+   created_at: string;
+   delivered_at: string | null;
++  request_id: string | null;
+ }
+ 
+-const deliveryColumns = 'id, webhook_id, event_id, event_name, status, attempts, response_status, last_error, created_at, delivered_at';
++const deliveryColumns = 'id, webhook_id, event_id, event_name, status, attempts, response_status, last_error, created_at, delivered_at, request_id';
+ 
+ function toDelivery(row: WebhookDeliveryRow): WebhookDelivery {
+   return {
+@@ -44,6 +47,7 @@ function toDelivery(row: WebhookDeliveryRow): WebhookDelivery {
+     lastError: row.last_error,
+     createdAt: row.created_at,
+     deliveredAt: row.delivered_at,
++    requestId: row.request_id,
+   };
+ }
+ export interface Webhook {
+@@ -208,9 +212,9 @@ export class WebhookRepository {
+     return queryAll<WebhookRow>(this.db, `SELECT ${columns} FROM webhooks WHERE active = 1 ORDER BY created_at, id`).map(toWebhook).filter((hook) => hook.events.includes(eventName));
+   }
+ 
+-  createDelivery(webhookId: string, eventId: string, eventName: string): WebhookDelivery {
+-    const delivery: WebhookDelivery = { id: randomUUID(), webhookId, eventId, eventName, status: 'pending', attempts: 0, responseStatus: null, lastError: null, createdAt: this.clock.now().toISOString(), deliveredAt: null };
+-    execute(this.db, `INSERT INTO webhook_deliveries (${deliveryColumns}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, [delivery.id, webhookId, eventId, eventName, 'pending', 0, null, null, delivery.createdAt, null]);
++  createDelivery(webhookId: string, eventId: string, eventName: string, requestId: string | null): WebhookDelivery {
++    const delivery: WebhookDelivery = { id: randomUUID(), webhookId, eventId, eventName, status: 'pending', attempts: 0, responseStatus: null, lastError: null, createdAt: this.clock.now().toISOString(), deliveredAt: null, requestId };
++    execute(this.db, `INSERT INTO webhook_deliveries (${deliveryColumns}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, [delivery.id, webhookId, eventId, eventName, 'pending', 0, null, null, delivery.createdAt, null, requestId]);
+     return delivery;
+   }
+ 
+diff --git a/src/modules/webhooks/service.ts b/src/modules/webhooks/service.ts
+index 2e14e07..433a712 100644
+--- a/src/modules/webhooks/service.ts
++++ b/src/modules/webhooks/service.ts
+@@ -9,6 +9,7 @@ import type { Webhook, WebhookFilter } from './repository.js';
+ import type { CreateWebhookInput, UpdateWebhookInput } from './schema.js';
+ import { createHmac } from 'node:crypto';
+ import type { DomainEvent } from '../../core/events.js';
++import { currentRequestId } from '../../shared/trace.js';
+ import type { WebhookDelivery } from './repository.js';
+ 
+ export interface WebhookRequest {
+@@ -144,7 +145,7 @@ export class WebhookService {
+   /** Sends a synthetic `webhook.ping` event to one webhook. */
+   async ping(id: string): Promise<WebhookDelivery> {
+     const hook = this.get(id);
+-    const event: DomainEvent = { id: `ping-${this.deps.clock.now().getTime()}`, name: 'webhook.ping', entityType: 'webhook', entityId: hook.id, payload: { webhookId: hook.id }, occurredAt: this.deps.clock.now().toISOString(), publishedAt: null };
++    const event: DomainEvent = { id: `ping-${this.deps.clock.now().getTime()}`, name: 'webhook.ping', entityType: 'webhook', entityId: hook.id, payload: { webhookId: hook.id }, occurredAt: this.deps.clock.now().toISOString(), publishedAt: null, requestId: currentRequestId() };
+     return this.deliver(hook, event);
+   }
+ 
+@@ -154,12 +155,16 @@ export class WebhookService {
+   }
+ 
+   private async deliver(hook: Webhook, event: DomainEvent): Promise<WebhookDelivery> {
+-    const delivery = this.deps.repos.webhooks.createDelivery(hook.id, event.id, event.name);
++    // the trace of the event (the request or job that published it) travels with the delivery
++    const requestId = event.requestId ?? currentRequestId();
++    const delivery = this.deps.repos.webhooks.createDelivery(hook.id, event.id, event.name, requestId);
+     const timestamp = this.deps.clock.now().toISOString();
+-    const body = JSON.stringify({ id: event.id, name: event.name, entityType: event.entityType, entityId: event.entityId, payload: event.payload, occurredAt: event.occurredAt });
+-    const headers = {
++    const body = JSON.stringify({ id: event.id, name: event.name, entityType: event.entityType, entityId: event.entityId, payload: event.payload, occurredAt: event.occurredAt, requestId });
++    const headers: Record<string, string> = {
+       'content-type': 'application/json',
+       'x-ledger-event': event.name,
++      'x-ledger-delivery': delivery.id,
++      ...(requestId ? { 'x-request-id': requestId } : {}),
+       'x-ledger-timestamp': timestamp,
+       'x-ledger-signature': signPayload(hook.secret, timestamp, body),
+     };
+diff --git a/src/shared/errors.ts b/src/shared/errors.ts
+index cc01fe8..1c4ed2a 100644
+--- a/src/shared/errors.ts
++++ b/src/shared/errors.ts
+@@ -34,6 +34,8 @@ export interface ErrorBody {
+     code: ErrorCode;
+     message: string;
+     details?: unknown;
++    /** The id of the request that failed, as in the `x-request-id` header. */
++    requestId?: string;
+   };
+ }
+ 
+diff --git a/src/shared/trace.ts b/src/shared/trace.ts
+new file mode 100644
+index 0000000..9d265ee
+--- /dev/null
++++ b/src/shared/trace.ts
+@@ -0,0 +1,18 @@
++import { AsyncLocalStorage } from 'node:async_hooks';
++
++export interface Trace {
++  /** The id of the request, or of the job, whose work is running. */
++  requestId: string;
++}
++
++const storage = new AsyncLocalStorage<Trace>();
++
++/** Runs `fn` with `requestId` as the current trace; everything awaited inside sees it. */
++export function runWithTrace<T>(requestId: string, fn: () => T): T {
++  return storage.run({ requestId }, fn);
++}
++
++/** The id of the request or job whose work is running, or null outside both. */
++export function currentRequestId(): string | null {
++  return storage.getStore()?.requestId ?? null;
++}
+diff --git a/test/api/metrics.test.ts b/test/api/metrics.test.ts
+index 887da45..5b3d24e 100644
+--- a/test/api/metrics.test.ts
++++ b/test/api/metrics.test.ts
+@@ -1,7 +1,7 @@
+ import assert from 'node:assert/strict';
+ import { afterEach, beforeEach, describe, it } from 'node:test';
+ import { buildApp, type LedgerApp } from '../../src/api/app.js';
+-import { registerMetrics, RequestMetrics } from '../../src/api/plugins/metrics.js';
++import { RequestMetrics } from '../../src/api/plugins/metrics.js';
+ import { openMemoryDatabase, type Database } from '../../src/core/db.js';
+ import { silentLogger } from '../../src/shared/logger.js';
+ 
+@@ -34,7 +34,6 @@ describe('metrics route', () => {
+   beforeEach(async () => {
+     db = openMemoryDatabase();
+     app = buildApp({ db, logger: silentLogger });
+-    registerMetrics(app);
+     await app.ready();
+   });
+ 

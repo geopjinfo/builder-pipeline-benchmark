@@ -1,0 +1,1 @@
+The `accounts` report of the reporting CLI (`npm run report -- accounts`) defaults to 10 rows. Change the default to 20 rows. Add an assertion for the new default to the existing CLI argument test in `test/report/cli.test.ts` (assert that `parseArgs(['accounts']).limit` equals 20, on a single line), and update the usage text that documents the default. Nothing else should change.

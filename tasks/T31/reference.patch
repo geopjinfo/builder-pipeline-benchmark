@@ -1,0 +1,112 @@
+diff --git a/docs/ARCHITECTURE.md b/docs/ARCHITECTURE.md
+index f871e16..20d65d1 100644
+--- a/docs/ARCHITECTURE.md
++++ b/docs/ARCHITECTURE.md
+@@ -51,7 +51,7 @@ Core tables: `schema_migrations`, `jobs`, `audit_log`, `domain_events`, `idempot
+ 
+ ## Data flow of a payment
+ 
+-1. `POST /payments` with `Idempotency-Key` → `PaymentService.createIdempotent` → the store replays or `create` runs.
++1. `POST /payments` or `POST /transfers` with `Idempotency-Key` → `createIdempotent` → the store replays or `create` runs, in one transaction.
+ 2. `create` checks the invoice is issued, currencies match and the amount fits what is owed, then inserts the
+    payment as `pending` with an audit row and a `payment.created` event.
+ 3. `POST /payments/:id/settle` → in one transaction: an entry on the account, the payment marked `settled`, an audit
+diff --git a/src/modules/transfers/routes.ts b/src/modules/transfers/routes.ts
+index 428ad03..3213fdd 100644
+--- a/src/modules/transfers/routes.ts
++++ b/src/modules/transfers/routes.ts
+@@ -3,12 +3,21 @@ import { idParamSchema, parseWith, toListResponse } from '../../core/schemas.js'
+ import type { ModuleContext, Services } from '../index.js';
+ import type { TransferFilter } from './repository.js';
+ import { batchCreateTransferSchema, createTransferSchema, listTransfersQuerySchema, updateTransferSchema } from './schema.js';
++import { z } from 'zod';
++
++const idempotencyHeaderSchema = z.string().trim().min(1).max(200);
+ 
+ export function registerTransferRoutes(app: FastifyInstance, context: ModuleContext & { services: Services }): void {
+   const service = context.services.transfers;
+ 
+   app.post('/transfers', { config: { permission: 'transfers:write' } }, async (request, reply) => {
+     const input = parseWith(createTransferSchema, request.body, 'transfer');
++    const header = request.headers['idempotency-key'];
++    if (typeof header === 'string') {
++      const key = parseWith(idempotencyHeaderSchema, header, 'Idempotency-Key');
++      const result = service.createIdempotent(key, input, request.actor, request.id);
++      return reply.status(result.statusCode).header('idempotency-replayed', result.replayed ? 'true' : 'false').send(result.body);
++    }
+     const created = service.create(input, request.actor, request.id);
+     return reply.status(201).send(created);
+   });
+diff --git a/src/modules/transfers/service.ts b/src/modules/transfers/service.ts
+index fe444c6..7588b3b 100644
+--- a/src/modules/transfers/service.ts
++++ b/src/modules/transfers/service.ts
+@@ -7,13 +7,19 @@ import type { Clock } from '../../shared/clock.js';
+ import type { Repositories } from '../index.js';
+ import type { Transfer, TransferFilter } from './repository.js';
+ import type { CreateTransferInput, UpdateTransferInput } from './schema.js';
+-import { CurrencyMismatchError, InsufficientFundsError } from '../../shared/errors.js';
++import { CurrencyMismatchError, IdempotencyMismatchError, InsufficientFundsError } from '../../shared/errors.js';
++import type { IdempotencyStore } from '../../core/idempotency.js';
++import { hashRequest } from '../../core/idempotency.js';
++
++export const transfersRoute = 'POST /transfers';
++
+ export interface TransferServiceDeps {
+   db: Database;
+   clock: Clock;
+   repos: Repositories;
+   audit: AuditLog;
+   events: EventOutbox;
++  idempotency: IdempotencyStore;
+ }
+ 
+ /**
+@@ -49,13 +55,14 @@ export class TransferService {
+     if (from.currency !== to.currency) {
+       throw new CurrencyMismatchError(from.currency, to.currency);
+     }
+-    if (!from.allowNegative) {
+-      const balance = this.deps.repos.accounts.balance(from.id).balanceCents;
+-      if (balance < input.amountCents) {
+-        throw new InsufficientFundsError(from.id, balance, input.amountCents);
+-      }
+-    }
+     return transaction(this.deps.db, () => {
++      // the balance is read inside the write transaction (BEGIN IMMEDIATE), so two parallel transfers cannot both pass
++      if (!from.allowNegative) {
++        const balance = this.deps.repos.accounts.balance(from.id).balanceCents;
++        if (balance < input.amountCents) {
++          throw new InsufficientFundsError(from.id, balance, input.amountCents);
++        }
++      }
+       const created = this.deps.repos.transfers.create(input);
+       this.deps.audit.record({ actor, action: 'transfer.created', entityType: 'transfer', entityId: created.id, after: created, requestId });
+       this.deps.events.publish('transfer.created', 'transfer', created.id, created);
+@@ -69,6 +76,26 @@ export class TransferService {
+     });
+   }
+ 
++  /**
++   * Creates a transfer once per Idempotency-Key. The lookup, the write and the stored reply share one transaction,
++   * so parallel requests with the same key wait for the first and then replay it.
++   */
++  createIdempotent(key: string, input: CreateTransferInput, actor: Actor, requestId: string | null): { statusCode: number; body: Transfer; replayed: boolean } {
++    const requestHash = hashRequest(input);
++    return transaction(this.deps.db, () => {
++      const stored = this.deps.idempotency.find(transfersRoute, key);
++      if (stored) {
++        if (stored.requestHash !== requestHash) {
++          throw new IdempotencyMismatchError(key);
++        }
++        return { statusCode: stored.statusCode, body: stored.body as Transfer, replayed: true };
++      }
++      const created = this.create(input, actor, requestId);
++      this.deps.idempotency.save(transfersRoute, key, requestHash, 201, created);
++      return { statusCode: 201, body: created, replayed: false };
++    });
++  }
++
+   /** Creates several transfers in one transaction: either every row is written or none is. */
+   createMany(inputs: CreateTransferInput[], actor: Actor, requestId: string | null): Transfer[] {
+     return transaction(this.deps.db, () => inputs.map((input) => this.create(input, actor, requestId)));

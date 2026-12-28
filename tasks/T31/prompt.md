@@ -1,0 +1,10 @@
+Transfers break under load. When several API processes share the database and move money from the same account at the same time, a strict account (`allowNegative: false`) goes below zero: each request reads the balance, finds it sufficient, and only then opens its write transaction, so parallel requests all pass the check. Also, `README.md` and `docs/CONVENTIONS.md` section 5 say that `POST /transfers` accepts an `Idempotency-Key` header, and the typed client sends it, but the route ignores it: a retried request creates a second transfer. Make transfers safe under concurrent requests.
+
+Behaviour:
+
+- The funds check of a transfer runs inside the write transaction, as `docs/CONVENTIONS.md` section 5 asks for every check that decides a write. With several processes or threads sending transfers from one strict account at once, the number that succeed is exactly the number the balance covers, every other request answers `insufficient_funds` (422), and the account never ends below zero. Every successful transfer still writes its two entries.
+- `POST /transfers` honours `Idempotency-Key` the way `POST /payments` does: the same key with the same body replays the first reply, with its status and the header `idempotency-replayed: true` (the first reply carries `idempotency-replayed: false`); the same key with another body answers `idempotency_mismatch` (422) with `details: { key }`. Keys are scoped per route, so a key used on payments does not collide with the same key on transfers.
+- When the same key and body arrive from several processes at once, exactly one transfer is created, every request answers 201 with that same transfer, one of them with `idempotency-replayed: false` and the others with `true`. No request answers 500. The lookup, the write and the stored reply belong to one transaction.
+- Update the request flow in `docs/ARCHITECTURE.md` so it names transfers beside payments.
+
+The tests should show the behaviour under real concurrency, not one request after another: the project runs on `node:sqlite`, so use several threads or processes on one database file. Keep the existing tests passing.

@@ -1,0 +1,186 @@
+diff --git a/src/api/migrations.ts b/src/api/migrations.ts
+index 69aa2c5..e0a9aa7 100644
+--- a/src/api/migrations.ts
++++ b/src/api/migrations.ts
+@@ -78,6 +78,14 @@ export const migrations: Migration[] = [
+       CREATE INDEX jobs_status_run_at_idx ON jobs (status, run_at);
+     `,
+   },
++  {
++    version: 5,
++    name: 'accounts_name_nocase',
++    up: `
++      DROP INDEX accounts_name_idx;
++      CREATE UNIQUE INDEX accounts_name_idx ON accounts (name COLLATE NOCASE);
++    `,
++  },
+ ];
+ 
+ function ensureMigrationsTable(db: Database): void {
+diff --git a/src/api/repositories/accounts.ts b/src/api/repositories/accounts.ts
+index 76c5ffc..4e8b75c 100644
+--- a/src/api/repositories/accounts.ts
++++ b/src/api/repositories/accounts.ts
+@@ -68,8 +68,11 @@ export class AccountRepository {
+     return row ? toAccount(row) : undefined;
+   }
+ 
++  /** Finds the account whose name equals `name` ignoring letter case. */
+   findByName(name: string): Account | undefined {
+-    const row = queryOne<AccountRow>(this.db, `SELECT ${columns} FROM accounts WHERE name = ?`, [name]);
++    const row = queryOne<AccountRow>(this.db, `SELECT ${columns} FROM accounts WHERE name = ? COLLATE NOCASE`, [
++      name,
++    ]);
+     return row ? toAccount(row) : undefined;
+   }
+ 
+diff --git a/src/api/repositories/index.ts b/src/api/repositories/index.ts
+index eb6e1c1..c03d386 100644
+--- a/src/api/repositories/index.ts
++++ b/src/api/repositories/index.ts
+@@ -1,4 +1,4 @@
+-import type { Database } from '../db.js';
++import { transaction, type Database } from '../db.js';
+ import type { Clock } from '../../shared/clock.js';
+ import { systemClock } from '../../shared/clock.js';
+ import { AccountRepository } from './accounts.js';
+@@ -9,6 +9,8 @@ export interface Repositories {
+   accounts: AccountRepository;
+   entries: EntryRepository;
+   apiKeys: ApiKeyRepository;
++  /** Runs `fn` inside one database transaction. */
++  transaction<T>(fn: () => T): T;
+ }
+ 
+ export function createRepositories(db: Database, clock: Clock = systemClock): Repositories {
+@@ -16,6 +18,7 @@ export function createRepositories(db: Database, clock: Clock = systemClock): Re
+     accounts: new AccountRepository(db, clock),
+     entries: new EntryRepository(db, clock),
+     apiKeys: new ApiKeyRepository(db, clock),
++    transaction: (fn) => transaction(db, fn),
+   };
+ }
+ 
+diff --git a/src/api/routes/accounts.ts b/src/api/routes/accounts.ts
+index 2fbf26a..11400c7 100644
+--- a/src/api/routes/accounts.ts
++++ b/src/api/routes/accounts.ts
+@@ -31,6 +31,7 @@ function requireAccount(repos: Repositories, id: string): Account {
+   return account;
+ }
+ 
++/** Throws when another account already uses `name`, compared ignoring letter case. */
+ function assertNameAvailable(repos: Repositories, name: string, exceptId?: string): void {
+   const existing = repos.accounts.findByName(name);
+   if (existing && existing.id !== exceptId) {
+@@ -43,8 +44,10 @@ export function registerAccountRoutes(app: FastifyInstance, options: AccountRout
+ 
+   app.post('/accounts', async (request, reply) => {
+     const input = parseWith(createAccountSchema, request.body, 'account');
+-    assertNameAvailable(repos, input.name);
+-    const account = repos.accounts.create(input);
++    const account = repos.transaction(() => {
++      assertNameAvailable(repos, input.name);
++      return repos.accounts.create(input);
++    });
+     return reply.status(201).send(account);
+   });
+ 
+@@ -63,11 +66,13 @@ export function registerAccountRoutes(app: FastifyInstance, options: AccountRout
+   app.patch('/accounts/:id', async (request) => {
+     const { id } = parseWith(idParamSchema, request.params, 'account id');
+     const input = parseWith(updateAccountSchema, request.body, 'account');
+-    requireAccount(repos, id);
+-    if (input.name !== undefined) {
+-      assertNameAvailable(repos, input.name, id);
+-    }
+-    const updated = repos.accounts.update(id, input);
++    const updated = repos.transaction(() => {
++      requireAccount(repos, id);
++      if (input.name !== undefined) {
++        assertNameAvailable(repos, input.name, id);
++      }
++      return repos.accounts.update(id, input);
++    });
+     if (!updated) {
+       throw new NotFoundError('Account', id);
+     }
+diff --git a/test/api/accounts.test.ts b/test/api/accounts.test.ts
+index facc2b5..7b7e640 100644
+--- a/test/api/accounts.test.ts
++++ b/test/api/accounts.test.ts
+@@ -59,6 +59,20 @@ describe('accounts routes', () => {
+     assert.equal(response.json().error.code, 'conflict');
+   });
+ 
++  it('rejects a duplicate name that differs only in letter case', async () => {
++    await createAccount(ctx, { name: 'Savings' });
++    const response = await ctx.app.inject({
++      method: 'POST',
++      url: '/accounts',
++      headers: ctx.headers,
++      payload: { name: ' SAVINGS ', type: 'asset' },
++    });
++    assert.equal(response.statusCode, 409);
++    assert.equal(response.json().error.code, 'conflict');
++    const list = await ctx.app.inject({ method: 'GET', url: '/accounts', headers: ctx.headers });
++    assert.equal(list.json().total, 1);
++  });
++
+   it('lists accounts sorted by name', async () => {
+     await createAccount(ctx, { name: 'Zeta' });
+     await createAccount(ctx, { name: 'Alpha', type: 'expense' });
+@@ -147,6 +161,31 @@ describe('accounts routes', () => {
+     assert.equal(response.statusCode, 409);
+   });
+ 
++  it('rejects renaming to a case variant of another account name', async () => {
++    const first = await createAccount(ctx, { name: 'First' });
++    await createAccount(ctx, { name: 'Second' });
++    const response = await ctx.app.inject({
++      method: 'PATCH',
++      url: `/accounts/${first.id}`,
++      headers: ctx.headers,
++      payload: { name: 'second' },
++    });
++    assert.equal(response.statusCode, 409);
++    assert.equal(response.json().error.code, 'conflict');
++  });
++
++  it('allows changing only the letter case of an account name', async () => {
++    const account = await createAccount(ctx, { name: 'Checking' });
++    const response = await ctx.app.inject({
++      method: 'PATCH',
++      url: `/accounts/${account.id}`,
++      headers: ctx.headers,
++      payload: { name: 'CHECKING' },
++    });
++    assert.equal(response.statusCode, 200);
++    assert.equal(response.json().name, 'CHECKING');
++  });
++
+   it('deletes an empty account', async () => {
+     const account = await createAccount(ctx);
+     const response = await ctx.app.inject({ method: 'DELETE', url: `/accounts/${account.id}`, headers: ctx.headers });
+diff --git a/test/api/migrations.test.ts b/test/api/migrations.test.ts
+index 3aeaad6..2b451af 100644
+--- a/test/api/migrations.test.ts
++++ b/test/api/migrations.test.ts
+@@ -35,6 +35,17 @@ describe('migrations', () => {
+     db.close();
+   });
+ 
++  it('rejects account names that differ only in letter case', () => {
++    const db = openMemoryDatabase();
++    runMigrations(db);
++    const insert = db.prepare(
++      "INSERT INTO accounts (id, name, type, currency, created_at, updated_at) VALUES (?, ?, 'asset', 'USD', '', '')",
++    );
++    insert.run('a', 'Checking');
++    assert.throws(() => insert.run('b', 'checking'), /UNIQUE/);
++    db.close();
++  });
++
+   it('creates the expected tables', () => {
+     const db = openMemoryDatabase();
+     runMigrations(db);

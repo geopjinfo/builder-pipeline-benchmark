@@ -1,0 +1,148 @@
+diff --git a/src/jobs/metrics.ts b/src/jobs/metrics.ts
+index 02e1ff8..88c9b7d 100644
+--- a/src/jobs/metrics.ts
++++ b/src/jobs/metrics.ts
+@@ -6,7 +6,8 @@ export type CounterName =
+   | 'failed'
+   | 'retried'
+   | 'timedOut'
+-  | 'dead';
++  | 'dead'
++  | 'recovered';
+ 
+ export interface MetricsSnapshot extends Record<CounterName, number> {
+   byType: Record<string, TypeMetrics>;
+@@ -29,6 +30,7 @@ const counterNames: CounterName[] = [
+   'retried',
+   'timedOut',
+   'dead',
++  'recovered',
+ ];
+ 
+ export class JobMetrics {
+diff --git a/src/jobs/queue.ts b/src/jobs/queue.ts
+index a9becaf..4e7f30c 100644
+--- a/src/jobs/queue.ts
++++ b/src/jobs/queue.ts
+@@ -156,7 +156,7 @@ export class JobQueue {
+       return;
+     }
+     this.running = true;
+-    this.loop = this.runLoop();
++    this.loop = this.recoverStale().then(() => this.runLoop());
+   }
+ 
+   async stop(): Promise<void> {
+@@ -173,6 +173,7 @@ export class JobQueue {
+   async drain(options: DrainOptions = {}): Promise<number> {
+     const maxJobs = options.maxJobs ?? Number.POSITIVE_INFINITY;
+     let processed = 0;
++    await this.recoverStale();
+ 
+     while (processed < maxJobs) {
+       const job = await this.store.claimNext(this.clock.now().toISOString());
+@@ -193,6 +194,61 @@ export class JobQueue {
+     return processed;
+   }
+ 
++  /**
++   * A job left in `running` by a process that died never finishes on its own. Once its timeout has passed since it
++   * was claimed (`updatedAt`), the interrupted attempt counts as failed: the job is retried with backoff or, on its
++   * last attempt, moved to the dead letters.
++   */
++  async recoverStale(): Promise<number> {
++    const now = this.clock.now();
++    let recovered = 0;
++    let page: Job[];
++    do {
++      page = (await this.store.listByStatus('running', 100)).filter((job) => this.isStale(job, now));
++      for (const job of page) {
++        await this.recoverOne(job, now);
++        recovered += 1;
++      }
++    } while (page.length > 0);
++    return recovered;
++  }
++
++  private isStale(job: Job, now: Date): boolean {
++    return new Date(job.updatedAt).getTime() + job.timeoutMs <= now.getTime();
++  }
++
++  private async recoverOne(job: Job, now: Date): Promise<void> {
++    const attempt = job.attempts + 1;
++    const message = 'Attempt interrupted';
++    this.metrics.increment('recovered');
++    this.metrics.increment('failed');
++    if (attempt >= job.maxAttempts) {
++      await this.store.update({
++        ...job,
++        status: 'dead',
++        attempts: attempt,
++        lastError: message,
++        updatedAt: now.toISOString(),
++        finishedAt: now.toISOString(),
++      });
++      this.metrics.increment('dead');
++      this.logger.warn('stale job moved to dead letters', { jobId: job.id, type: job.type, attempt });
++      return;
++    }
++    const runAt = new Date(now.getTime() + backoffDelay(attempt, this.backoff));
++    await this.store.update({
++      ...job,
++      status: 'pending',
++      attempts: attempt,
++      lastError: message,
++      runAt: runAt.toISOString(),
++      updatedAt: now.toISOString(),
++      finishedAt: null,
++    });
++    this.metrics.increment('retried');
++    this.logger.warn('stale job recovered, retry scheduled', { jobId: job.id, type: job.type, attempt, runAt: runAt.toISOString() });
++  }
++
+   async processOne(): Promise<boolean> {
+     const job = await this.store.claimNext(this.clock.now().toISOString());
+     if (!job) {
+diff --git a/test/jobs/queue.test.ts b/test/jobs/queue.test.ts
+index f222a63..3885986 100644
+--- a/test/jobs/queue.test.ts
++++ b/test/jobs/queue.test.ts
+@@ -38,6 +38,38 @@ describe('JobQueue', () => {
+     assert.equal(stored?.finishedAt, '2024-01-01T00:00:00.000Z');
+   });
+ 
++  it('recovers a job left running by a dead process', async () => {
++    const { queue, clock } = makeQueue();
++    let runs = 0;
++    queue.register('work', async () => {
++      runs += 1;
++    });
++    await queue.store.insert({
++      id: 'stale',
++      type: 'work',
++      payload: {},
++      status: 'running',
++      attempts: 0,
++      maxAttempts: 3,
++      timeoutMs: 1_000,
++      runAt: '2023-12-31T23:00:00.000Z',
++      idempotencyKey: null,
++      lastError: null,
++      createdAt: '2023-12-31T23:00:00.000Z',
++      updatedAt: '2023-12-31T23:00:00.000Z',
++      finishedAt: null,
++    });
++    assert.equal(await queue.recoverStale(), 1);
++    const recovered = await queue.getJob('stale');
++    assert.equal(recovered?.status, 'pending');
++    assert.equal(recovered?.attempts, 1);
++    assert.equal(recovered?.lastError, 'Attempt interrupted');
++    assert.equal(recovered?.runAt, new Date(clock.now().getTime() + 100).toISOString());
++    assert.equal(queue.metrics.get('recovered'), 1);
++    assert.equal(await queue.drain(), 1);
++    assert.equal(runs, 1);
++  });
++
+   it('passes a context to the handler', async () => {
+     const { queue } = makeQueue();
+     let context: unknown;

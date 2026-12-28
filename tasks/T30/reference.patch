@@ -1,0 +1,220 @@
+diff --git a/docs/CONVENTIONS.md b/docs/CONVENTIONS.md
+index 2f4bab0..591a47a 100644
+--- a/docs/CONVENTIONS.md
++++ b/docs/CONVENTIONS.md
+@@ -29,7 +29,8 @@ Services talk to other modules through `deps.repos.<module>` only. A service nev
+ - Resource paths are plural and kebab-case: `/recurring-rules`, `/exchange-rates`.
+ - Every module has `POST /<key>`, `POST /<key>/batch`, `GET /<key>`, `GET /<key>/:id`, `PATCH /<key>/:id` and
+   `DELETE /<key>/:id`. Extra routes are nested under the resource: `GET /invoices/:id/balance`.
+-- A state change is `POST /<key>/:id/<verb>`: `issue`, `pay`, `void`, `close`, `complete`, `settle`, `fail`.
++- A state change is `POST /<key>/:id/<verb>`: `issue`, `void`, `close`, `complete`, `settle`, `fail`. An invoice
++  becomes `paid` only when a settled payment covers its total; there is no route for it.
+ - Every route declares `config.permission` (section 4) or `config.public`. A route without either is a defect.
+ - Bodies are parsed with `parseWith(schema, body, subject)`; schemas are `.strict()`, so an unknown field is a
+   `validation_error` with path `(root)`.
+diff --git a/src/cli/commands/invoices.ts b/src/cli/commands/invoices.ts
+index a35889b..765035a 100644
+--- a/src/cli/commands/invoices.ts
++++ b/src/cli/commands/invoices.ts
+@@ -44,7 +44,6 @@ export const invoicesCommand: CliCommand = {
+       return { deleted: id };
+     },
+     issue: (client, args) => client.invoices.issue(requireId(args)),
+-    pay: (client, args) => client.invoices.pay(requireId(args)),
+     void: (client, args) => client.invoices.void(requireId(args)),
+   },
+ };
+diff --git a/src/client/invoices.ts b/src/client/invoices.ts
+index 3e621c0..993411d 100644
+--- a/src/client/invoices.ts
++++ b/src/client/invoices.ts
+@@ -46,11 +46,6 @@ export class InvoicesClient {
+     return this.http.post<Invoice>(`/invoices/${encodeURIComponent(id)}/issue`);
+   }
+ 
+-  /** POST /invoices/:id/pay */
+-  pay(id: string): Promise<Invoice> {
+-    return this.http.post<Invoice>(`/invoices/${encodeURIComponent(id)}/pay`);
+-  }
+-
+   /** POST /invoices/:id/void */
+   void(id: string): Promise<Invoice> {
+     return this.http.post<Invoice>(`/invoices/${encodeURIComponent(id)}/void`);
+diff --git a/src/modules/invoices/openapi.ts b/src/modules/invoices/openapi.ts
+index 2af632b..aba01e4 100644
+--- a/src/modules/invoices/openapi.ts
++++ b/src/modules/invoices/openapi.ts
+@@ -262,20 +262,6 @@ export const docs: ModuleDocs = {
+       },
+     }),
+   },
+-  '/invoices/{id}/pay': {
+-    post: operation({
+-      operationId: 'payInvoice',
+-      summary: 'Pay a invoice: issued -> paid',
+-      tags: ['invoices'],
+-      'x-permission': 'invoices:write',
+-      parameters: [idParameter],
+-      responses: {
+-        '200': jsonResponse('The invoice after the transition', ref('Invoice')),
+-        '404': errorResponse('No such invoice'),
+-        '409': errorResponse('The transition is not allowed from the current status'),
+-      },
+-    }),
+-  },
+   '/invoices/{id}/void': {
+     post: operation({
+       operationId: 'voidInvoice',
+diff --git a/src/modules/invoices/routes.ts b/src/modules/invoices/routes.ts
+index 0e74f3c..e2c2209 100644
+--- a/src/modules/invoices/routes.ts
++++ b/src/modules/invoices/routes.ts
+@@ -53,11 +53,6 @@ export function registerInvoiceRoutes(app: FastifyInstance, context: ModuleConte
+     return service.transition(id, 'issued', request.actor, request.id);
+   });
+ 
+-  app.post('/invoices/:id/pay', { config: { permission: 'invoices:write' } }, async (request) => {
+-    const { id } = parseWith(idParamSchema, request.params, 'invoice id');
+-    return service.transition(id, 'paid', request.actor, request.id);
+-  });
+-
+   app.post('/invoices/:id/void', { config: { permission: 'invoices:write' } }, async (request) => {
+     const { id } = parseWith(idParamSchema, request.params, 'invoice id');
+     return service.transition(id, 'void', request.actor, request.id);
+diff --git a/src/modules/invoices/service.ts b/src/modules/invoices/service.ts
+index dfb04d3..6d2be5c 100644
+--- a/src/modules/invoices/service.ts
++++ b/src/modules/invoices/service.ts
+@@ -13,6 +13,8 @@ export interface InvoiceBalance {
+   status: Invoice['status'];
+   totalCents: number;
+   paidCents: number;
++  /** Payments created but not yet settled or failed; they are reserved against the total. */
++  pendingCents: number;
+   outstandingCents: number;
+ }
+ export interface InvoiceServiceDeps {
+@@ -100,14 +102,24 @@ export class InvoiceService {
+     });
+   }
+ 
+-  /** The invoice state machine: issue: draft -> issued, pay: issued -> paid, void: draft|issued -> void. */
++  /**
++   * The invoice state machine: issue: draft -> issued, void: draft|issued -> void. `paid` is not a transition: the
++   * payments service sets it when a settlement covers the total. An invoice with payments cannot be voided.
++   */
+   transition(id: string, to: Invoice['status'], actor: Actor, requestId: string | null): Invoice {
+     const existing = this.get(id);
+-    const allowed = {"issued":["draft"],"paid":["issued"],"void":["draft","issued"]} as Record<string, string[]>;
++    const allowed = {"issued":["draft"],"void":["draft","issued"]} as Record<string, string[]>;
+     if (!(allowed[to] ?? []).includes(existing.status)) {
+       throw new InvalidTransitionError('Invoice', existing.status, to);
+     }
+     return transaction(this.deps.db, () => {
++      if (to === 'void') {
++        const pendingPayments = this.deps.repos.payments.countForInvoice(id, 'pending');
++        const settledPayments = this.deps.repos.payments.countForInvoice(id, 'settled');
++        if (pendingPayments > 0 || settledPayments > 0) {
++          throw new ConflictError('Invoice has payments and cannot be voided', { pendingPayments, settledPayments });
++        }
++      }
+       const updated = this.deps.repos.invoices.setStatus(id, to, to === 'paid' ? this.deps.clock.now().toISOString() : existing.paidAt);
+       if (!updated) {
+         throw new NotFoundError('Invoice', id);
+@@ -134,7 +146,8 @@ export class InvoiceService {
+   balance(id: string): InvoiceBalance {
+     const invoice = this.get(id);
+     const paidCents = this.deps.repos.invoices.paidCents(id);
+-    return { invoiceId: invoice.id, currency: invoice.currency, status: invoice.status, totalCents: invoice.totalCents, paidCents, outstandingCents: invoice.totalCents - paidCents };
++    const pendingCents = this.deps.repos.payments.sumForInvoice(id, 'pending');
++    return { invoiceId: invoice.id, currency: invoice.currency, status: invoice.status, totalCents: invoice.totalCents, paidCents, pendingCents, outstandingCents: invoice.totalCents - paidCents - pendingCents };
+   }
+ 
+   overdue(asOf: string): Invoice[] {
+diff --git a/src/modules/payments/repository.ts b/src/modules/payments/repository.ts
+index 374f822..a219242 100644
+--- a/src/modules/payments/repository.ts
++++ b/src/modules/payments/repository.ts
+@@ -206,6 +206,11 @@ export class PaymentRepository {
+     return next;
+   }
+ 
++  countForInvoice(invoiceId: string, status: Payment['status']): number {
++    const row = queryOne<{ count: number }>(this.db, 'SELECT COUNT(*) AS count FROM payments WHERE invoice_id = ? AND status = ?', [invoiceId, status]);
++    return Number(row?.count ?? 0);
++  }
++
+   sumForInvoice(invoiceId: string, status: Payment['status']): number {
+     const row = queryOne<{ total: number | null }>(this.db, 'SELECT SUM(amount_cents) AS total FROM payments WHERE invoice_id = ? AND status = ?', [invoiceId, status]);
+     return Number(row?.total ?? 0);
+diff --git a/src/modules/payments/service.ts b/src/modules/payments/service.ts
+index 8a09868..99e6380 100644
+--- a/src/modules/payments/service.ts
++++ b/src/modules/payments/service.ts
+@@ -54,7 +54,8 @@ export class PaymentService {
+     if (invoice.currency !== account.currency) {
+       throw new CurrencyMismatchError(invoice.currency, account.currency);
+     }
+-    const outstanding = invoice.totalCents - this.deps.repos.invoices.paidCents(invoice.id);
++    // pending payments are reserved against the total, so two open payments cannot both cover the same amount
++    const outstanding = invoice.totalCents - this.deps.repos.invoices.paidCents(invoice.id) - this.deps.repos.payments.sumForInvoice(invoice.id, 'pending');
+     if (input.amountCents > outstanding) {
+       throw new AmountExceedsBalanceError(outstanding, input.amountCents);
+     }
+diff --git a/test/helpers.ts b/test/helpers.ts
+index 2bed3b7..9e9b94d 100644
+--- a/test/helpers.ts
++++ b/test/helpers.ts
+@@ -167,7 +167,7 @@ export function sampleInvoice(overrides: Record<string, unknown> = {}): Record<s
+   return {
+     number: `INV-${String(nextSeq()).padStart(4, '0')}`,
+     currency: "USD",
+-    totalCents: 2500,
++    totalCents: 10000,
+     issuedOn: "2024-06-01",
+     dueOn: "2024-06-30",
+     ...overrides,
+diff --git a/test/integration/invoice-lifecycle.test.ts b/test/integration/invoice-lifecycle.test.ts
+index 71e9c1a..453456b 100644
+--- a/test/integration/invoice-lifecycle.test.ts
++++ b/test/integration/invoice-lifecycle.test.ts
+@@ -33,7 +33,8 @@ describe('invoice lifecycle', () => {
+     const settledFirst = await post(`/payments/${first.id}/settle`);
+     assert.equal(settledFirst.statusCode, 200);
+     let balance = (await ctx.app.inject({ method: 'GET', url: `/invoices/${invoice.id}/balance`, headers: ctx.headers })).json();
+-    assert.deepEqual([balance.status, balance.paidCents, balance.outstandingCents], ['issued', 6000, 4000]);
++    // the second payment is still pending, so it is reserved against the total
++    assert.deepEqual([balance.status, balance.paidCents, balance.pendingCents, balance.outstandingCents], ['issued', 6000, 4000, 0]);
+ 
+     const settledSecond = await post(`/payments/${second.id}/settle`);
+     assert.equal(settledSecond.statusCode, 200);
+@@ -62,13 +63,15 @@ describe('invoice lifecycle', () => {
+     assert.ok(events.includes('invoice.issued'));
+   });
+ 
+-  it('refuses to overpay across two pending payments once the first settles', async () => {
++  it('refuses a second pending payment that would overpay, and any payment once the invoice is paid', async () => {
+     const acme = await createCounterparty(ctx);
+     const account = await createAccount(ctx);
+     const invoice = await createInvoice(ctx, { counterpartyId: acme.id, totalCents: 5000 });
+     await post(`/invoices/${invoice.id}/issue`);
+     const a = await createPayment(ctx, { invoiceId: invoice.id, accountId: account.id, amountCents: 5000 });
+-    await createPayment(ctx, { invoiceId: invoice.id, accountId: account.id, amountCents: 5000 });
++    const second = await ctx.app.inject({ method: 'POST', url: '/payments', headers: ctx.headers, payload: { invoiceId: invoice.id, accountId: account.id, amountCents: 5000, paidOn: '2024-06-15', method: 'cash' } });
++    assert.equal(second.statusCode, 422);
++    assert.equal(second.json().error.code, 'amount_exceeds_balance');
+     assert.equal((await post(`/payments/${a.id}/settle`)).statusCode, 200);
+     const third = await ctx.app.inject({ method: 'POST', url: '/payments', headers: ctx.headers, payload: { invoiceId: invoice.id, accountId: account.id, amountCents: 1, paidOn: '2024-06-15', method: 'cash' } });
+     assert.equal(third.statusCode, 409);
+diff --git a/test/modules/invoices.test.ts b/test/modules/invoices.test.ts
+index 7f6e657..3cb100c 100644
+--- a/test/modules/invoices.test.ts
++++ b/test/modules/invoices.test.ts
+@@ -129,6 +129,6 @@ describe('invoices routes', () => {
+   it('reports the balance with no payments', async () => {
+     const invoice = await createInvoice(ctx, { totalCents: 12000 });
+     const response = await ctx.app.inject({ method: 'GET', url: `/invoices/${invoice.id}/balance`, headers: ctx.headers });
+-    assert.deepEqual(response.json(), { invoiceId: invoice.id, currency: 'USD', status: 'draft', totalCents: 12000, paidCents: 0, outstandingCents: 12000 });
++    assert.deepEqual(response.json(), { invoiceId: invoice.id, currency: 'USD', status: 'draft', totalCents: 12000, paidCents: 0, pendingCents: 0, outstandingCents: 12000 });
+   });
+ });

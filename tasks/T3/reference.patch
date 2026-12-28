@@ -1,0 +1,368 @@
+diff --git a/README.md b/README.md
+index ef4906d..ab4e927 100644
+--- a/README.md
++++ b/README.md
+@@ -44,13 +44,15 @@ Environment variables:
+ | `DELETE` | `/accounts/:id`          | Delete an account that has no entries         |
+ | `GET`    | `/accounts/:id/balance`  | Sum of the account's entries                  |
+ | `POST`   | `/entries`               | Create an entry                               |
+-| `GET`    | `/entries`               | List entries, `?limit&offset&accountId&category&from&to` |
++| `GET`    | `/entries`               | List entries, `?limit&offset&accountId&category&from&to`, or `?cursor` |
+ | `GET`    | `/entries/:id`           | Fetch one entry                               |
+ | `PATCH`  | `/entries/:id`           | Update an entry                               |
+ | `DELETE` | `/entries/:id`           | Delete an entry                               |
+ 
+ Amounts are integers in cents; positive values are inflows and negative values are outflows. Entry lists default to 20 items per page and allow at most 100.
+ 
++`GET /entries` supports two pagination modes. With `limit` and `offset` the response carries `pagination.limit`, `offset`, `total` and `hasMore`; a first page (no `offset`, or `offset=0`) also carries `nextCursor`. With `cursor` (never together with `offset`) the response carries `pagination.limit`, `hasMore` and `nextCursor`, which is `null` on the last page. Cursors are opaque strings; an unknown or malformed cursor is a `validation_error`. Entries are ordered by `occurredAt` and `createdAt` descending with `id` as a tiebreak, so a cursor walk returns each entry exactly once even while entries are inserted. A cursor only encodes a position in that order, not the filters: send the same `accountId`, `category`, `from` and `to` with every page. A cursor sent with different filters is not rejected; the walk continues from that position with the new filters.
++
+ Errors always have the shape:
+ 
+ ```json
+diff --git a/src/api/repositories/entries.ts b/src/api/repositories/entries.ts
+index 75e8831..12505e1 100644
+--- a/src/api/repositories/entries.ts
++++ b/src/api/repositories/entries.ts
+@@ -1,5 +1,6 @@
+ import { randomUUID } from 'node:crypto';
+ import { execute, queryAll, queryOne, type Database } from '../db.js';
++import { decodeCursor, encodeCursor } from '../schemas/common.js';
+ import type { CreateEntryInput, UpdateEntryInput } from '../schemas/entries.js';
+ import type { Clock } from '../../shared/clock.js';
+ import { systemClock } from '../../shared/clock.js';
+@@ -43,7 +44,32 @@ export interface EntryPage {
+   total: number;
+ }
+ 
++export interface EntryCursor {
++  occurredAt: string;
++  createdAt: string;
++  id: string;
++}
++
++export interface EntryCursorPage {
++  items: Entry[];
++  hasMore: boolean;
++}
++
+ const columns = 'id, account_id, amount_cents, category, memo, occurred_at, created_at, updated_at';
++const ordering = 'ORDER BY occurred_at DESC, created_at DESC, id DESC';
++
++export function encodeEntryCursor(entry: EntryCursor): string {
++  return encodeCursor([entry.occurredAt, entry.createdAt, entry.id]);
++}
++
++export function decodeEntryCursor(value: string): EntryCursor | undefined {
++  const parts = decodeCursor(value, 3);
++  if (!parts) {
++    return undefined;
++  }
++  const [occurredAt, createdAt, id] = parts as [string, string, string];
++  return { occurredAt, createdAt, id };
++}
+ 
+ function toEntry(row: EntryRow): Entry {
+   return {
+@@ -122,12 +148,23 @@ export class EntryRepository {
+     const countRow = queryOne<{ count: number }>(this.db, `SELECT COUNT(*) AS count FROM entries${clause}`, params);
+     const rows = queryAll<EntryRow>(
+       this.db,
+-      `SELECT ${columns} FROM entries${clause} ORDER BY occurred_at DESC, created_at DESC LIMIT ? OFFSET ?`,
++      `SELECT ${columns} FROM entries${clause} ${ordering} LIMIT ? OFFSET ?`,
+       [...params, page.limit, page.offset],
+     );
+     return { items: rows.map(toEntry), total: Number(countRow?.count ?? 0) };
+   }
+ 
++  listAfter(filter: EntryFilter, cursor: EntryCursor, limit: number): EntryCursorPage {
++    const { clause, params } = buildWhere(filter);
++    const after = `${clause ? `${clause} AND` : ' WHERE'} (occurred_at, created_at, id) < (?, ?, ?)`;
++    const rows = queryAll<EntryRow>(
++      this.db,
++      `SELECT ${columns} FROM entries${after} ${ordering} LIMIT ?`,
++      [...params, cursor.occurredAt, cursor.createdAt, cursor.id, limit + 1],
++    );
++    return { items: rows.slice(0, limit).map(toEntry), hasMore: rows.length > limit };
++  }
++
+   update(id: string, input: UpdateEntryInput): Entry | undefined {
+     const existing = this.findById(id);
+     if (!existing) {
+diff --git a/src/api/routes/entries.ts b/src/api/routes/entries.ts
+index 50bd9a2..50542d0 100644
+--- a/src/api/routes/entries.ts
++++ b/src/api/routes/entries.ts
+@@ -1,7 +1,7 @@
+ import type { FastifyInstance } from 'fastify';
+ import { NotFoundError, ValidationError } from '../../shared/errors.js';
+ import type { Repositories } from '../repositories/index.js';
+-import type { Entry, EntryFilter } from '../repositories/entries.js';
++import { decodeEntryCursor, encodeEntryCursor, type Entry, type EntryFilter } from '../repositories/entries.js';
+ import { idParamSchema, parseWith } from '../schemas/common.js';
+ import { createEntrySchema, listEntriesQuerySchema, updateEntrySchema } from '../schemas/entries.js';
+ 
+@@ -9,14 +9,28 @@ export interface EntryRouteOptions {
+   repos: Repositories;
+ }
+ 
++export interface OffsetPagination {
++  limit: number;
++  offset: number;
++  total: number;
++  hasMore: boolean;
++  nextCursor?: string | null;
++}
++
++export interface CursorPagination {
++  limit: number;
++  hasMore: boolean;
++  nextCursor: string | null;
++}
++
+ export interface EntryListResponse {
+   data: Entry[];
+-  pagination: {
+-    limit: number;
+-    offset: number;
+-    total: number;
+-    hasMore: boolean;
+-  };
++  pagination: OffsetPagination | CursorPagination;
++}
++
++function nextCursorFor(items: Entry[], hasMore: boolean): string | null {
++  const last = items[items.length - 1];
++  return hasMore && last ? encodeEntryCursor(last) : null;
+ }
+ 
+ function requireEntry(repos: Repositories, id: string): Entry {
+@@ -50,16 +64,28 @@ export function registerEntryRoutes(app: FastifyInstance, options: EntryRouteOpt
+     if (query.category) filter.category = query.category;
+     if (query.from) filter.from = query.from;
+     if (query.to) filter.to = query.to;
+-    const page = repos.entries.list(filter, { limit: query.limit, offset: query.offset });
+-    const body: EntryListResponse = {
+-      data: page.items,
+-      pagination: {
+-        limit: query.limit,
+-        offset: query.offset,
+-        total: page.total,
+-        hasMore: query.offset + page.items.length < page.total,
+-      },
+-    };
++
++    if (query.cursor !== undefined) {
++      const cursor = decodeEntryCursor(query.cursor);
++      if (!cursor) {
++        throw new ValidationError('Invalid query', [{ path: 'cursor', message: 'unknown or malformed cursor' }]);
++      }
++      const page = repos.entries.listAfter(filter, cursor, query.limit);
++      const body: EntryListResponse = {
++        data: page.items,
++        pagination: { limit: query.limit, hasMore: page.hasMore, nextCursor: nextCursorFor(page.items, page.hasMore) },
++      };
++      return body;
++    }
++
++    const offset = query.offset ?? 0;
++    const page = repos.entries.list(filter, { limit: query.limit, offset });
++    const hasMore = offset + page.items.length < page.total;
++    const pagination: OffsetPagination = { limit: query.limit, offset, total: page.total, hasMore };
++    if (offset === 0) {
++      pagination.nextCursor = nextCursorFor(page.items, hasMore);
++    }
++    const body: EntryListResponse = { data: page.items, pagination };
+     return body;
+   });
+ 
+diff --git a/src/api/schemas/common.ts b/src/api/schemas/common.ts
+index 433170c..e574147 100644
+--- a/src/api/schemas/common.ts
++++ b/src/api/schemas/common.ts
+@@ -20,6 +20,25 @@ export const amountCentsSchema = z
+   .refine((value) => value !== 0, { message: 'amount must not be zero' })
+   .refine((value) => Math.abs(value) <= Number.MAX_SAFE_INTEGER, { message: 'amount out of range' });
+ 
++export const cursorSchema = z.string().min(1).max(512);
++
++export function encodeCursor(parts: string[]): string {
++  return Buffer.from(JSON.stringify(parts), 'utf8').toString('base64url');
++}
++
++export function decodeCursor(value: string, length: number): string[] | undefined {
++  let parts: unknown;
++  try {
++    parts = JSON.parse(Buffer.from(value, 'base64url').toString('utf8'));
++  } catch {
++    return undefined;
++  }
++  if (!Array.isArray(parts) || parts.length !== length || !parts.every((part) => typeof part === 'string')) {
++    return undefined;
++  }
++  return parts as string[];
++}
++
+ export interface ValidationIssue {
+   path: string;
+   message: string;
+diff --git a/src/api/schemas/entries.ts b/src/api/schemas/entries.ts
+index 42ce715..c0c8ac7 100644
+--- a/src/api/schemas/entries.ts
++++ b/src/api/schemas/entries.ts
+@@ -1,5 +1,5 @@
+ import { z } from 'zod';
+-import { amountCentsSchema, isoDateSchema } from './common.js';
++import { amountCentsSchema, cursorSchema, isoDateSchema } from './common.js';
+ 
+ export const defaultPageLimit = 20;
+ export const maxPageLimit = 100;
+@@ -28,7 +28,8 @@ export const updateEntrySchema = z
+ export const listEntriesQuerySchema = z
+   .object({
+     limit: z.coerce.number().int().min(1).max(maxPageLimit).default(defaultPageLimit),
+-    offset: z.coerce.number().int().min(0).default(0),
++    offset: z.coerce.number().int().min(0).optional(),
++    cursor: cursorSchema.optional(),
+     accountId: z.uuid().optional(),
+     category: z.string().trim().min(1).max(60).optional(),
+     from: isoDateSchema.optional(),
+@@ -38,6 +39,10 @@ export const listEntriesQuerySchema = z
+   .refine((value) => value.from === undefined || value.to === undefined || value.from <= value.to, {
+     message: 'from must not be after to',
+     path: ['from'],
++  })
++  .refine((value) => value.cursor === undefined || value.offset === undefined, {
++    message: 'cursor and offset must not be combined',
++    path: ['cursor'],
+   });
+ 
+ export type CreateEntryInput = z.infer<typeof createEntrySchema>;
+diff --git a/test/api/entries.test.ts b/test/api/entries.test.ts
+index 0d6b75a..f0e0724 100644
+--- a/test/api/entries.test.ts
++++ b/test/api/entries.test.ts
+@@ -85,7 +85,8 @@ describe('entries routes', () => {
+     assert.equal(response.statusCode, 200);
+     const body = response.json();
+     assert.equal(body.data.length, 20);
+-    assert.deepEqual(body.pagination, { limit: 20, offset: 0, total: 25, hasMore: true });
++    assert.equal(typeof body.pagination.nextCursor, 'string');
++    assert.deepEqual(body.pagination, { limit: 20, offset: 0, total: 25, hasMore: true, nextCursor: body.pagination.nextCursor });
+   });
+ 
+   it('pages with limit and offset', async () => {
+@@ -108,6 +109,114 @@ describe('entries routes', () => {
+     assert.deepEqual(dates, ['2024-03-05', '2024-02-05', '2024-01-05']);
+   });
+ 
++  it('adds a null nextCursor to a complete first page only', async () => {
++    await createEntry(ctx, accountId);
++    await createEntry(ctx, accountId);
++    const first = await ctx.app.inject({ method: 'GET', url: '/entries?limit=5&offset=0', headers: ctx.headers });
++    assert.deepEqual(first.json().pagination, { limit: 5, offset: 0, total: 2, hasMore: false, nextCursor: null });
++    const second = await ctx.app.inject({ method: 'GET', url: '/entries?limit=1&offset=1', headers: ctx.headers });
++    assert.deepEqual(second.json().pagination, { limit: 1, offset: 1, total: 2, hasMore: false });
++  });
++
++  it('walks every entry once with cursors while entries are inserted', async () => {
++    for (let index = 1; index <= 5; index += 1) {
++      await createEntry(ctx, accountId, { occurredAt: `2024-06-0${index}` });
++    }
++    const seen: string[] = [];
++    const first = await ctx.app.inject({ method: 'GET', url: '/entries?limit=2', headers: ctx.headers });
++    assert.equal(first.statusCode, 200);
++    let body = first.json();
++    assert.deepEqual(body.data.map((entry: { occurredAt: string }) => entry.occurredAt), ['2024-06-05', '2024-06-04']);
++    seen.push(...body.data.map((entry: { id: string }) => entry.id));
++
++    const inserted = await createEntry(ctx, accountId, { occurredAt: '2024-06-30' });
++
++    let pages = 1;
++    while (body.pagination.nextCursor !== null) {
++      const response = await ctx.app.inject({
++        method: 'GET',
++        url: `/entries?limit=2&cursor=${encodeURIComponent(body.pagination.nextCursor)}`,
++        headers: ctx.headers,
++      });
++      assert.equal(response.statusCode, 200);
++      body = response.json();
++      assert.deepEqual(Object.keys(body.pagination).sort(), ['hasMore', 'limit', 'nextCursor']);
++      assert.equal(body.pagination.limit, 2);
++      seen.push(...body.data.map((entry: { id: string }) => entry.id));
++      pages += 1;
++    }
++    assert.equal(pages, 3);
++    assert.equal(body.pagination.hasMore, false);
++    assert.equal(seen.length, 5);
++    assert.equal(new Set(seen).size, 5);
++    assert.equal(seen.includes(inserted.id), false);
++  });
++
++  it('breaks ties between identical sort keys by id', async () => {
++    const ids: string[] = [];
++    for (let index = 0; index < 4; index += 1) {
++      ids.push((await createEntry(ctx, accountId)).id);
++    }
++    const expected = [...ids].sort().reverse();
++    const first = await ctx.app.inject({ method: 'GET', url: '/entries?limit=3', headers: ctx.headers });
++    const second = await ctx.app.inject({
++      method: 'GET',
++      url: `/entries?limit=3&cursor=${first.json().pagination.nextCursor}`,
++      headers: ctx.headers,
++    });
++    const walked = [...first.json().data, ...second.json().data].map((entry: { id: string }) => entry.id);
++    assert.deepEqual(walked, expected);
++    const offset = await ctx.app.inject({ method: 'GET', url: '/entries?limit=4', headers: ctx.headers });
++    assert.deepEqual(offset.json().data.map((entry: { id: string }) => entry.id), expected);
++  });
++
++  it('applies filters to cursor pages', async () => {
++    const other = await createAccount(ctx, { name: 'Card', type: 'liability' });
++    for (let index = 1; index <= 3; index += 1) {
++      await createEntry(ctx, accountId, { category: 'food', occurredAt: `2024-06-0${index}` });
++      await createEntry(ctx, other.id, { category: 'food', occurredAt: `2024-06-0${index}` });
++    }
++    const first = await ctx.app.inject({
++      method: 'GET',
++      url: `/entries?limit=2&accountId=${accountId}&category=food`,
++      headers: ctx.headers,
++    });
++    assert.equal(first.json().pagination.total, 3);
++    const second = await ctx.app.inject({
++      method: 'GET',
++      url: `/entries?limit=2&accountId=${accountId}&category=food&cursor=${first.json().pagination.nextCursor}`,
++      headers: ctx.headers,
++    });
++    const body = second.json();
++    assert.equal(body.data.length, 1);
++    assert.equal(body.data[0].accountId, accountId);
++    assert.equal(body.data[0].occurredAt, '2024-06-01');
++    assert.deepEqual(body.pagination, { limit: 2, hasMore: false, nextCursor: null });
++  });
++
++  it('rejects a cursor combined with an offset', async () => {
++    await createEntry(ctx, accountId);
++    await createEntry(ctx, accountId);
++    const first = await ctx.app.inject({ method: 'GET', url: '/entries?limit=1', headers: ctx.headers });
++    const response = await ctx.app.inject({
++      method: 'GET',
++      url: `/entries?cursor=${first.json().pagination.nextCursor}&offset=1`,
++      headers: ctx.headers,
++    });
++    assert.equal(response.statusCode, 400);
++    assert.equal(response.json().error.code, 'validation_error');
++    assert.equal(response.json().error.details[0].path, 'cursor');
++  });
++
++  it('rejects an unknown or malformed cursor', async () => {
++    for (const cursor of ['nonsense', Buffer.from('{"a":1}').toString('base64url'), Buffer.from('["x"]').toString('base64url')]) {
++      const response = await ctx.app.inject({ method: 'GET', url: `/entries?cursor=${cursor}`, headers: ctx.headers });
++      assert.equal(response.statusCode, 400, cursor);
++      assert.equal(response.json().error.code, 'validation_error');
++      assert.equal(response.json().error.details[0].path, 'cursor');
++    }
++  });
++
+   it('rejects a limit above the maximum', async () => {
+     const response = await ctx.app.inject({ method: 'GET', url: '/entries?limit=500', headers: ctx.headers });
+     assert.equal(response.statusCode, 400);

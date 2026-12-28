@@ -1,0 +1,294 @@
+diff --git a/README.md b/README.md
+index ef4906d..d0f89ce 100644
+--- a/README.md
++++ b/README.md
+@@ -44,13 +44,16 @@ Environment variables:
+ | `DELETE` | `/accounts/:id`          | Delete an account that has no entries         |
+ | `GET`    | `/accounts/:id/balance`  | Sum of the account's entries                  |
+ | `POST`   | `/entries`               | Create an entry                               |
+-| `GET`    | `/entries`               | List entries, `?limit&offset&accountId&category&from&to` |
++| `GET`    | `/entries`               | List entries, `?limit&offset&accountId&category&from&to&includeDeleted` |
+ | `GET`    | `/entries/:id`           | Fetch one entry                               |
+ | `PATCH`  | `/entries/:id`           | Update an entry                               |
+-| `DELETE` | `/entries/:id`           | Delete an entry                               |
++| `DELETE` | `/entries/:id`           | Delete an entry (soft delete, restorable)     |
++| `POST`   | `/entries/:id/restore`   | Restore a deleted entry                       |
+ 
+ Amounts are integers in cents; positive values are inflows and negative values are outflows. Entry lists default to 20 items per page and allow at most 100.
+ 
++Deleting an entry marks it deleted (`deletedAt`) instead of removing it. A deleted entry is not listed, fetched, updated, counted in balances or included in reports, and `DELETE /accounts/:id` still counts it. `GET /entries?includeDeleted=true` lists deleted entries too, and `POST /entries/:id/restore` brings one back.
++
+ Errors always have the shape:
+ 
+ ```json
+diff --git a/src/api/migrations.ts b/src/api/migrations.ts
+index 69aa2c5..39d2567 100644
+--- a/src/api/migrations.ts
++++ b/src/api/migrations.ts
+@@ -78,6 +78,14 @@ export const migrations: Migration[] = [
+       CREATE INDEX jobs_status_run_at_idx ON jobs (status, run_at);
+     `,
+   },
++  {
++    version: 5,
++    name: 'entries_deleted_at',
++    up: `
++      ALTER TABLE entries ADD COLUMN deleted_at TEXT;
++      CREATE INDEX entries_deleted_idx ON entries (deleted_at);
++    `,
++  },
+ ];
+ 
+ function ensureMigrationsTable(db: Database): void {
+diff --git a/src/api/repositories/accounts.ts b/src/api/repositories/accounts.ts
+index 76c5ffc..47c9ca5 100644
+--- a/src/api/repositories/accounts.ts
++++ b/src/api/repositories/accounts.ts
+@@ -120,7 +120,7 @@ export class AccountRepository {
+   balance(id: string): { balanceCents: number; entryCount: number } {
+     const row = queryOne<{ total: number | null; count: number }>(
+       this.db,
+-      'SELECT SUM(amount_cents) AS total, COUNT(*) AS count FROM entries WHERE account_id = ?',
++      'SELECT SUM(amount_cents) AS total, COUNT(*) AS count FROM entries WHERE account_id = ? AND deleted_at IS NULL',
+       [id],
+     );
+     return {
+diff --git a/src/api/repositories/entries.ts b/src/api/repositories/entries.ts
+index 75e8831..f59e0a8 100644
+--- a/src/api/repositories/entries.ts
++++ b/src/api/repositories/entries.ts
+@@ -13,6 +13,7 @@ export interface Entry {
+   occurredAt: string;
+   createdAt: string;
+   updatedAt: string;
++  deletedAt: string | null;
+ }
+ 
+ interface EntryRow {
+@@ -24,6 +25,7 @@ interface EntryRow {
+   occurred_at: string;
+   created_at: string;
+   updated_at: string;
++  deleted_at: string | null;
+ }
+ 
+ export interface EntryFilter {
+@@ -31,6 +33,7 @@ export interface EntryFilter {
+   category?: string;
+   from?: string;
+   to?: string;
++  includeDeleted?: boolean;
+ }
+ 
+ export interface Page {
+@@ -43,7 +46,7 @@ export interface EntryPage {
+   total: number;
+ }
+ 
+-const columns = 'id, account_id, amount_cents, category, memo, occurred_at, created_at, updated_at';
++const columns = 'id, account_id, amount_cents, category, memo, occurred_at, created_at, updated_at, deleted_at';
+ 
+ function toEntry(row: EntryRow): Entry {
+   return {
+@@ -55,12 +58,16 @@ function toEntry(row: EntryRow): Entry {
+     occurredAt: row.occurred_at,
+     createdAt: row.created_at,
+     updatedAt: row.updated_at,
++    deletedAt: row.deleted_at,
+   };
+ }
+ 
+ function buildWhere(filter: EntryFilter): { clause: string; params: unknown[] } {
+   const conditions: string[] = [];
+   const params: unknown[] = [];
++  if (!filter.includeDeleted) {
++    conditions.push('deleted_at IS NULL');
++  }
+   if (filter.accountId) {
+     conditions.push('account_id = ?');
+     params.push(filter.accountId);
+@@ -98,8 +105,9 @@ export class EntryRepository {
+       occurredAt: input.occurredAt,
+       createdAt: now,
+       updatedAt: now,
++      deletedAt: null,
+     };
+-    execute(this.db, `INSERT INTO entries (${columns}) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, [
++    execute(this.db, `INSERT INTO entries (${columns}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, [
+       entry.id,
+       entry.accountId,
+       entry.amountCents,
+@@ -108,6 +116,7 @@ export class EntryRepository {
+       entry.occurredAt,
+       entry.createdAt,
+       entry.updatedAt,
++      entry.deletedAt,
+     ]);
+     return entry;
+   }
+@@ -150,11 +159,26 @@ export class EntryRepository {
+     return next;
+   }
+ 
++  // Deletion is a soft delete: the row stays so that it can be restored and so that the account keeps its history.
+   delete(id: string): boolean {
+-    const result = execute(this.db, 'DELETE FROM entries WHERE id = ?', [id]);
++    const now = this.clock.now().toISOString();
++    const result = execute(this.db, 'UPDATE entries SET deleted_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL', [
++      now,
++      now,
++      id,
++    ]);
+     return result.changes > 0;
+   }
+ 
++  restore(id: string): Entry | undefined {
++    const now = this.clock.now().toISOString();
++    const result = execute(this.db, 'UPDATE entries SET deleted_at = NULL, updated_at = ? WHERE id = ? AND deleted_at IS NOT NULL', [
++      now,
++      id,
++    ]);
++    return result.changes > 0 ? this.findById(id) : undefined;
++  }
++
+   countByAccount(accountId: string): number {
+     const row = queryOne<{ count: number }>(this.db, 'SELECT COUNT(*) AS count FROM entries WHERE account_id = ?', [
+       accountId,
+diff --git a/src/api/routes/entries.ts b/src/api/routes/entries.ts
+index 50bd9a2..b20fa71 100644
+--- a/src/api/routes/entries.ts
++++ b/src/api/routes/entries.ts
+@@ -19,9 +19,10 @@ export interface EntryListResponse {
+   };
+ }
+ 
++// A deleted entry is invisible to the single-entry routes; only the list with includeDeleted and restore see it.
+ function requireEntry(repos: Repositories, id: string): Entry {
+   const entry = repos.entries.findById(id);
+-  if (!entry) {
++  if (!entry || entry.deletedAt !== null) {
+     throw new NotFoundError('Entry', id);
+   }
+   return entry;
+@@ -50,6 +51,7 @@ export function registerEntryRoutes(app: FastifyInstance, options: EntryRouteOpt
+     if (query.category) filter.category = query.category;
+     if (query.from) filter.from = query.from;
+     if (query.to) filter.to = query.to;
++    if (query.includeDeleted) filter.includeDeleted = true;
+     const page = repos.entries.list(filter, { limit: query.limit, offset: query.offset });
+     const body: EntryListResponse = {
+       data: page.items,
+@@ -88,4 +90,13 @@ export function registerEntryRoutes(app: FastifyInstance, options: EntryRouteOpt
+     repos.entries.delete(id);
+     return reply.status(204).send();
+   });
++
++  app.post('/entries/:id/restore', async (request) => {
++    const { id } = parseWith(idParamSchema, request.params, 'entry id');
++    const restored = repos.entries.restore(id);
++    if (!restored) {
++      throw new NotFoundError('Entry', id);
++    }
++    return restored;
++  });
+ }
+diff --git a/src/api/schemas/entries.ts b/src/api/schemas/entries.ts
+index 42ce715..8fb7267 100644
+--- a/src/api/schemas/entries.ts
++++ b/src/api/schemas/entries.ts
+@@ -33,6 +33,10 @@ export const listEntriesQuerySchema = z
+     category: z.string().trim().min(1).max(60).optional(),
+     from: isoDateSchema.optional(),
+     to: isoDateSchema.optional(),
++    includeDeleted: z
++      .enum(['true', 'false'])
++      .optional()
++      .transform((value) => value === 'true'),
+   })
+   .strict()
+   .refine((value) => value.from === undefined || value.to === undefined || value.from <= value.to, {
+diff --git a/src/report/queries.ts b/src/report/queries.ts
+index d2c33a4..7623e5e 100644
+--- a/src/report/queries.ts
++++ b/src/report/queries.ts
+@@ -34,8 +34,9 @@ export interface AccountQueryOptions extends MonthRange {
+   currency?: string;
+ }
+ 
++// Every report reads live entries only; a deleted entry is kept for restore but is not part of any total.
+ function monthBounds(range: MonthRange): { conditions: string[]; params: unknown[] } {
+-  const conditions: string[] = [];
++  const conditions: string[] = ['e.deleted_at IS NULL'];
+   const params: unknown[] = [];
+   if (range.from) {
+     conditions.push('e.occurred_at >= ?');
+diff --git a/test/api/balance.test.ts b/test/api/balance.test.ts
+index e831cb5..8089d9d 100644
+--- a/test/api/balance.test.ts
++++ b/test/api/balance.test.ts
+@@ -61,4 +61,14 @@ describe('GET /accounts/:id/balance', () => {
+     const response = await ctx.app.inject({ method: 'GET', url: `/accounts/${account.id}/balance`, headers: ctx.headers });
+     assert.equal(response.json().balanceCents, 0);
+   });
++
++  it('counts a restored entry again', async () => {
++    const account = await createAccount(ctx);
++    const entry = await createEntry(ctx, account.id, { amountCents: 1234 });
++    await ctx.app.inject({ method: 'DELETE', url: `/entries/${entry.id}`, headers: ctx.headers });
++    await ctx.app.inject({ method: 'POST', url: `/entries/${entry.id}/restore`, headers: ctx.headers });
++    const response = await ctx.app.inject({ method: 'GET', url: `/accounts/${account.id}/balance`, headers: ctx.headers });
++    assert.equal(response.json().balanceCents, 1234);
++    assert.equal(response.json().entryCount, 1);
++  });
+ });
+diff --git a/test/api/entries.test.ts b/test/api/entries.test.ts
+index 0d6b75a..b4d8ef4 100644
+--- a/test/api/entries.test.ts
++++ b/test/api/entries.test.ts
+@@ -202,4 +202,24 @@ describe('entries routes', () => {
+     const again = await ctx.app.inject({ method: 'DELETE', url: `/entries/${entry.id}`, headers: ctx.headers });
+     assert.equal(again.statusCode, 404);
+   });
++
++  it('hides a deleted entry from the list unless includeDeleted=true', async () => {
++    const entry = await createEntry(ctx, accountId);
++    await ctx.app.inject({ method: 'DELETE', url: `/entries/${entry.id}`, headers: ctx.headers });
++    const hidden = await ctx.app.inject({ method: 'GET', url: '/entries', headers: ctx.headers });
++    assert.equal(hidden.json().pagination.total, 0);
++    const shown = await ctx.app.inject({ method: 'GET', url: '/entries?includeDeleted=true', headers: ctx.headers });
++    assert.equal(shown.json().pagination.total, 1);
++    assert.equal(shown.json().data[0].deletedAt, '2024-06-15T12:00:00.000Z');
++  });
++
++  it('restores a deleted entry', async () => {
++    const entry = await createEntry(ctx, accountId);
++    await ctx.app.inject({ method: 'DELETE', url: `/entries/${entry.id}`, headers: ctx.headers });
++    const response = await ctx.app.inject({ method: 'POST', url: `/entries/${entry.id}/restore`, headers: ctx.headers });
++    assert.equal(response.statusCode, 200);
++    assert.equal(response.json().deletedAt, null);
++    const again = await ctx.app.inject({ method: 'POST', url: `/entries/${entry.id}/restore`, headers: ctx.headers });
++    assert.equal(again.statusCode, 404);
++  });
+ });
+diff --git a/test/report/report.test.ts b/test/report/report.test.ts
+index 4f201d2..9a9d14f 100644
+--- a/test/report/report.test.ts
++++ b/test/report/report.test.ts
+@@ -22,6 +22,17 @@ describe('report queries', () => {
+     db.close();
+   });
+ 
++  it('ignores deleted entries in every report', () => {
++    const scratch = openMemoryDatabase();
++    runMigrations(scratch);
++    seedLedger(scratch);
++    scratch.prepare("UPDATE entries SET deleted_at = '2024-06-10T00:00:00.000Z' WHERE category = 'dining'").run();
++    assert.equal(categoryTotals(scratch).some((row) => row.category === 'dining'), false);
++    assert.equal(monthlySummary(scratch).find((row) => row.month === '2024-06')?.entryCount, 1);
++    assert.equal(topAccounts(scratch, { limit: 10 }).find((row) => row.name === 'Credit Card')?.entryCount, 1);
++    scratch.close();
++  });
++
+   it('summarises by month', () => {
+     const rows = monthlySummary(db);
+     assert.deepEqual(rows.map((row) => row.month), ['2024-04', '2024-05', '2024-06']);

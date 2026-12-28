@@ -1,0 +1,252 @@
+diff --git a/docs/CONVENTIONS.md b/docs/CONVENTIONS.md
+index 2f4bab0..fa2bf0f 100644
+--- a/docs/CONVENTIONS.md
++++ b/docs/CONVENTIONS.md
+@@ -72,6 +72,11 @@ A missing or unknown key is 401 before any permission check. The 401 body never
+ - A list route runs at most two SQL statements per request: one count and one page. Relations are not expanded.
+ - A detail route runs one statement for the entity and at most one per declared relation.
+ - `queryCounter(db)` counts statements per connection; tests of the budget reset it before the request.
++- Batch operations have a statement budget too, and a test holds each one: `run-due` runs at most
++  `1 + rules x (2 + 2 x occurrences)` statements (one read and one write per rule, one entry and one audit row per
++  occurrence, one transaction per rule); webhook `dispatch` runs at most `3 + events + webhooks + 2 x deliveries`
++  (the webhooks are read once per run, two statements per delivery, one outcome statement per webhook); the budget
++  report `budgetVsActual` runs at most two statements for any number of budgets.
+ - The rate limiter (`src/api/plugins/rate-limit.ts`) is optional and counts writes per key in aligned windows. When it
+   refuses, the answer is `rate_limited` (429) with `retry-after` and the `ratelimit-*` headers.
+ 
+diff --git a/src/modules/recurring-rules/repository.ts b/src/modules/recurring-rules/repository.ts
+index 169e2fd..7823c7c 100644
+--- a/src/modules/recurring-rules/repository.ts
++++ b/src/modules/recurring-rules/repository.ts
+@@ -200,13 +200,10 @@ export class RecurringRuleRepository {
+     return queryAll<RecurringRuleRow>(this.db, `SELECT ${columns} FROM recurring_rules WHERE active = 1 AND next_run_on <= ? ORDER BY next_run_on, created_at`, [asOf]).map(toRecurringRule);
+   }
+ 
+-  advance(id: string, nextRunOn: string, lastRunOn: string): RecurringRule | undefined {
+-    const existing = this.findById(id);
+-    if (!existing) {
+-      return undefined;
+-    }
+-    const next: RecurringRule = { ...existing, nextRunOn, lastRunOn, runCount: existing.runCount + 1, updatedAt: this.clock.now().toISOString() };
+-    execute(this.db, 'UPDATE recurring_rules SET next_run_on = ?, last_run_on = ?, run_count = ?, updated_at = ? WHERE id = ?', [nextRunOn, lastRunOn, next.runCount, next.updatedAt, id]);
++  /** Moves the rule past the occurrences it just produced: one statement for the whole run, `runs` occurrences. */
++  advance(rule: RecurringRule, nextRunOn: string, lastRunOn: string, runs: number): RecurringRule {
++    const next: RecurringRule = { ...rule, nextRunOn, lastRunOn, runCount: rule.runCount + runs, updatedAt: this.clock.now().toISOString() };
++    execute(this.db, 'UPDATE recurring_rules SET next_run_on = ?, last_run_on = ?, run_count = ?, updated_at = ? WHERE id = ?', [nextRunOn, lastRunOn, next.runCount, next.updatedAt, rule.id]);
+     return next;
+   }
+ 
+diff --git a/src/modules/recurring-rules/service.ts b/src/modules/recurring-rules/service.ts
+index d2f8ad1..38bb916 100644
+--- a/src/modules/recurring-rules/service.ts
++++ b/src/modules/recurring-rules/service.ts
+@@ -117,32 +117,35 @@ export class RecurringRuleService {
+   }
+ 
+   /**
+-   * Creates one entry per occurrence from nextRunOn up to and including asOf, then moves nextRunOn past asOf.
++   * Creates one entry per occurrence from nextRunOn up to and including asOf, then moves nextRunOn past asOf. The
++   * whole run of a rule is one transaction (CONVENTIONS.md §5 and §6): a failure midway leaves no entry and does not
++   * move the rule, and the rule row is read once and written once.
+    */
+   materialize(id: string, asOf: string, actor: Actor, requestId: string | null): MaterializeResult {
+-    let rule = this.get(id);
+-    let created = 0;
+-    while (rule.active && rule.nextRunOn <= asOf) {
+-      const current = rule;
+-      rule = transaction(this.deps.db, () => {
++    const rule = this.get(id);
++    if (!rule.active || rule.nextRunOn > asOf) {
++      return { ruleId: id, created: 0, nextRunOn: rule.nextRunOn };
++    }
++    return transaction(this.deps.db, () => {
++      let occurredAt = rule.nextRunOn;
++      let created = 0;
++      while (occurredAt <= asOf) {
+         const entry = this.deps.repos.entries.create({
+-          accountId: current.accountId,
+-          amountCents: current.amountCents,
+-          category: current.category,
+-          memo: current.memo,
+-          occurredAt: current.nextRunOn,
+-          counterpartyId: current.counterpartyId,
++          accountId: rule.accountId,
++          amountCents: rule.amountCents,
++          category: rule.category,
++          memo: rule.memo,
++          occurredAt,
++          counterpartyId: rule.counterpartyId,
+         });
+-        const advanced = this.deps.repos.recurringRules.advance(current.id, nextOccurrence(current.nextRunOn, current.cadence), current.nextRunOn);
+-        if (!advanced) {
+-          throw new NotFoundError('RecurringRule', current.id);
+-        }
+-        this.deps.audit.record({ actor, action: 'recurring-rule.materialized', entityType: 'recurring-rule', entityId: current.id, after: { entryId: entry.id, occurredAt: current.nextRunOn }, requestId });
+-        return advanced;
+-      });
+-      created += 1;
+-    }
+-    return { ruleId: id, created, nextRunOn: rule.nextRunOn };
++        this.deps.audit.record({ actor, action: 'recurring-rule.materialized', entityType: 'recurring-rule', entityId: rule.id, after: { entryId: entry.id, occurredAt }, requestId });
++        created += 1;
++        occurredAt = nextOccurrence(occurredAt, rule.cadence);
++      }
++      const lastRunOn = created > 0 ? (() => { let last = rule.nextRunOn; for (let i = 1; i < created; i += 1) last = nextOccurrence(last, rule.cadence); return last; })() : rule.nextRunOn;
++      const advanced = this.deps.repos.recurringRules.advance(rule, occurredAt, lastRunOn, created);
++      return { ruleId: id, created, nextRunOn: advanced.nextRunOn };
++    });
+   }
+ 
+   /** Runs every due rule. The job and the run-due route both call this. */
+diff --git a/src/modules/webhooks/repository.ts b/src/modules/webhooks/repository.ts
+index e31c156..e6b0251 100644
+--- a/src/modules/webhooks/repository.ts
++++ b/src/modules/webhooks/repository.ts
+@@ -203,9 +203,14 @@ export class WebhookRepository {
+     return Number(row?.count ?? 0);
+   }
+ 
+-  /** The active webhooks subscribed to an event name. The events list is JSON, so the filter runs in memory. */
++  /** Every active webhook, once per dispatch run; the caller filters by event name in memory (the list is JSON). */
++  active(): Webhook[] {
++    return queryAll<WebhookRow>(this.db, `SELECT ${columns} FROM webhooks WHERE active = 1 ORDER BY created_at, id`).map(toWebhook);
++  }
++
++  /** The active webhooks subscribed to an event name. */
+   activeFor(eventName: string): Webhook[] {
+-    return queryAll<WebhookRow>(this.db, `SELECT ${columns} FROM webhooks WHERE active = 1 ORDER BY created_at, id`).map(toWebhook).filter((hook) => hook.events.includes(eventName));
++    return this.active().filter((hook) => hook.events.includes(eventName));
+   }
+ 
+   createDelivery(webhookId: string, eventId: string, eventName: string): WebhookDelivery {
+@@ -214,11 +219,15 @@ export class WebhookRepository {
+     return delivery;
+   }
+ 
+-  finishDelivery(id: string, status: 'delivered' | 'failed', responseStatus: number | null, lastError: string | null): WebhookDelivery | undefined {
++  finishDelivery(delivery: WebhookDelivery, status: 'delivered' | 'failed', responseStatus: number | null, lastError: string | null): WebhookDelivery | undefined {
++    const id = delivery.id;
+     const now = this.clock.now().toISOString();
+-    execute(this.db, 'UPDATE webhook_deliveries SET status = ?, attempts = attempts + 1, response_status = ?, last_error = ?, delivered_at = ? WHERE id = ?', [status, responseStatus, lastError, status === 'delivered' ? now : null, id]);
+-    const row = queryOne<WebhookDeliveryRow>(this.db, `SELECT ${deliveryColumns} FROM webhook_deliveries WHERE id = ?`, [id]);
+-    return row ? toDelivery(row) : undefined;
++    const result = execute(this.db, 'UPDATE webhook_deliveries SET status = ?, attempts = attempts + 1, response_status = ?, last_error = ?, delivered_at = ? WHERE id = ?', [status, responseStatus, lastError, status === 'delivered' ? now : null, id]);
++    if (result.changes === 0) {
++      return undefined;
++    }
++    // the row is rebuilt from what was just written; no second statement
++    return { ...delivery, status, attempts: delivery.attempts + 1, responseStatus, lastError, deliveredAt: status === 'delivered' ? now : null };
+   }
+ 
+   deliveries(webhookId: string, page: Page): PageResult<WebhookDelivery> {
+@@ -228,11 +237,13 @@ export class WebhookRepository {
+   }
+ 
+   noteResult(webhookId: string, delivered: boolean): void {
+-    if (delivered) {
+-      execute(this.db, 'UPDATE webhooks SET last_delivered_at = ?, updated_at = ? WHERE id = ?', [this.clock.now().toISOString(), this.clock.now().toISOString(), webhookId]);
+-    } else {
+-      execute(this.db, 'UPDATE webhooks SET failure_count = failure_count + 1, updated_at = ? WHERE id = ?', [this.clock.now().toISOString(), webhookId]);
+-    }
++    this.noteResults(webhookId, delivered ? 1 : 0, delivered ? 0 : 1);
++  }
++
++  /** Records the outcome of a run for one webhook in one statement: the failures add up, a success stamps the time. */
++  noteResults(webhookId: string, delivered: number, failed: number): void {
++    const now = this.clock.now().toISOString();
++    execute(this.db, 'UPDATE webhooks SET failure_count = failure_count + ?, last_delivered_at = CASE WHEN ? > 0 THEN ? ELSE last_delivered_at END, updated_at = ? WHERE id = ?', [failed, delivered, now, now, webhookId]);
+   }
+ 
+ }
+diff --git a/src/modules/webhooks/service.ts b/src/modules/webhooks/service.ts
+index 2e14e07..a4ae995 100644
+--- a/src/modules/webhooks/service.ts
++++ b/src/modules/webhooks/service.ts
+@@ -123,18 +123,28 @@ export class WebhookService {
+   async dispatchPending(limit: number, actor: Actor, requestId: string | null): Promise<DispatchResult> {
+     const events = this.deps.events.unpublished(limit);
+     const result: DispatchResult = { events: events.length, deliveries: 0, delivered: 0, failed: 0 };
++    // the webhooks are read once per run; per delivery two statements; per webhook one outcome statement (CONVENTIONS.md §6)
++    const hooks = this.deps.repos.webhooks.active();
++    const outcomes = new Map<string, { delivered: number; failed: number }>();
+     for (const event of events) {
+-      for (const hook of this.deps.repos.webhooks.activeFor(event.name)) {
+-        const delivery = await this.deliver(hook, event);
++      for (const hook of hooks.filter((candidate) => candidate.events.includes(event.name))) {
++        const delivery = await this.deliver(hook, event, false);
++        const outcome = outcomes.get(hook.id) ?? { delivered: 0, failed: 0 };
+         result.deliveries += 1;
+         if (delivery.status === 'delivered') {
+           result.delivered += 1;
++          outcome.delivered += 1;
+         } else {
+           result.failed += 1;
++          outcome.failed += 1;
+         }
++        outcomes.set(hook.id, outcome);
+       }
+       this.deps.events.markPublished(event.id);
+     }
++    for (const [hookId, outcome] of outcomes) {
++      this.deps.repos.webhooks.noteResults(hookId, outcome.delivered, outcome.failed);
++    }
+     if (result.deliveries > 0) {
+       this.deps.audit.record({ actor, action: 'webhook.dispatched', entityType: 'webhook', entityId: 'batch', after: result, requestId });
+     }
+@@ -153,7 +163,7 @@ export class WebhookService {
+     return this.deps.repos.webhooks.deliveries(id, page);
+   }
+ 
+-  private async deliver(hook: Webhook, event: DomainEvent): Promise<WebhookDelivery> {
++  private async deliver(hook: Webhook, event: DomainEvent, noteOutcome = true): Promise<WebhookDelivery> {
+     const delivery = this.deps.repos.webhooks.createDelivery(hook.id, event.id, event.name);
+     const timestamp = this.deps.clock.now().toISOString();
+     const body = JSON.stringify({ id: event.id, name: event.name, entityType: event.entityType, entityId: event.entityId, payload: event.payload, occurredAt: event.occurredAt });
+@@ -176,8 +186,10 @@ export class WebhookService {
+     } catch (error) {
+       lastError = error instanceof Error ? error.message : String(error);
+     }
+-    const finished = this.deps.repos.webhooks.finishDelivery(delivery.id, status, responseStatus, lastError);
+-    this.deps.repos.webhooks.noteResult(hook.id, status === 'delivered');
++    const finished = this.deps.repos.webhooks.finishDelivery(delivery, status, responseStatus, lastError);
++    if (noteOutcome) {
++      this.deps.repos.webhooks.noteResult(hook.id, status === 'delivered');
++    }
+     return finished ?? delivery;
+   }
+ }
+diff --git a/src/report/finance-queries.ts b/src/report/finance-queries.ts
+index ffcc2d8..7f61365 100644
+--- a/src/report/finance-queries.ts
++++ b/src/report/finance-queries.ts
+@@ -149,13 +149,24 @@ export function budgetVsActual(db: DatabaseSync, asOf: string): BudgetActualRow[
+        ORDER BY c.name, b.starts_on`,
+     )
+     .all() as Array<{ id: string; period: string; currency: string; amount_cents: number; starts_on: string; ends_on: string | null; category: string }>;
+-  const spent = db.prepare('SELECT COALESCE(-SUM(amount_cents), 0) AS spent FROM entries WHERE category = ? AND amount_cents < 0 AND occurred_at >= ? AND occurred_at <= ?');
+-  return budgets
+-    .filter((b) => b.ends_on === null || b.ends_on >= asOf)
++  const live = budgets.filter((b) => b.ends_on === null || b.ends_on >= asOf).map((b) => ({ ...b, window: budgetWindow(b.starts_on, b.period, asOf) }));
++  // one statement for every window: the (category, from, to) triples go in as a VALUES list and come back summed
++  const spentByKey = new Map<string, number>();
++  if (live.length > 0) {
++    const rows = db
++      .prepare(
++        `WITH w(category, from_date, to_date) AS (VALUES ${live.map(() => '(?, ?, ?)').join(', ')})
++         SELECT w.category, w.from_date, w.to_date, COALESCE(-SUM(e.amount_cents), 0) AS spent
++         FROM w LEFT JOIN entries e ON e.category = w.category AND e.amount_cents < 0 AND e.occurred_at >= w.from_date AND e.occurred_at <= w.to_date
++         GROUP BY w.category, w.from_date, w.to_date`,
++      )
++      .all(...live.flatMap((b) => [b.category, b.window.from, b.window.to])) as Array<{ category: string; from_date: string; to_date: string; spent: number }>;
++    for (const row of rows) spentByKey.set(`${row.category}|${row.from_date}|${row.to_date}`, Number(row.spent));
++  }
++  return live
+     .map((b) => {
+-      const window = budgetWindow(b.starts_on, b.period, asOf);
+-      const row = spent.get(b.category, window.from, window.to) as { spent: number };
+-      const spentCents = Number(row.spent);
++      const window = b.window;
++      const spentCents = spentByKey.get(`${b.category}|${window.from}|${window.to}`) ?? 0;
+       return {
+         budgetId: b.id,
+         category: b.category,

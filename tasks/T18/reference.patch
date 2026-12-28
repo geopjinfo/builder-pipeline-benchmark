@@ -1,0 +1,407 @@
+diff --git a/README.md b/README.md
+index ef4906d..e19cb86 100644
+--- a/README.md
++++ b/README.md
+@@ -48,9 +48,14 @@ Environment variables:
+ | `GET`    | `/entries/:id`           | Fetch one entry                               |
+ | `PATCH`  | `/entries/:id`           | Update an entry                               |
+ | `DELETE` | `/entries/:id`           | Delete an entry                               |
++| `POST`   | `/reports`               | Queue a report: `{"kind","format","from","to","limit","currency"}`, answers 202 |
++| `GET`    | `/reports/:id`           | Report status: `queued`, `running`, `done` or `failed` |
++| `GET`    | `/reports/:id/output`    | The rendered report once it is `done`, in the format's content type |
+ 
+ Amounts are integers in cents; positive values are inflows and negative values are outflows. Entry lists default to 20 items per page and allow at most 100.
+ 
++Reports are rendered by the job queue in the background. `POST /reports` takes the same options as the reporting CLI and answers 202 with the report id; poll `GET /reports/:id` until `status` is `done`, then fetch `GET /reports/:id/output`. Before that the output route answers 409.
++
+ Errors always have the shape:
+ 
+ ```json
+diff --git a/src/api/app.ts b/src/api/app.ts
+index 5585cb9..a74bafa 100644
+--- a/src/api/app.ts
++++ b/src/api/app.ts
+@@ -8,6 +8,10 @@ import { createRepositories, type Repositories } from './repositories/index.js';
+ import { registerAccountRoutes } from './routes/accounts.js';
+ import { registerEntryRoutes } from './routes/entries.js';
+ import { registerHealthRoutes } from './routes/health.js';
++import { registerReportRoutes, reportJobType } from './routes/reports.js';
++import { JobQueue, SqliteJobStore } from '../jobs/index.js';
++import { buildReport } from '../report/cli.js';
++import { renderReport } from '../report/report.js';
+ import { systemClock, type Clock } from '../shared/clock.js';
+ import { createLogger, type Logger } from '../shared/logger.js';
+ 
+@@ -22,6 +26,7 @@ export interface BuildAppOptions {
+ declare module 'fastify' {
+   interface FastifyInstance {
+     repos: Repositories;
++    jobs: JobQueue;
+   }
+ }
+ 
+@@ -39,6 +44,17 @@ export function buildApp(options: BuildAppOptions): LedgerApp {
+   }
+ 
+   const repos = createRepositories(options.db, clock);
++  // The queue shares the API database. buildApp only wires it; the server starts and stops it.
++  const jobs = new JobQueue({ store: new SqliteJobStore(options.db), clock, logger });
++  jobs.register(reportJobType, async (payload) => {
++    const id = String(payload['reportId']);
++    const request = repos.reports.findById(id);
++    if (!request) {
++      throw new Error(`Report ${id} not found`);
++    }
++    const report = buildReport(options.db, { ...request.options, db: 'api', help: false }, clock);
++    repos.reports.saveOutput(id, renderReport(report, request.format));
++  });
+ 
+   const app = Fastify({
+     logger: false,
+@@ -48,6 +64,7 @@ export function buildApp(options: BuildAppOptions): LedgerApp {
+   });
+ 
+   app.decorate('repos', repos);
++  app.decorate('jobs', jobs);
+ 
+   registerRequestId(app);
+   registerErrorHandler(app, logger);
+@@ -66,6 +83,7 @@ export function buildApp(options: BuildAppOptions): LedgerApp {
+   registerHealthRoutes(app, { db: options.db, clock, version });
+   registerAccountRoutes(app, { repos, clock });
+   registerEntryRoutes(app, { repos });
++  registerReportRoutes(app, { repos, jobs, clock });
+ 
+   return app as LedgerApp;
+ }
+diff --git a/src/api/migrations.ts b/src/api/migrations.ts
+index 69aa2c5..8084493 100644
+--- a/src/api/migrations.ts
++++ b/src/api/migrations.ts
+@@ -78,6 +78,21 @@ export const migrations: Migration[] = [
+       CREATE INDEX jobs_status_run_at_idx ON jobs (status, run_at);
+     `,
+   },
++  {
++    version: 5,
++    name: 'create_reports',
++    up: `
++      CREATE TABLE reports (
++        id TEXT PRIMARY KEY,
++        job_id TEXT NOT NULL REFERENCES jobs (id),
++        kind TEXT NOT NULL,
++        format TEXT NOT NULL,
++        options TEXT NOT NULL,
++        output TEXT,
++        requested_at TEXT NOT NULL
++      );
++    `,
++  },
+ ];
+ 
+ function ensureMigrationsTable(db: Database): void {
+diff --git a/src/api/repositories/index.ts b/src/api/repositories/index.ts
+index eb6e1c1..b7b076d 100644
+--- a/src/api/repositories/index.ts
++++ b/src/api/repositories/index.ts
+@@ -4,11 +4,13 @@ import { systemClock } from '../../shared/clock.js';
+ import { AccountRepository } from './accounts.js';
+ import { ApiKeyRepository } from './api-keys.js';
+ import { EntryRepository } from './entries.js';
++import { ReportRepository } from './reports.js';
+ 
+ export interface Repositories {
+   accounts: AccountRepository;
+   entries: EntryRepository;
+   apiKeys: ApiKeyRepository;
++  reports: ReportRepository;
+ }
+ 
+ export function createRepositories(db: Database, clock: Clock = systemClock): Repositories {
+@@ -16,6 +18,7 @@ export function createRepositories(db: Database, clock: Clock = systemClock): Re
+     accounts: new AccountRepository(db, clock),
+     entries: new EntryRepository(db, clock),
+     apiKeys: new ApiKeyRepository(db, clock),
++    reports: new ReportRepository(db),
+   };
+ }
+ 
+@@ -25,3 +28,5 @@ export { ApiKeyRepository, hashApiKey } from './api-keys.js';
+ export type { ApiKey, IssuedApiKey } from './api-keys.js';
+ export { EntryRepository } from './entries.js';
+ export type { Entry, EntryFilter, EntryPage, Page } from './entries.js';
++export { ReportRepository } from './reports.js';
++export type { ReportRequest } from './reports.js';
+diff --git a/src/api/repositories/reports.ts b/src/api/repositories/reports.ts
+new file mode 100644
+index 0000000..3f7a455
+--- /dev/null
++++ b/src/api/repositories/reports.ts
+@@ -0,0 +1,62 @@
++import { execute, queryOne, type Database } from '../db.js';
++import type { ReportFormat, ReportKind } from '../../report/args.js';
++import type { CreateReportInput } from '../schemas/reports.js';
++
++export interface ReportRequest {
++  id: string;
++  jobId: string;
++  kind: ReportKind;
++  format: ReportFormat;
++  options: CreateReportInput;
++  output: string | null;
++  requestedAt: string;
++}
++
++interface ReportRow {
++  id: string;
++  job_id: string;
++  kind: ReportKind;
++  format: ReportFormat;
++  options: string;
++  output: string | null;
++  requested_at: string;
++}
++
++const columns = 'id, job_id, kind, format, options, output, requested_at';
++
++function toRequest(row: ReportRow): ReportRequest {
++  return {
++    id: row.id,
++    jobId: row.job_id,
++    kind: row.kind,
++    format: row.format,
++    options: JSON.parse(row.options) as CreateReportInput,
++    output: row.output,
++    requestedAt: row.requested_at,
++  };
++}
++
++export class ReportRepository {
++  constructor(private readonly db: Database) {}
++
++  create(id: string, jobId: string, options: CreateReportInput, requestedAt: string): ReportRequest {
++    execute(this.db, `INSERT INTO reports (${columns}) VALUES (?, ?, ?, ?, ?, NULL, ?)`, [
++      id,
++      jobId,
++      options.kind,
++      options.format,
++      JSON.stringify(options),
++      requestedAt,
++    ]);
++    return { id, jobId, kind: options.kind, format: options.format, options, output: null, requestedAt };
++  }
++
++  findById(id: string): ReportRequest | undefined {
++    const row = queryOne<ReportRow>(this.db, `SELECT ${columns} FROM reports WHERE id = ?`, [id]);
++    return row ? toRequest(row) : undefined;
++  }
++
++  saveOutput(id: string, output: string): void {
++    execute(this.db, 'UPDATE reports SET output = ? WHERE id = ?', [output, id]);
++  }
++}
+diff --git a/src/api/routes/reports.ts b/src/api/routes/reports.ts
+new file mode 100644
+index 0000000..eb55c0a
+--- /dev/null
++++ b/src/api/routes/reports.ts
+@@ -0,0 +1,91 @@
++import { randomUUID } from 'node:crypto';
++import type { FastifyInstance } from 'fastify';
++import { ConflictError, NotFoundError } from '../../shared/errors.js';
++import type { Clock } from '../../shared/clock.js';
++import type { Job, JobQueue } from '../../jobs/index.js';
++import { contentTypeFor } from '../../report/report.js';
++import type { ReportFormat, ReportKind } from '../../report/args.js';
++import type { Repositories } from '../repositories/index.js';
++import { idParamSchema, parseWith } from '../schemas/common.js';
++import { createReportSchema } from '../schemas/reports.js';
++
++export const reportJobType = 'report.render';
++
++export type ReportStatus = 'queued' | 'running' | 'done' | 'failed';
++
++export interface ReportStatusResponse {
++  id: string;
++  status: ReportStatus;
++  kind: ReportKind;
++  format: ReportFormat;
++  requestedAt: string;
++  finishedAt: string | null;
++  error: string | null;
++}
++
++export interface ReportRouteOptions {
++  repos: Repositories;
++  jobs: JobQueue;
++  clock: Clock;
++}
++
++function statusOf(job: Job): ReportStatus {
++  switch (job.status) {
++    case 'succeeded':
++      return 'done';
++    case 'dead':
++      return 'failed';
++    case 'running':
++      return 'running';
++    default:
++      return 'queued';
++  }
++}
++
++export function registerReportRoutes(app: FastifyInstance, options: ReportRouteOptions): void {
++  const { repos, jobs, clock } = options;
++
++  async function load(id: string): Promise<ReportStatusResponse> {
++    const request = repos.reports.findById(id);
++    const job = request ? await jobs.getJob(request.jobId) : undefined;
++    if (!request || !job) {
++      throw new NotFoundError('Report', id);
++    }
++    const status = statusOf(job);
++    return {
++      id,
++      status,
++      kind: request.kind,
++      format: request.format,
++      requestedAt: request.requestedAt,
++      finishedAt: job.finishedAt,
++      error: status === 'failed' ? job.lastError : null,
++    };
++  }
++
++  app.post('/reports', async (request, reply) => {
++    const input = parseWith(createReportSchema, request.body, 'report');
++    const requestedAt = clock.now().toISOString();
++    const id = randomUUID();
++    // Status lives on the job, output on the report row; the row keeps the job id to join the two.
++    const { job } = await jobs.enqueue(reportJobType, { reportId: id });
++    repos.reports.create(id, job.id, input, requestedAt);
++    const body: ReportStatusResponse = { id, status: 'queued', kind: input.kind, format: input.format, requestedAt, finishedAt: null, error: null };
++    return reply.status(202).send(body);
++  });
++
++  app.get('/reports/:id', async (request) => {
++    const { id } = parseWith(idParamSchema, request.params, 'report id');
++    return load(id);
++  });
++
++  app.get('/reports/:id/output', async (request, reply) => {
++    const { id } = parseWith(idParamSchema, request.params, 'report id');
++    const status = await load(id);
++    const stored = repos.reports.findById(id);
++    if (status.status !== 'done' || !stored || stored.output === null) {
++      throw new ConflictError(`Report ${id} is not finished`);
++    }
++    return reply.status(200).header('content-type', contentTypeFor(stored.format)).send(stored.output);
++  });
++}
+diff --git a/src/api/schemas/index.ts b/src/api/schemas/index.ts
+index 99d731a..a7d1549 100644
+--- a/src/api/schemas/index.ts
++++ b/src/api/schemas/index.ts
+@@ -1,3 +1,4 @@
+ export * from './accounts.js';
+ export * from './common.js';
+ export * from './entries.js';
++export * from './reports.js';
+diff --git a/src/api/schemas/reports.ts b/src/api/schemas/reports.ts
+new file mode 100644
+index 0000000..9500b93
+--- /dev/null
++++ b/src/api/schemas/reports.ts
+@@ -0,0 +1,22 @@
++import { z } from 'zod';
++import { reportFormats, reportKinds } from '../../report/args.js';
++
++const monthPattern = /^\d{4}-(0[1-9]|1[0-2])$/;
++
++// The same rules as the reporting CLI arguments, so a queued report equals the command-line one.
++export const createReportSchema = z
++  .object({
++    kind: z.enum(reportKinds),
++    format: z.enum(reportFormats).default('text'),
++    from: z.string().regex(monthPattern, 'expected YYYY-MM').optional(),
++    to: z.string().regex(monthPattern, 'expected YYYY-MM').optional(),
++    limit: z.number().int().min(1).max(1000).default(10),
++    currency: z.string().regex(/^[A-Z]{3}$/, 'currency must be a three-letter uppercase code').optional(),
++  })
++  .strict()
++  .refine((value) => value.from === undefined || value.to === undefined || value.from <= value.to, {
++    message: 'from must not be after to',
++    path: ['from'],
++  });
++
++export type CreateReportInput = z.infer<typeof createReportSchema>;
+diff --git a/src/api/server.ts b/src/api/server.ts
+index 134cbb8..b6040a2 100644
+--- a/src/api/server.ts
++++ b/src/api/server.ts
+@@ -14,8 +14,11 @@ async function main(): Promise<void> {
+     logger.warn('no API keys found, issued a bootstrap key', { apiKey: issued.secret });
+   }
+ 
++  app.jobs.start();
++
+   const shutdown = async (signal: string): Promise<void> => {
+     logger.info('shutting down', { signal });
++    await app.jobs.stop();
+     await app.close();
+     db.close();
+     process.exit(0);
+diff --git a/test/api/migrations.test.ts b/test/api/migrations.test.ts
+index 3aeaad6..df83845 100644
+--- a/test/api/migrations.test.ts
++++ b/test/api/migrations.test.ts
+@@ -41,7 +41,7 @@ describe('migrations', () => {
+     const names = (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").all() as Array<{
+       name: string;
+     }>).map((row) => row.name);
+-    assert.deepEqual(names, ['accounts', 'api_keys', 'entries', 'jobs', 'schema_migrations']);
++    assert.deepEqual(names, ['accounts', 'api_keys', 'entries', 'jobs', 'reports', 'schema_migrations']);
+     db.close();
+   });
+ });
+diff --git a/test/api/reports.test.ts b/test/api/reports.test.ts
+new file mode 100644
+index 0000000..627234d
+--- /dev/null
++++ b/test/api/reports.test.ts
+@@ -0,0 +1,36 @@
++import assert from 'node:assert/strict';
++import { afterEach, beforeEach, describe, it } from 'node:test';
++import { createTestApp, seedLedger, type TestContext } from '../helpers.js';
++
++describe('report jobs', () => {
++  let ctx: TestContext;
++
++  beforeEach(async () => {
++    ctx = await createTestApp();
++    seedLedger(ctx.db);
++  });
++
++  afterEach(async () => {
++    await ctx.close();
++  });
++
++  it('queues a report and serves it after the queue drains', async () => {
++    const created = await ctx.app.inject({ method: 'POST', url: '/reports', headers: ctx.headers, payload: { kind: 'monthly', format: 'json' } });
++    assert.equal(created.statusCode, 202);
++    assert.equal(created.json().status, 'queued');
++    const early = await ctx.app.inject({ method: 'GET', url: `/reports/${created.json().id}/output`, headers: ctx.headers });
++    assert.equal(early.statusCode, 409);
++    assert.equal(await ctx.app.jobs.drain(), 1);
++    const done = await ctx.app.inject({ method: 'GET', url: `/reports/${created.json().id}`, headers: ctx.headers });
++    assert.equal(done.json().status, 'done');
++    const out = await ctx.app.inject({ method: 'GET', url: `/reports/${created.json().id}/output`, headers: ctx.headers });
++    assert.equal(out.statusCode, 200);
++    assert.match(String(out.headers['content-type']), /^application\/json/);
++    assert.equal(JSON.parse(out.body).kind, 'monthly');
++  });
++
++  it('rejects an unknown report kind', async () => {
++    const response = await ctx.app.inject({ method: 'POST', url: '/reports', headers: ctx.headers, payload: { kind: 'weekly' } });
++    assert.equal(response.statusCode, 400);
++  });
++});

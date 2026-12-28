@@ -1,0 +1,250 @@
+diff --git a/README.md b/README.md
+index ef4906d..41db753 100644
+--- a/README.md
++++ b/README.md
+@@ -31,6 +31,7 @@ Environment variables:
+ | `LOG_LEVEL`            | `info`           | `debug`, `info`, `warn`, `error`, `silent` |
+ | `JOB_POLL_INTERVAL_MS` | `500`            | Queue poll interval                     |
+ | `JOB_CONCURRENCY`      | `2`              | Jobs processed at once                  |
++| `WRITE_RATE_LIMIT`     | `60`             | Write requests per key per minute (`0` disables) |
+ 
+ ### Routes
+ 
+@@ -59,6 +60,8 @@ Errors always have the shape:
+ 
+ Every response carries an `x-request-id` header. A well-formed incoming `x-request-id` is echoed back.
+ 
++Each API key may make `WRITE_RATE_LIMIT` write requests (`POST`, `PATCH`, `DELETE`) per clock minute. Write responses carry `X-RateLimit-Limit` and `X-RateLimit-Remaining`; a request over the limit answers 429 with the error code `rate_limited` and a `Retry-After` header in seconds. Read requests, `GET /health` and rejected keys are not counted.
++
+ Example:
+ 
+ ```sh
+diff --git a/src/api/app.ts b/src/api/app.ts
+index 5585cb9..2de831b 100644
+--- a/src/api/app.ts
++++ b/src/api/app.ts
+@@ -3,6 +3,7 @@ import type { Database } from './db.js';
+ import { runMigrations } from './migrations.js';
+ import { registerAuth } from './plugins/auth.js';
+ import { registerErrorHandler } from './plugins/error-handler.js';
++import { registerRateLimit } from './plugins/rate-limit.js';
+ import { generateRequestId, registerRequestId } from './plugins/request-id.js';
+ import { createRepositories, type Repositories } from './repositories/index.js';
+ import { registerAccountRoutes } from './routes/accounts.js';
+@@ -17,6 +18,7 @@ export interface BuildAppOptions {
+   logger?: Logger;
+   version?: string;
+   migrate?: boolean;
++  writeRateLimit?: number;
+ }
+ 
+ declare module 'fastify' {
+@@ -29,6 +31,8 @@ export type LedgerApp = FastifyInstance;
+ 
+ export const appVersion = '0.1.0';
+ 
++export const defaultWriteRateLimit = 60;
++
+ export function buildApp(options: BuildAppOptions): LedgerApp {
+   const clock = options.clock ?? systemClock;
+   const logger = options.logger ?? createLogger('info');
+@@ -52,6 +56,7 @@ export function buildApp(options: BuildAppOptions): LedgerApp {
+   registerRequestId(app);
+   registerErrorHandler(app, logger);
+   registerAuth(app, { apiKeys: repos.apiKeys });
++  registerRateLimit(app, { clock, limit: options.writeRateLimit ?? defaultWriteRateLimit });
+ 
+   app.addHook('onResponse', async (request, reply) => {
+     logger.debug('request completed', {
+diff --git a/src/api/plugins/rate-limit.ts b/src/api/plugins/rate-limit.ts
+new file mode 100644
+index 0000000..1ed270a
+--- /dev/null
++++ b/src/api/plugins/rate-limit.ts
+@@ -0,0 +1,57 @@
++import type { FastifyInstance, FastifyReply } from 'fastify';
++import type { Clock } from '../../shared/clock.js';
++import { RateLimitedError } from '../../shared/errors.js';
++
++export interface RateLimitOptions {
++  clock: Clock;
++  limit: number;
++}
++
++interface Window {
++  startMs: number;
++  count: number;
++}
++
++export const windowMs = 60_000;
++
++const readMethods = new Set(['GET', 'HEAD', 'OPTIONS']);
++
++export function windowStart(now: Date): number {
++  return Math.floor(now.getTime() / windowMs) * windowMs;
++}
++
++function setHeaders(reply: FastifyReply, limit: number, remaining: number): void {
++  reply.header('x-ratelimit-limit', String(limit));
++  reply.header('x-ratelimit-remaining', String(remaining));
++}
++
++/**
++ * Fixed windows aligned to the minute, counted per API key, for write requests only. Runs after the auth hook, so
++ * an unauthenticated request is a 401 and is never counted. State lives in memory for the life of the process.
++ */
++export function registerRateLimit(app: FastifyInstance, options: RateLimitOptions): void {
++  const { clock, limit } = options;
++  if (limit <= 0) {
++    return;
++  }
++  const windows = new Map<string, Window>();
++
++  app.addHook('onRequest', async (request, reply) => {
++    if (request.routeOptions.config.public || readMethods.has(request.method) || !request.apiKey) {
++      return;
++    }
++    const now = clock.now();
++    const startMs = windowStart(now);
++    const current = windows.get(request.apiKey.id);
++    const window = current && current.startMs === startMs ? current : { startMs, count: 0 };
++    windows.set(request.apiKey.id, window);
++    if (window.count >= limit) {
++      setHeaders(reply, limit, 0);
++      const retryAfterSeconds = Math.max(1, Math.ceil((startMs + windowMs - now.getTime()) / 1000));
++      reply.header('retry-after', String(retryAfterSeconds));
++      throw new RateLimitedError(limit, retryAfterSeconds);
++    }
++    window.count += 1;
++    setHeaders(reply, limit, limit - window.count);
++  });
++}
+diff --git a/src/api/server.ts b/src/api/server.ts
+index 134cbb8..a484ccd 100644
+--- a/src/api/server.ts
++++ b/src/api/server.ts
+@@ -7,7 +7,7 @@ async function main(): Promise<void> {
+   const config = loadConfig();
+   const logger = createLogger(config.logLevel);
+   const db = openDatabase({ path: config.databasePath });
+-  const app = buildApp({ db, logger });
++  const app = buildApp({ db, logger, writeRateLimit: config.writeRateLimit });
+ 
+   if (app.repos.apiKeys.count() === 0) {
+     const issued = app.repos.apiKeys.issue('bootstrap');
+diff --git a/src/shared/config.ts b/src/shared/config.ts
+index cf69dd5..0692d93 100644
+--- a/src/shared/config.ts
++++ b/src/shared/config.ts
+@@ -7,6 +7,7 @@ export interface Config {
+   logLevel: LogLevel;
+   jobPollIntervalMs: number;
+   jobConcurrency: number;
++  writeRateLimit: number;
+ }
+ 
+ export type Env = Record<string, string | undefined>;
+@@ -18,6 +19,7 @@ const defaults: Config = {
+   logLevel: 'info',
+   jobPollIntervalMs: 500,
+   jobConcurrency: 2,
++  writeRateLimit: 60,
+ };
+ 
+ function readInteger(env: Env, name: string, fallback: number): number {
+@@ -51,5 +53,6 @@ export function loadConfig(env: Env = process.env): Config {
+     logLevel: readLogLevel(env, defaults.logLevel),
+     jobPollIntervalMs: readInteger(env, 'JOB_POLL_INTERVAL_MS', defaults.jobPollIntervalMs),
+     jobConcurrency: Math.max(1, readInteger(env, 'JOB_CONCURRENCY', defaults.jobConcurrency)),
++    writeRateLimit: readInteger(env, 'WRITE_RATE_LIMIT', defaults.writeRateLimit),
+   };
+ }
+diff --git a/src/shared/errors.ts b/src/shared/errors.ts
+index aea2af2..deaa281 100644
+--- a/src/shared/errors.ts
++++ b/src/shared/errors.ts
+@@ -5,6 +5,7 @@ export type ErrorCode =
+   | 'forbidden'
+   | 'not_found'
+   | 'conflict'
++  | 'rate_limited'
+   | 'internal_error';
+ 
+ export interface ErrorBody {
+@@ -73,6 +74,15 @@ export class ConflictError extends AppError {
+   }
+ }
+ 
++export class RateLimitedError extends AppError {
++  readonly retryAfterSeconds: number;
++
++  constructor(limit: number, retryAfterSeconds: number) {
++    super(429, 'rate_limited', `Rate limit of ${limit} write requests per minute exceeded`);
++    this.retryAfterSeconds = retryAfterSeconds;
++  }
++}
++
+ export class InternalError extends AppError {
+   constructor(message = 'Internal server error') {
+     super(500, 'internal_error', message);
+diff --git a/test/api/auth.test.ts b/test/api/auth.test.ts
+index 7986f1a..b56a120 100644
+--- a/test/api/auth.test.ts
++++ b/test/api/auth.test.ts
+@@ -1,5 +1,9 @@
+ import assert from 'node:assert/strict';
+ import { after, before, describe, it } from 'node:test';
++import { buildApp } from '../../src/api/app.js';
++import { openMemoryDatabase } from '../../src/api/db.js';
++import { createManualClock } from '../../src/shared/clock.js';
++import { silentLogger } from '../../src/shared/logger.js';
+ import { createTestApp, type TestContext } from '../helpers.js';
+ 
+ describe('API key authentication', () => {
+@@ -52,6 +56,27 @@ describe('API key authentication', () => {
+     assert.equal(response.json().error.message, 'API key has been revoked');
+   });
+ 
++  it('limits write requests per key and minute', async () => {
++    const db = openMemoryDatabase();
++    const clock = createManualClock(new Date('2024-06-15T12:00:30.000Z'));
++    const app = buildApp({ db, clock, logger: silentLogger, writeRateLimit: 2 });
++    await app.ready();
++    const headers = { 'x-api-key': app.repos.apiKeys.issue('w').secret };
++    const first = await app.inject({ method: 'POST', url: '/accounts', headers, payload: { name: 'A', type: 'asset' } });
++    assert.equal(first.statusCode, 201);
++    assert.equal(first.headers['x-ratelimit-remaining'], '1');
++    await app.inject({ method: 'POST', url: '/accounts', headers, payload: { name: 'B', type: 'asset' } });
++    const blocked = await app.inject({ method: 'POST', url: '/accounts', headers, payload: { name: 'C', type: 'asset' } });
++    assert.equal(blocked.statusCode, 429);
++    assert.equal(blocked.json().error.code, 'rate_limited');
++    assert.equal(blocked.headers['retry-after'], '30');
++    clock.set(new Date('2024-06-15T12:01:00.000Z'));
++    const again = await app.inject({ method: 'POST', url: '/accounts', headers, payload: { name: 'C', type: 'asset' } });
++    assert.equal(again.statusCode, 201);
++    await app.close();
++    db.close();
++  });
++
+   it('does not store the secret in clear text', () => {
+     const row = ctx.db.prepare('SELECT key_hash FROM api_keys LIMIT 1').get() as { key_hash: string };
+     assert.notEqual(row.key_hash, ctx.secret);
+diff --git a/test/shared/shared.test.ts b/test/shared/shared.test.ts
+index a1ba352..7c25254 100644
+--- a/test/shared/shared.test.ts
++++ b/test/shared/shared.test.ts
+@@ -26,6 +26,14 @@ describe('config', () => {
+   });
+ });
+ 
++describe('config rate limit', () => {
++  it('reads WRITE_RATE_LIMIT with a default of 60', () => {
++    assert.equal(loadConfig({}).writeRateLimit, 60);
++    assert.equal(loadConfig({ WRITE_RATE_LIMIT: '5' }).writeRateLimit, 5);
++    assert.throws(() => loadConfig({ WRITE_RATE_LIMIT: 'x' }));
++  });
++});
++
+ describe('clock', () => {
+   it('advances a manual clock through sleep', async () => {
+     const clock = createManualClock(new Date('2024-01-01T00:00:00.000Z'));

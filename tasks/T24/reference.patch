@@ -1,0 +1,188 @@
+diff --git a/README.md b/README.md
+index ef4906d..f082173 100644
+--- a/README.md
++++ b/README.md
+@@ -59,6 +59,10 @@ Errors always have the shape:
+ 
+ Every response carries an `x-request-id` header. A well-formed incoming `x-request-id` is echoed back.
+ 
++### Logging
++
++The logger redacts the fields `apiKey`, `x-api-key`, `secret`, `password`, `token` and `authorization` (any letter case, at any depth) to `[redacted]`. Every authenticated `POST`, `PATCH` or `DELETE` writes one `audit` line at `info` level with `requestId`, `method`, `url`, `statusCode`, `apiKeyId` and `apiKeyName`; request bodies are never logged. A rejected key writes an `authentication failed` line at `warn` level with the `reason` and never the presented key. The bootstrap key is printed to stdout once, outside the logger.
++
+ Example:
+ 
+ ```sh
+diff --git a/src/api/app.ts b/src/api/app.ts
+index 5585cb9..0f803d2 100644
+--- a/src/api/app.ts
++++ b/src/api/app.ts
+@@ -29,6 +29,8 @@ export type LedgerApp = FastifyInstance;
+ 
+ export const appVersion = '0.1.0';
+ 
++const readMethods = new Set(['GET', 'HEAD', 'OPTIONS']);
++
+ export function buildApp(options: BuildAppOptions): LedgerApp {
+   const clock = options.clock ?? systemClock;
+   const logger = options.logger ?? createLogger('info');
+@@ -61,6 +63,17 @@ export function buildApp(options: BuildAppOptions): LedgerApp {
+       statusCode: reply.statusCode,
+       durationMs: Math.round(reply.elapsedTime),
+     });
++    // One audit line per authenticated write, whatever its outcome. Bodies are never logged.
++    if (request.apiKey && !readMethods.has(request.method)) {
++      logger.info('audit', {
++        requestId: request.id,
++        method: request.method,
++        url: request.url,
++        statusCode: reply.statusCode,
++        apiKeyId: request.apiKey.id,
++        apiKeyName: request.apiKey.name,
++      });
++    }
+   });
+ 
+   registerHealthRoutes(app, { db: options.db, clock, version });
+diff --git a/src/api/plugins/error-handler.ts b/src/api/plugins/error-handler.ts
+index bf6ea45..a1204f7 100644
+--- a/src/api/plugins/error-handler.ts
++++ b/src/api/plugins/error-handler.ts
+@@ -39,6 +39,15 @@ export function toAppError(error: unknown): AppError {
+ export function registerErrorHandler(app: FastifyInstance, logger: Logger): void {
+   app.setErrorHandler((error: unknown, request: FastifyRequest, reply: FastifyReply) => {
+     const appError = toAppError(error);
++    if (appError.statusCode === 401) {
++      // The reason is enough for an operator; the presented key must not reach the log.
++      logger.warn('authentication failed', {
++        requestId: request.id,
++        method: request.method,
++        url: request.url,
++        reason: appError.message,
++      });
++    }
+     if (appError.statusCode >= 500) {
+       logger.error('request failed', {
+         requestId: request.id,
+diff --git a/src/api/server.ts b/src/api/server.ts
+index 134cbb8..bc29ab1 100644
+--- a/src/api/server.ts
++++ b/src/api/server.ts
+@@ -11,7 +11,9 @@ async function main(): Promise<void> {
+ 
+   if (app.repos.apiKeys.count() === 0) {
+     const issued = app.repos.apiKeys.issue('bootstrap');
+-    logger.warn('no API keys found, issued a bootstrap key', { apiKey: issued.secret });
++    logger.warn('no API keys found, issued a bootstrap key', { keyId: issued.key.id });
++    // The logger redacts credentials, so the one-time bootstrap secret goes straight to stdout.
++    process.stdout.write(`Bootstrap API key (shown once): ${issued.secret}\n`);
+   }
+ 
+   const shutdown = async (signal: string): Promise<void> => {
+diff --git a/src/shared/logger.ts b/src/shared/logger.ts
+index c3a2911..08b8ae0 100644
+--- a/src/shared/logger.ts
++++ b/src/shared/logger.ts
+@@ -33,9 +33,33 @@ const consoleSink: LogSink = {
+   },
+ };
+ 
++// Field names that carry credentials. Matched without regard to letter case, at any depth of a logged object,
++// so a secret never reaches a log sink by accident.
++export const redactedFieldNames = ['apikey', 'x-api-key', 'secret', 'password', 'token', 'authorization'] as const;
++
++export const redactedValue = '[redacted]';
++
++function isRedacted(key: string): boolean {
++  return (redactedFieldNames as readonly string[]).includes(key.toLowerCase());
++}
++
++export function redactFields<T>(value: T): T {
++  if (Array.isArray(value)) {
++    return value.map((item) => redactFields(item)) as T;
++  }
++  if (typeof value === 'object' && value !== null && !(value instanceof Error)) {
++    const out: Record<string, unknown> = {};
++    for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
++      out[key] = isRedacted(key) ? redactedValue : redactFields(item);
++    }
++    return out as T;
++  }
++  return value;
++}
++
+ function serializeFields(fields: LogFields): string {
+   const parts: string[] = [];
+-  for (const [key, value] of Object.entries(fields)) {
++  for (const [key, value] of Object.entries(redactFields(fields))) {
+     if (value === undefined) {
+       continue;
+     }
+@@ -43,7 +67,7 @@ function serializeFields(fields: LogFields): string {
+       parts.push(`${key}=${JSON.stringify(value.message)}`);
+       continue;
+     }
+-    parts.push(`${key}=${typeof value === 'string' ? JSON.stringify(value) : JSON.stringify(value)}`);
++    parts.push(`${key}=${JSON.stringify(value)}`);
+   }
+   return parts.join(' ');
+ }
+diff --git a/test/api/auth.test.ts b/test/api/auth.test.ts
+index 7986f1a..7bc55fe 100644
+--- a/test/api/auth.test.ts
++++ b/test/api/auth.test.ts
+@@ -1,5 +1,8 @@
+ import assert from 'node:assert/strict';
+ import { after, before, describe, it } from 'node:test';
++import { buildApp } from '../../src/api/app.js';
++import { openMemoryDatabase } from '../../src/api/db.js';
++import { createLogger, createMemorySink } from '../../src/shared/logger.js';
+ import { createTestApp, type TestContext } from '../helpers.js';
+ 
+ describe('API key authentication', () => {
+@@ -52,6 +55,23 @@ describe('API key authentication', () => {
+     assert.equal(response.json().error.message, 'API key has been revoked');
+   });
+ 
++  it('logs a reason, not the key, when a request is rejected', async () => {
++    const sink = createMemorySink();
++    const db = openMemoryDatabase();
++    const app = buildApp({ db, logger: createLogger('info', sink) });
++    await app.ready();
++    await app.inject({ method: 'GET', url: '/accounts', headers: { 'x-api-key': 'lk_wrong_key' } });
++    const issued = app.repos.apiKeys.issue('writer');
++    await app.inject({ method: 'POST', url: '/accounts', headers: { 'x-api-key': issued.secret }, payload: { name: 'A', type: 'asset' } });
++    const all = sink.lines.join('\n');
++    assert.match(all, /WARN +authentication failed .*reason="Invalid API key"/);
++    assert.match(all, /INFO +audit .*method="POST".*statusCode=201.*apiKeyName="writer"/);
++    assert.ok(!all.includes('lk_wrong_key'));
++    assert.ok(!all.includes(issued.secret));
++    await app.close();
++    db.close();
++  });
++
+   it('does not store the secret in clear text', () => {
+     const row = ctx.db.prepare('SELECT key_hash FROM api_keys LIMIT 1').get() as { key_hash: string };
+     assert.notEqual(row.key_hash, ctx.secret);
+diff --git a/test/shared/shared.test.ts b/test/shared/shared.test.ts
+index a1ba352..d781129 100644
+--- a/test/shared/shared.test.ts
++++ b/test/shared/shared.test.ts
+@@ -66,6 +66,17 @@ describe('errors', () => {
+ });
+ 
+ describe('logger', () => {
++  it('redacts credential fields', () => {
++    const sink = createMemorySink();
++    const logger = createLogger('info', sink);
++    logger.info('issued', { apiKey: 'lk_secret', name: 'ops', nested: { password: 'pw' } });
++    assert.equal(sink.lines.length, 1);
++    assert.ok(!sink.lines[0]?.includes('lk_secret'));
++    assert.ok(!sink.lines[0]?.includes('pw'));
++    assert.ok(sink.lines[0]?.includes('apiKey="[redacted]"'));
++    assert.ok(sink.lines[0]?.includes('name="ops"'));
++  });
++
+   it('filters by level and includes bindings', () => {
+     const sink = createMemorySink();
+     const logger = createLogger('info', sink).child({ service: 'api' });

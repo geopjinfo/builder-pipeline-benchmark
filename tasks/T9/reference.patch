@@ -1,0 +1,426 @@
+diff --git a/README.md b/README.md
+index ef4906d..d1d7e95 100644
+--- a/README.md
++++ b/README.md
+@@ -43,7 +43,7 @@ Environment variables:
+ | `PATCH`  | `/accounts/:id`          | Update name, type or currency                 |
+ | `DELETE` | `/accounts/:id`          | Delete an account that has no entries         |
+ | `GET`    | `/accounts/:id/balance`  | Sum of the account's entries                  |
+-| `POST`   | `/entries`               | Create an entry                               |
++| `POST`   | `/entries`               | Create an entry, optional `Idempotency-Key`   |
+ | `GET`    | `/entries`               | List entries, `?limit&offset&accountId&category&from&to` |
+ | `GET`    | `/entries/:id`           | Fetch one entry                               |
+ | `PATCH`  | `/entries/:id`           | Update an entry                               |
+@@ -51,6 +51,22 @@ Environment variables:
+ 
+ Amounts are integers in cents; positive values are inflows and negative values are outflows. Entry lists default to 20 items per page and allow at most 100.
+ 
++### Idempotent entry creation
++
++`POST /entries` accepts an optional `Idempotency-Key` header (1 to 128 characters) so a client can retry a create
++safely. The first request with a key creates the entry and stores the key, the request body and the response for
++24 hours. A repeat of the same request within that time (same API key, same key, same body) returns the stored entry
++with status `200` and the header `Idempotent-Replayed: true`, and creates nothing. The same key with a different body
++is rejected with status `422` and the error code `idempotency_conflict`. Keys are scoped to the API key that sent them,
++so two API keys may use the same value. After 24 hours a key is forgotten and behaves as new. A request that fails
++stores nothing. Requests without the header behave as before.
++
++```sh
++curl -s -X POST localhost:3000/entries \
++  -H 'x-api-key: <key>' -H 'content-type: application/json' -H 'Idempotency-Key: order-1042' \
++  -d '{"accountId":"<account id>","amountCents":-4550,"category":"groceries","occurredAt":"2024-06-01"}'
++```
++
+ Errors always have the shape:
+ 
+ ```json
+diff --git a/src/api/migrations.ts b/src/api/migrations.ts
+index 69aa2c5..20a20b2 100644
+--- a/src/api/migrations.ts
++++ b/src/api/migrations.ts
+@@ -78,6 +78,22 @@ export const migrations: Migration[] = [
+       CREATE INDEX jobs_status_run_at_idx ON jobs (status, run_at);
+     `,
+   },
++  {
++    version: 5,
++    name: 'create_idempotency_keys',
++    up: `
++      CREATE TABLE idempotency_keys (
++        api_key_id TEXT NOT NULL REFERENCES api_keys (id),
++        key TEXT NOT NULL,
++        request_hash TEXT NOT NULL,
++        response_body TEXT NOT NULL,
++        created_at TEXT NOT NULL,
++        expires_at TEXT NOT NULL,
++        PRIMARY KEY (api_key_id, key)
++      );
++      CREATE INDEX idempotency_keys_expires_idx ON idempotency_keys (expires_at);
++    `,
++  },
+ ];
+ 
+ function ensureMigrationsTable(db: Database): void {
+diff --git a/src/api/repositories/idempotency-keys.ts b/src/api/repositories/idempotency-keys.ts
+new file mode 100644
+index 0000000..c2c696a
+--- /dev/null
++++ b/src/api/repositories/idempotency-keys.ts
+@@ -0,0 +1,103 @@
++import { createHash } from 'node:crypto';
++import { execute, queryOne, type Database } from '../db.js';
++import type { Clock } from '../../shared/clock.js';
++import { systemClock } from '../../shared/clock.js';
++
++/** How long a stored idempotency key stays valid. */
++export const idempotencyKeyTtlMs = 24 * 60 * 60 * 1000;
++
++export interface StoredIdempotencyKey {
++  apiKeyId: string;
++  key: string;
++  requestHash: string;
++  response: unknown;
++  createdAt: string;
++  expiresAt: string;
++}
++
++interface IdempotencyKeyRow {
++  api_key_id: string;
++  key: string;
++  request_hash: string;
++  response_body: string;
++  created_at: string;
++  expires_at: string;
++}
++
++const columns = 'api_key_id, key, request_hash, response_body, created_at, expires_at';
++
++/** Serialises a JSON value with object keys sorted, so equal bodies hash equal regardless of key order. */
++function canonicalJson(value: unknown): string {
++  if (Array.isArray(value)) {
++    return `[${value.map(canonicalJson).join(',')}]`;
++  }
++  if (value !== null && typeof value === 'object') {
++    const record = value as Record<string, unknown>;
++    const parts = Object.keys(record)
++      .sort()
++      .filter((name) => record[name] !== undefined)
++      .map((name) => `${JSON.stringify(name)}:${canonicalJson(record[name])}`);
++    return `{${parts.join(',')}}`;
++  }
++  return JSON.stringify(value) ?? 'null';
++}
++
++export function hashRequestBody(body: unknown): string {
++  return createHash('sha256').update(canonicalJson(body)).digest('hex');
++}
++
++function toStored(row: IdempotencyKeyRow): StoredIdempotencyKey {
++  return {
++    apiKeyId: row.api_key_id,
++    key: row.key,
++    requestHash: row.request_hash,
++    response: JSON.parse(row.response_body) as unknown,
++    createdAt: row.created_at,
++    expiresAt: row.expires_at,
++  };
++}
++
++export class IdempotencyKeyRepository {
++  constructor(
++    private readonly db: Database,
++    private readonly clock: Clock = systemClock,
++  ) {}
++
++  /** Returns the stored record for this API key and idempotency key, or undefined when none exists or it has expired. */
++  find(apiKeyId: string, key: string): StoredIdempotencyKey | undefined {
++    const row = queryOne<IdempotencyKeyRow>(
++      this.db,
++      `SELECT ${columns} FROM idempotency_keys WHERE api_key_id = ? AND key = ? AND expires_at > ?`,
++      [apiKeyId, key, this.clock.now().toISOString()],
++    );
++    return row ? toStored(row) : undefined;
++  }
++
++  /** Stores (or replaces an expired record for) the key together with the request hash and the response to replay. */
++  store(apiKeyId: string, key: string, requestHash: string, response: unknown): StoredIdempotencyKey {
++    const now = this.clock.now();
++    const stored: StoredIdempotencyKey = {
++      apiKeyId,
++      key,
++      requestHash,
++      response,
++      createdAt: now.toISOString(),
++      expiresAt: new Date(now.getTime() + idempotencyKeyTtlMs).toISOString(),
++    };
++    execute(this.db, `INSERT OR REPLACE INTO idempotency_keys (${columns}) VALUES (?, ?, ?, ?, ?, ?)`, [
++      stored.apiKeyId,
++      stored.key,
++      stored.requestHash,
++      JSON.stringify(stored.response),
++      stored.createdAt,
++      stored.expiresAt,
++    ]);
++    return stored;
++  }
++
++  /** Deletes every expired record. Returns how many were removed. */
++  purgeExpired(): number {
++    return execute(this.db, 'DELETE FROM idempotency_keys WHERE expires_at <= ?', [this.clock.now().toISOString()])
++      .changes;
++  }
++}
+diff --git a/src/api/repositories/index.ts b/src/api/repositories/index.ts
+index eb6e1c1..0577306 100644
+--- a/src/api/repositories/index.ts
++++ b/src/api/repositories/index.ts
+@@ -4,11 +4,13 @@ import { systemClock } from '../../shared/clock.js';
+ import { AccountRepository } from './accounts.js';
+ import { ApiKeyRepository } from './api-keys.js';
+ import { EntryRepository } from './entries.js';
++import { IdempotencyKeyRepository } from './idempotency-keys.js';
+ 
+ export interface Repositories {
+   accounts: AccountRepository;
+   entries: EntryRepository;
+   apiKeys: ApiKeyRepository;
++  idempotencyKeys: IdempotencyKeyRepository;
+ }
+ 
+ export function createRepositories(db: Database, clock: Clock = systemClock): Repositories {
+@@ -16,6 +18,7 @@ export function createRepositories(db: Database, clock: Clock = systemClock): Re
+     accounts: new AccountRepository(db, clock),
+     entries: new EntryRepository(db, clock),
+     apiKeys: new ApiKeyRepository(db, clock),
++    idempotencyKeys: new IdempotencyKeyRepository(db, clock),
+   };
+ }
+ 
+@@ -25,3 +28,5 @@ export { ApiKeyRepository, hashApiKey } from './api-keys.js';
+ export type { ApiKey, IssuedApiKey } from './api-keys.js';
+ export { EntryRepository } from './entries.js';
+ export type { Entry, EntryFilter, EntryPage, Page } from './entries.js';
++export { IdempotencyKeyRepository, hashRequestBody, idempotencyKeyTtlMs } from './idempotency-keys.js';
++export type { StoredIdempotencyKey } from './idempotency-keys.js';
+diff --git a/src/api/routes/entries.ts b/src/api/routes/entries.ts
+index 50bd9a2..d85de90 100644
+--- a/src/api/routes/entries.ts
++++ b/src/api/routes/entries.ts
+@@ -1,9 +1,18 @@
+-import type { FastifyInstance } from 'fastify';
+-import { NotFoundError, ValidationError } from '../../shared/errors.js';
++import type { FastifyInstance, FastifyRequest } from 'fastify';
++import { IdempotencyConflictError, NotFoundError, UnauthorizedError, ValidationError } from '../../shared/errors.js';
+ import type { Repositories } from '../repositories/index.js';
+ import type { Entry, EntryFilter } from '../repositories/entries.js';
++import { hashRequestBody } from '../repositories/idempotency-keys.js';
+ import { idParamSchema, parseWith } from '../schemas/common.js';
+-import { createEntrySchema, listEntriesQuerySchema, updateEntrySchema } from '../schemas/entries.js';
++import {
++  createEntrySchema,
++  idempotencyKeyHeader,
++  idempotencyKeySchema,
++  listEntriesQuerySchema,
++  updateEntrySchema,
++} from '../schemas/entries.js';
++
++export const idempotentReplayedHeader = 'idempotent-replayed';
+ 
+ export interface EntryRouteOptions {
+   repos: Repositories;
+@@ -33,13 +42,41 @@ function assertAccountExists(repos: Repositories, accountId: string): void {
+   }
+ }
+ 
++/** Reads and validates the optional Idempotency-Key header. Returns undefined when the header is absent. */
++function readIdempotencyKey(request: FastifyRequest): string | undefined {
++  const raw = request.headers[idempotencyKeyHeader];
++  const value = Array.isArray(raw) ? raw[0] : raw;
++  if (value === undefined) {
++    return undefined;
++  }
++  return parseWith(idempotencyKeySchema, value, 'Idempotency-Key header');
++}
++
+ export function registerEntryRoutes(app: FastifyInstance, options: EntryRouteOptions): void {
+   const { repos } = options;
+ 
+   app.post('/entries', async (request, reply) => {
++    if (!request.apiKey) {
++      throw new UnauthorizedError();
++    }
++    const apiKeyId = request.apiKey.id;
++    const idempotencyKey = readIdempotencyKey(request);
++    const requestHash = hashRequestBody(request.body);
++    if (idempotencyKey !== undefined) {
++      const stored = repos.idempotencyKeys.find(apiKeyId, idempotencyKey);
++      if (stored) {
++        if (stored.requestHash !== requestHash) {
++          throw new IdempotencyConflictError();
++        }
++        return reply.status(200).header(idempotentReplayedHeader, 'true').send(stored.response);
++      }
++    }
+     const input = parseWith(createEntrySchema, request.body, 'entry');
+     assertAccountExists(repos, input.accountId);
+     const entry = repos.entries.create(input);
++    if (idempotencyKey !== undefined) {
++      repos.idempotencyKeys.store(apiKeyId, idempotencyKey, requestHash, entry);
++    }
+     return reply.status(201).send(entry);
+   });
+ 
+diff --git a/src/api/schemas/entries.ts b/src/api/schemas/entries.ts
+index 42ce715..0e12ada 100644
+--- a/src/api/schemas/entries.ts
++++ b/src/api/schemas/entries.ts
+@@ -4,6 +4,11 @@ import { amountCentsSchema, isoDateSchema } from './common.js';
+ export const defaultPageLimit = 20;
+ export const maxPageLimit = 100;
+ 
++export const idempotencyKeyHeader = 'idempotency-key';
++export const maxIdempotencyKeyLength = 128;
++
++export const idempotencyKeySchema = z.string().min(1).max(maxIdempotencyKeyLength);
++
+ export const createEntrySchema = z
+   .object({
+     accountId: z.uuid(),
+diff --git a/src/shared/errors.ts b/src/shared/errors.ts
+index aea2af2..2862f9d 100644
+--- a/src/shared/errors.ts
++++ b/src/shared/errors.ts
+@@ -5,6 +5,7 @@ export type ErrorCode =
+   | 'forbidden'
+   | 'not_found'
+   | 'conflict'
++  | 'idempotency_conflict'
+   | 'internal_error';
+ 
+ export interface ErrorBody {
+@@ -73,6 +74,12 @@ export class ConflictError extends AppError {
+   }
+ }
+ 
++export class IdempotencyConflictError extends AppError {
++  constructor(message = 'Idempotency-Key was already used with a different request body', details?: unknown) {
++    super(422, 'idempotency_conflict', message, details);
++  }
++}
++
+ export class InternalError extends AppError {
+   constructor(message = 'Internal server error') {
+     super(500, 'internal_error', message);
+diff --git a/test/api/entries.test.ts b/test/api/entries.test.ts
+index 0d6b75a..908f851 100644
+--- a/test/api/entries.test.ts
++++ b/test/api/entries.test.ts
+@@ -203,3 +203,95 @@ describe('entries routes', () => {
+     assert.equal(again.statusCode, 404);
+   });
+ });
++
++describe('POST /entries with Idempotency-Key', () => {
++  let ctx: TestContext;
++  let payload: Record<string, unknown>;
++  const headers = (key: string): Record<string, string> => ({ ...ctx.headers, 'idempotency-key': key });
++
++  beforeEach(async () => {
++    ctx = await createTestApp();
++    const accountId = (await createAccount(ctx)).id;
++    payload = { accountId, amountCents: -4550, category: 'groceries', occurredAt: '2024-06-01' };
++  });
++
++  afterEach(async () => {
++    await ctx.close();
++  });
++
++  async function total(): Promise<number> {
++    const response = await ctx.app.inject({ method: 'GET', url: '/entries', headers: ctx.headers });
++    return response.json().pagination.total;
++  }
++
++  it('replays the first response for a repeated key and body', async () => {
++    const first = await ctx.app.inject({ method: 'POST', url: '/entries', headers: headers('order-1'), payload });
++    assert.equal(first.statusCode, 201);
++    assert.equal(first.headers['idempotent-replayed'], undefined);
++    const second = await ctx.app.inject({ method: 'POST', url: '/entries', headers: headers('order-1'), payload });
++    assert.equal(second.statusCode, 200);
++    assert.equal(second.headers['idempotent-replayed'], 'true');
++    assert.deepEqual(second.json(), first.json());
++    assert.equal(await total(), 1);
++  });
++
++  it('rejects the same key with a different body', async () => {
++    await ctx.app.inject({ method: 'POST', url: '/entries', headers: headers('order-1'), payload });
++    const response = await ctx.app.inject({
++      method: 'POST',
++      url: '/entries',
++      headers: headers('order-1'),
++      payload: { ...payload, amountCents: -100 },
++    });
++    assert.equal(response.statusCode, 422);
++    assert.equal(response.json().error.code, 'idempotency_conflict');
++    assert.equal(await total(), 1);
++  });
++
++  it('scopes keys to the API key', async () => {
++    const other = ctx.app.repos.apiKeys.issue('other');
++    await ctx.app.inject({ method: 'POST', url: '/entries', headers: headers('order-1'), payload });
++    const response = await ctx.app.inject({
++      method: 'POST',
++      url: '/entries',
++      headers: { 'x-api-key': other.secret, 'idempotency-key': 'order-1' },
++      payload,
++    });
++    assert.equal(response.statusCode, 201);
++    assert.equal(await total(), 2);
++  });
++
++  it('forgets a key after 24 hours', async () => {
++    await ctx.app.inject({ method: 'POST', url: '/entries', headers: headers('order-1'), payload });
++    ctx.clock.advance(24 * 60 * 60 * 1000 + 1);
++    const response = await ctx.app.inject({
++      method: 'POST',
++      url: '/entries',
++      headers: headers('order-1'),
++      payload: { ...payload, amountCents: -100 },
++    });
++    assert.equal(response.statusCode, 201);
++    assert.equal(await total(), 2);
++  });
++
++  it('rejects an empty or overlong key', async () => {
++    for (const key of ['', 'k'.repeat(129)]) {
++      const response = await ctx.app.inject({ method: 'POST', url: '/entries', headers: headers(key), payload });
++      assert.equal(response.statusCode, 400);
++      assert.equal(response.json().error.code, 'validation_error');
++    }
++    assert.equal(await total(), 0);
++  });
++
++  it('stores nothing for a failed request', async () => {
++    const failed = await ctx.app.inject({
++      method: 'POST',
++      url: '/entries',
++      headers: headers('order-1'),
++      payload: { ...payload, amountCents: 0 },
++    });
++    assert.equal(failed.statusCode, 400);
++    const created = await ctx.app.inject({ method: 'POST', url: '/entries', headers: headers('order-1'), payload });
++    assert.equal(created.statusCode, 201);
++  });
++});
+diff --git a/test/api/migrations.test.ts b/test/api/migrations.test.ts
+index 3aeaad6..72e9b21 100644
+--- a/test/api/migrations.test.ts
++++ b/test/api/migrations.test.ts
+@@ -41,7 +41,7 @@ describe('migrations', () => {
+     const names = (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").all() as Array<{
+       name: string;
+     }>).map((row) => row.name);
+-    assert.deepEqual(names, ['accounts', 'api_keys', 'entries', 'jobs', 'schema_migrations']);
++    assert.deepEqual(names, ['accounts', 'api_keys', 'entries', 'idempotency_keys', 'jobs', 'schema_migrations']);
+     db.close();
+   });
+ });

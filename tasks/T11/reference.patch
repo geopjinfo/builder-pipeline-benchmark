@@ -1,0 +1,351 @@
+diff --git a/README.md b/README.md
+index ef4906d..947ab2b 100644
+--- a/README.md
++++ b/README.md
+@@ -77,6 +77,20 @@ npm run report -- accounts --limit 5 --format csv
+ 
+ Run `npm run report -- --help` for all options.
+ 
++## Job queue
++
++`JobQueue.enqueue(type, payload, options)` accepts these options:
++
++| Option           | Default | Purpose                                                        |
++| ---------------- | ------- | -------------------------------------------------------------- |
++| `idempotencyKey` | none    | Deduplicate: a second enqueue with the same type and key returns the existing job |
++| `maxAttempts`    | `3`     | Attempts before the job moves to dead letters                  |
++| `timeoutMs`      | `30000` | Time limit for one attempt                                     |
++| `delayMs`        | `0`     | Run no earlier than this many milliseconds from now            |
++| `priority`       | `5`     | Integer from `0` to `9`; due jobs with a higher priority run first, then by `runAt`, then by enqueue order |
++
++A `priority` outside `0` to `9` is rejected with a `RangeError`.
++
+ ## Development
+ 
+ ```sh
+diff --git a/src/jobs/index.ts b/src/jobs/index.ts
+index acf2881..afe57fb 100644
+--- a/src/jobs/index.ts
++++ b/src/jobs/index.ts
+@@ -6,7 +6,15 @@ export { JobMetrics } from './metrics.js';
+ export type { MetricsSnapshot, TypeMetrics, CounterName } from './metrics.js';
+ export { withTimeout } from './timeout.js';
+ export { MemoryJobStore, SqliteJobStore, jobsTableSql } from './store/index.js';
+-export { JobTimeoutError, UnknownJobTypeError, emptyStatusCounts, isTerminal } from './types.js';
++export {
++  DEFAULT_PRIORITY,
++  JobTimeoutError,
++  MAX_PRIORITY,
++  MIN_PRIORITY,
++  UnknownJobTypeError,
++  emptyStatusCounts,
++  isTerminal,
++} from './types.js';
+ export type {
+   EnqueueOptions,
+   EnqueueResult,
+diff --git a/src/jobs/queue.ts b/src/jobs/queue.ts
+index a9becaf..231c2d6 100644
+--- a/src/jobs/queue.ts
++++ b/src/jobs/queue.ts
+@@ -7,7 +7,10 @@ import { JobMetrics } from './metrics.js';
+ import { MemoryJobStore } from './store/memory.js';
+ import { withTimeout } from './timeout.js';
+ import {
++  DEFAULT_PRIORITY,
+   JobTimeoutError,
++  MAX_PRIORITY,
++  MIN_PRIORITY,
+   UnknownJobTypeError,
+   type EnqueueOptions,
+   type EnqueueResult,
+@@ -40,6 +43,16 @@ export interface DrainOptions {
+   maxJobs?: number;
+ }
+ 
++function resolvePriority(priority: number | undefined): number {
++  if (priority === undefined) {
++    return DEFAULT_PRIORITY;
++  }
++  if (!Number.isInteger(priority) || priority < MIN_PRIORITY || priority > MAX_PRIORITY) {
++    throw new RangeError(`priority must be an integer from ${MIN_PRIORITY} to ${MAX_PRIORITY}, got ${priority}`);
++  }
++  return priority;
++}
++
+ export class JobQueue {
+   readonly store: JobStore;
+   readonly metrics = new JobMetrics();
+@@ -88,6 +101,7 @@ export class JobQueue {
+   }
+ 
+   async enqueue<P extends JobPayload>(type: string, payload: P, options: EnqueueOptions = {}): Promise<EnqueueResult<P>> {
++    const priority = resolvePriority(options.priority);
+     if (options.idempotencyKey !== undefined) {
+       const existing = await this.store.findByIdempotencyKey(type, options.idempotencyKey);
+       if (existing) {
+@@ -107,6 +121,7 @@ export class JobQueue {
+       attempts: 0,
+       maxAttempts: options.maxAttempts ?? registration?.options.maxAttempts ?? this.maxAttempts,
+       timeoutMs: options.timeoutMs ?? registration?.options.timeoutMs ?? this.timeoutMs,
++      priority,
+       runAt: runAt.toISOString(),
+       idempotencyKey: options.idempotencyKey ?? null,
+       lastError: null,
+@@ -117,7 +132,7 @@ export class JobQueue {
+ 
+     await this.store.insert(job);
+     this.metrics.increment('enqueued');
+-    this.logger.debug('job enqueued', { jobId: job.id, type, runAt: job.runAt });
++    this.logger.debug('job enqueued', { jobId: job.id, type, priority, runAt: job.runAt });
+     return { job, created: true };
+   }
+ 
+diff --git a/src/jobs/store/memory.ts b/src/jobs/store/memory.ts
+index 294febd..e71a699 100644
+--- a/src/jobs/store/memory.ts
++++ b/src/jobs/store/memory.ts
+@@ -53,6 +53,9 @@ export class MemoryJobStore implements JobStore {
+       }
+     }
+     candidates.sort((a, b) => {
++      if (a.priority !== b.priority) {
++        return b.priority - a.priority;
++      }
+       if (a.runAt !== b.runAt) {
+         return a.runAt < b.runAt ? -1 : 1;
+       }
+diff --git a/src/jobs/store/sqlite.ts b/src/jobs/store/sqlite.ts
+index d736c7e..02f0016 100644
+--- a/src/jobs/store/sqlite.ts
++++ b/src/jobs/store/sqlite.ts
+@@ -16,6 +16,7 @@ interface JobRow {
+   attempts: number;
+   max_attempts: number;
+   timeout_ms: number;
++  priority: number;
+   run_at: string;
+   idempotency_key: string | null;
+   last_error: string | null;
+@@ -25,7 +26,7 @@ interface JobRow {
+ }
+ 
+ const columns =
+-  'id, type, payload, status, attempts, max_attempts, timeout_ms, run_at, idempotency_key, last_error, created_at, updated_at, finished_at';
++  'id, type, payload, status, attempts, max_attempts, timeout_ms, priority, run_at, idempotency_key, last_error, created_at, updated_at, finished_at';
+ 
+ export const jobsTableSql = `
+   CREATE TABLE IF NOT EXISTS jobs (
+@@ -36,6 +37,7 @@ export const jobsTableSql = `
+     attempts INTEGER NOT NULL DEFAULT 0,
+     max_attempts INTEGER NOT NULL,
+     timeout_ms INTEGER NOT NULL,
++    priority INTEGER NOT NULL DEFAULT 5,
+     run_at TEXT NOT NULL,
+     idempotency_key TEXT,
+     last_error TEXT,
+@@ -47,6 +49,14 @@ export const jobsTableSql = `
+   CREATE INDEX IF NOT EXISTS jobs_status_run_at_idx ON jobs (status, run_at);
+ `;
+ 
++/** Adds the priority column to a jobs table created before priorities existed. */
++export function ensurePriorityColumn(db: DatabaseSync): void {
++  const existing = db.prepare('PRAGMA table_info(jobs)').all() as Array<{ name: string }>;
++  if (!existing.some((column) => column.name === 'priority')) {
++    db.exec('ALTER TABLE jobs ADD COLUMN priority INTEGER NOT NULL DEFAULT 5');
++  }
++}
++
+ function parsePayload(raw: string): JobPayload {
+   const parsed: unknown = JSON.parse(raw);
+   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+@@ -64,6 +74,7 @@ function toJob(row: JobRow): Job {
+     attempts: Number(row.attempts),
+     maxAttempts: Number(row.max_attempts),
+     timeoutMs: Number(row.timeout_ms),
++    priority: Number(row.priority),
+     runAt: row.run_at,
+     idempotencyKey: row.idempotency_key,
+     lastError: row.last_error,
+@@ -84,12 +95,13 @@ export class SqliteJobStore implements JobStore {
+   ) {
+     if (options.ensureSchema ?? true) {
+       this.db.exec(jobsTableSql);
++      ensurePriorityColumn(this.db);
+     }
+   }
+ 
+   async insert(job: Job): Promise<Job> {
+     this.db
+-      .prepare(`INSERT INTO jobs (${columns}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
++      .prepare(`INSERT INTO jobs (${columns}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+       .run(
+         job.id,
+         job.type,
+@@ -98,6 +110,7 @@ export class SqliteJobStore implements JobStore {
+         job.attempts,
+         job.maxAttempts,
+         job.timeoutMs,
++        job.priority,
+         job.runAt,
+         job.idempotencyKey,
+         job.lastError,
+@@ -126,7 +139,7 @@ export class SqliteJobStore implements JobStore {
+         `UPDATE jobs SET status = 'running', updated_at = ?
+          WHERE id = (
+            SELECT id FROM jobs WHERE status = 'pending' AND run_at <= ?
+-           ORDER BY run_at, created_at LIMIT 1
++           ORDER BY priority DESC, run_at, created_at LIMIT 1
+          )
+          RETURNING ${columns}`,
+       )
+@@ -144,8 +157,8 @@ export class SqliteJobStore implements JobStore {
+   async update(job: Job): Promise<Job> {
+     const result = this.db
+       .prepare(
+-        `UPDATE jobs SET payload = ?, status = ?, attempts = ?, max_attempts = ?, timeout_ms = ?, run_at = ?,
+-         last_error = ?, updated_at = ?, finished_at = ? WHERE id = ?`,
++        `UPDATE jobs SET payload = ?, status = ?, attempts = ?, max_attempts = ?, timeout_ms = ?, priority = ?,
++         run_at = ?, last_error = ?, updated_at = ?, finished_at = ? WHERE id = ?`,
+       )
+       .run(
+         JSON.stringify(job.payload),
+@@ -153,6 +166,7 @@ export class SqliteJobStore implements JobStore {
+         job.attempts,
+         job.maxAttempts,
+         job.timeoutMs,
++        job.priority,
+         job.runAt,
+         job.lastError,
+         job.updatedAt,
+diff --git a/src/jobs/types.ts b/src/jobs/types.ts
+index 2fd7eb7..94e647b 100644
+--- a/src/jobs/types.ts
++++ b/src/jobs/types.ts
+@@ -1,3 +1,7 @@
++export const DEFAULT_PRIORITY = 5;
++export const MIN_PRIORITY = 0;
++export const MAX_PRIORITY = 9;
++
+ export type JobStatus = 'pending' | 'running' | 'succeeded' | 'failed' | 'dead';
+ 
+ export type JobPayload = Record<string, unknown>;
+@@ -10,6 +14,7 @@ export interface Job<P extends JobPayload = JobPayload> {
+   attempts: number;
+   maxAttempts: number;
+   timeoutMs: number;
++  priority: number;
+   runAt: string;
+   idempotencyKey: string | null;
+   lastError: string | null;
+@@ -40,6 +45,7 @@ export interface EnqueueOptions {
+   maxAttempts?: number;
+   timeoutMs?: number;
+   delayMs?: number;
++  priority?: number;
+ }
+ 
+ export interface EnqueueResult<P extends JobPayload = JobPayload> {
+diff --git a/test/jobs/queue.test.ts b/test/jobs/queue.test.ts
+index f222a63..3ebc92c 100644
+--- a/test/jobs/queue.test.ts
++++ b/test/jobs/queue.test.ts
+@@ -240,6 +240,38 @@ describe('JobQueue', () => {
+     assert.equal(snapshot.byType['bad']?.failed, 1);
+   });
+ 
++  it('runs due jobs in priority order, then by runAt, then by enqueue order', async () => {
++    const { queue, clock } = makeQueue();
++    const seen: string[] = [];
++    queue.register<{ name: string }>('p', async (payload) => {
++      seen.push(payload.name);
++    });
++    await queue.enqueue('p', { name: 'default' });
++    clock.advance(1);
++    await queue.enqueue('p', { name: 'low' }, { priority: 1 });
++    clock.advance(1);
++    await queue.enqueue('p', { name: 'high-late' }, { priority: 9, delayMs: 10 });
++    clock.advance(1);
++    await queue.enqueue('p', { name: 'high' }, { priority: 9 });
++    clock.advance(1);
++    await queue.enqueue('p', { name: 'also-default' });
++    clock.advance(20);
++    await queue.drain();
++    assert.deepEqual(seen, ['high', 'high-late', 'default', 'also-default', 'low']);
++  });
++
++  it('defaults the priority to 5 and rejects values outside 0 to 9', async () => {
++    const { queue } = makeQueue();
++    queue.register('p', async () => {});
++    const { job } = await queue.enqueue('p', {});
++    assert.equal(job.priority, 5);
++    assert.equal((await queue.enqueue('p', {}, { priority: 0 })).job.priority, 0);
++    await assert.rejects(queue.enqueue('p', {}, { priority: 10 }), RangeError);
++    await assert.rejects(queue.enqueue('p', {}, { priority: -1 }), RangeError);
++    await assert.rejects(queue.enqueue('p', {}, { priority: 2.5 }), RangeError);
++    assert.equal((await queue.counts()).pending, 2);
++  });
++
+   it('exposes a JobTimeoutError with the timeout', () => {
+     const error = new JobTimeoutError('abc', 250);
+     assert.equal(error.timeoutMs, 250);
+diff --git a/test/jobs/stores.test.ts b/test/jobs/stores.test.ts
+index aa12b5c..c9a4beb 100644
+--- a/test/jobs/stores.test.ts
++++ b/test/jobs/stores.test.ts
+@@ -14,6 +14,7 @@ function sampleJob(overrides: Partial<Job> = {}): Job {
+     attempts: 0,
+     maxAttempts: 3,
+     timeoutMs: 1000,
++    priority: 5,
+     runAt: '2024-01-01T00:00:00.000Z',
+     idempotencyKey: null,
+     lastError: null,
+@@ -64,6 +65,21 @@ for (const { name, create } of implementations) {
+       assert.equal(await store.nextRunAt(), '2024-01-02T00:00:00.000Z');
+     });
+ 
++    it('claims higher-priority runnable jobs first', async () => {
++      const store = create();
++      await store.insert(sampleJob({ id: 'normal', runAt: '2024-01-01T00:00:01.000Z' }));
++      await store.insert(sampleJob({ id: 'urgent', priority: 9, runAt: '2024-01-01T00:00:10.000Z' }));
++      await store.insert(sampleJob({ id: 'urgent-future', priority: 9, runAt: '2024-01-02T00:00:00.000Z' }));
++      await store.insert(sampleJob({ id: 'low', priority: 0, runAt: '2024-01-01T00:00:00.000Z' }));
++
++      const now = '2024-01-01T00:00:30.000Z';
++      assert.equal((await store.claimNext(now))?.id, 'urgent');
++      assert.equal((await store.claimNext(now))?.id, 'normal');
++      assert.equal((await store.claimNext(now))?.id, 'low');
++      assert.equal(await store.claimNext(now), undefined);
++      assert.equal((await store.get('urgent'))?.priority, 9);
++    });
++
+     it('updates and counts by status', async () => {
+       const store = create();
+       const job = sampleJob();
+@@ -84,3 +100,25 @@ for (const { name, create } of implementations) {
+     });
+   });
+ }
++
++describe('SqliteJobStore schema', () => {
++  it('adds the priority column to a jobs table created without it', async () => {
++    const db = new DatabaseSync(':memory:');
++    db.exec(`
++      CREATE TABLE jobs (
++        id TEXT PRIMARY KEY, type TEXT NOT NULL, payload TEXT NOT NULL, status TEXT NOT NULL,
++        attempts INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL, timeout_ms INTEGER NOT NULL,
++        run_at TEXT NOT NULL, idempotency_key TEXT, last_error TEXT, created_at TEXT NOT NULL,
++        updated_at TEXT NOT NULL, finished_at TEXT
++      )
++    `);
++    db.prepare(
++      `INSERT INTO jobs (id, type, payload, status, attempts, max_attempts, timeout_ms, run_at, created_at, updated_at)
++       VALUES ('old', 'sample', '{}', 'pending', 0, 3, 1000, '2024-01-01T00:00:00.000Z', '2024-01-01T00:00:00.000Z', '2024-01-01T00:00:00.000Z')`,
++    ).run();
++    const store = new SqliteJobStore(db);
++    assert.equal((await store.get('old'))?.priority, 5);
++    await store.insert(sampleJob({ id: 'new', priority: 7 }));
++    assert.equal((await store.get('new'))?.priority, 7);
++  });
++});

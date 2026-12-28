@@ -1,0 +1,2 @@
+Work in two phases in this one session. Phase 1, your first message, before you edit anything: a complete plan for the task below, written out in full: the files you will create or change (with paths), the steps in order, and the tests you will add or run, with the reasoning behind each choice. You may read the repository first. Phase 2: implement exactly that plan; if you have to deviate, say what changed and why. Nobody will answer questions: decide yourself from the task text and the existing code.
+Human: none
