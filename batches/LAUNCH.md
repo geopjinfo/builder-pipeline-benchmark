@@ -425,3 +425,19 @@ node harness/sync-library.mjs work/tenth-01 <Library>/benchmark/
 
 Read PT34 to PT36 first (seats, refusals), then PT29 (solved), PT30 to PT32 (cost), PT33 (weak), PT37, PT38; the
 outcome rule is D228.
+
+## Batch codex-02 (D248 to D252: the kit at v2.3.0 on Codex against bare Codex)
+
+The third-codex path, unchanged, with the kit checked out at tag `v2.3.0`. After public-01 and public-02 on the
+Linux machine (one queue, two live runs).
+
+```bash
+git -C "$BENCH_KIT_DIR" fetch --tags && git -C "$BENCH_KIT_DIR" checkout v2.3.0
+codex login status                                    # the codex lane; BENCH_CODEX_HOME names its account dir
+BENCH_CODEX_BIN=$PWD/harness/stub-codex.mjs node harness/controller.mjs run batches/codex-02.manifest.json --out work/codex-02-dry --no-judge --kit "$BENCH_KIT_DIR"
+BENCH_CODEX_HOME=<codex lane account dir> node harness/controller.mjs run batches/codex-02.manifest.json --out work/codex-02 --kit "$BENCH_KIT_DIR" --wait-window
+node harness/stats.mjs work/codex-02 && node harness/report.mjs work/codex-02
+```
+
+Record `codex --version` and the served model in the manifest at launch (`model`, `harness.version`). Read PT43 to
+PT45 from `stats.json`; `comparison.md` carries the D250 wording.

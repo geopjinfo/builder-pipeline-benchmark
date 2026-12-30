@@ -1,0 +1,2117 @@
+diff --git a/src/core/events.ts b/src/core/events.ts
+index 6ca9aa6..68375cb 100644
+--- a/src/core/events.ts
++++ b/src/core/events.ts
+@@ -13,6 +13,7 @@ export interface DomainEvent {
+   name: string;
+   entityType: string;
+   entityId: string;
++  requestId: string | null;
+   payload: unknown;
+   occurredAt: string;
+   publishedAt: string | null;
+@@ -23,12 +24,13 @@ interface EventRow {
+   name: string;
+   entity_type: string;
+   entity_id: string;
++  request_id: string | null;
+   payload_json: string;
+   occurred_at: string;
+   published_at: string | null;
+ }
+ 
+-const columns = 'id, name, entity_type, entity_id, payload_json, occurred_at, published_at';
++const columns = 'id, name, entity_type, entity_id, payload_json, occurred_at, published_at, request_id';
+ 
+ function toEvent(row: EventRow): DomainEvent {
+   return {
+@@ -36,6 +38,7 @@ function toEvent(row: EventRow): DomainEvent {
+     name: row.name,
+     entityType: row.entity_type,
+     entityId: row.entity_id,
++    requestId: row.request_id,
+     payload: JSON.parse(row.payload_json),
+     occurredAt: row.occurred_at,
+     publishedAt: row.published_at,
+@@ -48,23 +51,25 @@ export class EventOutbox {
+     private readonly clock: Clock = systemClock,
+   ) {}
+ 
+-  publish(name: string, entityType: string, entityId: string, payload: unknown): DomainEvent {
++  publish(name: string, entityType: string, entityId: string, payload: unknown, requestId: string | null = null): DomainEvent {
+     const event: DomainEvent = {
+       id: randomUUID(),
+       name,
+       entityType,
+       entityId,
+       payload,
++      requestId,
+       occurredAt: this.clock.now().toISOString(),
+       publishedAt: null,
+     };
+-    execute(this.db, `INSERT INTO domain_events (${columns}) VALUES (?, ?, ?, ?, ?, ?, NULL)`, [
++    execute(this.db, `INSERT INTO domain_events (${columns}) VALUES (?, ?, ?, ?, ?, ?, NULL, ?)`, [
+       event.id,
+       event.name,
+       event.entityType,
+       event.entityId,
+       JSON.stringify(event.payload),
+       event.occurredAt,
++      event.requestId,
+     ]);
+     return event;
+   }
+@@ -137,3 +142,9 @@ export const eventsMigration = {
+     CREATE INDEX domain_events_entity_idx ON domain_events (entity_type, entity_id);
+   `,
+ };
++
++export const eventRequestIdMigration = {
++  version: 103,
++  name: 'add_domain_event_request_id',
++  up: 'ALTER TABLE domain_events ADD COLUMN request_id TEXT;',
++};
+diff --git a/src/core/idempotency.ts b/src/core/idempotency.ts
+index a59854f..fba411f 100644
+--- a/src/core/idempotency.ts
++++ b/src/core/idempotency.ts
+@@ -1,5 +1,6 @@
+ import { createHash } from 'node:crypto';
+-import { execute, queryOne, type Database } from './db.js';
++import { IdempotencyMismatchError } from '../shared/errors.js';
++import { execute, queryOne, transaction, type Database } from './db.js';
+ import type { Clock } from '../shared/clock.js';
+ import { systemClock } from '../shared/clock.js';
+ 
+@@ -36,6 +37,23 @@ export class IdempotencyStore {
+     private readonly clock: Clock = systemClock,
+   ) {}
+ 
++  /** Reserve the write lock before lookup and commit the mutation and its replay together. */
++  createOnce<T>(route: string, key: string, input: unknown, create: () => T): { statusCode: number; body: T; replayed: boolean } {
++    const requestHash = hashRequest(input);
++    return transaction(this.db, () => {
++      const stored = this.find(route, key);
++      if (stored) {
++        if (stored.requestHash !== requestHash) {
++          throw new IdempotencyMismatchError(key);
++        }
++        return { statusCode: stored.statusCode, body: stored.body as T, replayed: true };
++      }
++      const body = create();
++      this.save(route, key, requestHash, 201, body);
++      return { statusCode: 201, body, replayed: false };
++    });
++  }
++
+   find(route: string, key: string): StoredReply | undefined {
+     const row = queryOne<StoredRow>(
+       this.db,
+diff --git a/src/core/migrations.ts b/src/core/migrations.ts
+index 5b940c7..048fbe4 100644
+--- a/src/core/migrations.ts
++++ b/src/core/migrations.ts
+@@ -1,6 +1,6 @@
+ import { execute, queryAll, transaction, type Database } from './db.js';
+ import { auditMigration } from './audit.js';
+-import { eventsMigration } from './events.js';
++import { eventsMigration, eventRequestIdMigration } from './events.js';
+ import { idempotencyMigration } from './idempotency.js';
+ import { moduleMigrations } from '../modules/index.js';
+ 
+@@ -15,7 +15,7 @@ export interface Migration {
+  * see src/modules/index.ts); core tables start at 100. A migration is never edited once it has shipped: a schema
+  * change is a new version (CONVENTIONS.md §3).
+  */
+-export const migrations: Migration[] = [...moduleMigrations, auditMigration, eventsMigration, idempotencyMigration].sort(
++export const migrations: Migration[] = [...moduleMigrations, auditMigration, eventsMigration, idempotencyMigration, eventRequestIdMigration].sort(
+   (a, b) => a.version - b.version,
+ );
+ 
+diff --git a/src/core/mutations.ts b/src/core/mutations.ts
+new file mode 100644
+index 0000000..a8fc507
+--- /dev/null
++++ b/src/core/mutations.ts
+@@ -0,0 +1,18 @@
++import type { Actor, AuditLog } from './audit.js';
++import type { EventOutbox } from './events.js';
++
++type Row = { id: string };
++type Change = { before?: Row; after: Row } | { before: Row; after?: never };
++
++/** Call inside the write transaction so the audit and outbox describe the same committed row. */
++export function recordMutation(
++  deps: { audit: AuditLog; events: EventOutbox },
++  entityType: string,
++  verb: string,
++  change: Change & { actor: Actor; requestId: string | null },
++): void {
++  const action = `${entityType}.${verb}`;
++  const entityId = change.after ? change.after.id : change.before.id;
++  deps.audit.record({ ...change, action, entityType, entityId });
++  deps.events.publish(action, entityType, entityId, change.after ?? { id: entityId }, change.requestId);
++}
+diff --git a/src/core/schemas.ts b/src/core/schemas.ts
+index fc96165..f3eafbc 100644
+--- a/src/core/schemas.ts
++++ b/src/core/schemas.ts
+@@ -1,6 +1,8 @@
+ import { z } from 'zod';
+ import { ValidationError } from '../shared/errors.js';
+ 
++export const idempotencyHeaderSchema = z.string().trim().min(1).max(200);
++
+ export const idParamSchema = z.object({
+   id: z.uuid(),
+ });
+diff --git a/src/modules/accounts/repository.ts b/src/modules/accounts/repository.ts
+index 3102fcd..086772b 100644
+--- a/src/modules/accounts/repository.ts
++++ b/src/modules/accounts/repository.ts
+@@ -160,10 +160,17 @@ export class AccountRepository {
+ 
+   /** Rows in other tables that point at this account; a non-empty result blocks deletion. */
+   dependents(id: string): Record<string, number> {
+-    const counts: Record<string, number> = {};
+-    const entries = queryOne<{ count: number }>(this.db, 'SELECT COUNT(*) AS count FROM entries WHERE account_id = ?', [id]);
+-    if (Number(entries?.count ?? 0) > 0) counts.entries = Number(entries?.count ?? 0);
+-    return counts;
++    const counts = queryOne<Record<string, number>>(
++      this.db,
++      `SELECT (SELECT COUNT(*) FROM entries WHERE account_id = ?) AS entries,
++              (SELECT COUNT(*) FROM payments WHERE account_id = ?) AS payments,
++              (SELECT COUNT(*) FROM statements WHERE account_id = ?) AS statements,
++              (SELECT COUNT(*) FROM reconciliations WHERE account_id = ?) AS reconciliations,
++              (SELECT COUNT(*) FROM recurring_rules WHERE account_id = ?) AS recurringRules,
++              (SELECT COUNT(*) FROM transfers WHERE from_account_id = ? OR to_account_id = ?) AS transfers`,
++      [id, id, id, id, id, id, id],
++    );
++    return Object.fromEntries(Object.entries(counts ?? {}).filter(([, count]) => count > 0));
+   }
+ 
+   balance(id: string): { balanceCents: number; entryCount: number } {
+diff --git a/src/modules/accounts/service.ts b/src/modules/accounts/service.ts
+index 70a5d76..e1140dc 100644
+--- a/src/modules/accounts/service.ts
++++ b/src/modules/accounts/service.ts
+@@ -1,4 +1,5 @@
+ import { transaction, type Database } from '../../core/db.js';
++import { recordMutation } from '../../core/mutations.js';
+ import type { Actor, AuditLog } from '../../core/audit.js';
+ import type { EventOutbox } from '../../core/events.js';
+ import type { Page, PageResult } from '../../core/schemas.js';
+@@ -36,12 +37,10 @@ export class AccountService {
+   }
+ 
+   create(input: CreateAccountInput, actor: Actor, requestId: string | null): Account {
+-
+-    this.assertNameAvailable(input.name);
+     return transaction(this.deps.db, () => {
++      this.assertNameAvailable(input.name);
+       const created = this.deps.repos.accounts.create(input);
+-      this.deps.audit.record({ actor, action: 'account.created', entityType: 'account', entityId: created.id, after: created, requestId });
+-      this.deps.events.publish('account.created', 'account', created.id, created);
++      recordMutation(this.deps, 'account', 'created', { actor, requestId, after: created });
+       return created;
+     });
+   }
+@@ -61,32 +60,30 @@ export class AccountService {
+   }
+ 
+   update(id: string, input: UpdateAccountInput, actor: Actor, requestId: string | null): Account {
+-    const existing = this.get(id);
+-
+-    if (input.name !== undefined) {
+-      this.assertNameAvailable(input.name, id);
+-    }
+     return transaction(this.deps.db, () => {
++      const existing = this.get(id);
++
++      if (input.name !== undefined) {
++        this.assertNameAvailable(input.name, id);
++      }
+       const updated = this.deps.repos.accounts.update(id, input);
+       if (!updated) {
+         throw new NotFoundError('Account', id);
+       }
+-      this.deps.audit.record({ actor, action: 'account.updated', entityType: 'account', entityId: id, before: existing, after: updated, requestId });
+-      this.deps.events.publish('account.updated', 'account', id, updated);
++      recordMutation(this.deps, 'account', 'updated', { actor, requestId, before: existing, after: updated });
+       return updated;
+     });
+   }
+ 
+   delete(id: string, actor: Actor, requestId: string | null): void {
+-    const existing = this.get(id);
+-    const dependents = this.deps.repos.accounts.dependents(id);
+-    if (Object.keys(dependents).length > 0) {
+-      throw new HasDependentsError('Account', dependents);
+-    }
+     transaction(this.deps.db, () => {
++      const existing = this.get(id);
++      const dependents = this.deps.repos.accounts.dependents(id);
++      if (Object.keys(dependents).length > 0) {
++        throw new HasDependentsError('Account', dependents);
++      }
+       this.deps.repos.accounts.delete(id);
+-      this.deps.audit.record({ actor, action: 'account.deleted', entityType: 'account', entityId: id, before: existing, requestId });
+-      this.deps.events.publish('account.deleted', 'account', id, { id });
++      recordMutation(this.deps, 'account', 'deleted', { actor, requestId, before: existing });
+     });
+   }
+ 
+diff --git a/src/modules/api-keys/repository.ts b/src/modules/api-keys/repository.ts
+index b02654c..ed549cf 100644
+--- a/src/modules/api-keys/repository.ts
++++ b/src/modules/api-keys/repository.ts
+@@ -76,6 +76,10 @@ export class ApiKeyRepository {
+     return { key, secret };
+   }
+ 
++  nameExists(name: string): boolean {
++    return queryOne(this.db, 'SELECT 1 FROM api_keys WHERE name = ? LIMIT 1', [name]) !== undefined;
++  }
++
+   findBySecret(secret: string): ApiKey | undefined {
+     const row = queryOne<ApiKeyRow>(this.db, `SELECT ${columns} FROM api_keys WHERE key_hash = ?`, [hashApiKey(secret)]);
+     return row ? toApiKey(row) : undefined;
+diff --git a/src/modules/api-keys/service.ts b/src/modules/api-keys/service.ts
+index 4fd45fd..e2ee2f8 100644
+--- a/src/modules/api-keys/service.ts
++++ b/src/modules/api-keys/service.ts
+@@ -1,8 +1,9 @@
+ import { transaction, type Database } from '../../core/db.js';
++import { recordMutation } from '../../core/mutations.js';
+ import type { Actor, AuditLog } from '../../core/audit.js';
+ import type { EventOutbox } from '../../core/events.js';
+ import type { Page, PageResult } from '../../core/schemas.js';
+-import { ConflictError, NotFoundError } from '../../shared/errors.js';
++import { ConflictError, DuplicateNameError, NotFoundError } from '../../shared/errors.js';
+ import type { Clock } from '../../shared/clock.js';
+ import type { Repositories } from '../index.js';
+ import type { ApiKey, ApiKeyFilter, IssuedApiKey } from './repository.js';
+@@ -37,23 +38,26 @@ export class ApiKeyService {
+ 
+   issue(input: CreateApiKeyInput, actor: Actor, requestId: string | null): IssuedApiKey {
+     return transaction(this.deps.db, () => {
++      if (this.deps.repos.apiKeys.nameExists(input.name)) {
++        throw new DuplicateNameError('API key', input.name);
++      }
+       const issued = this.deps.repos.apiKeys.issue(input.name, input.role);
+-      this.deps.audit.record({ actor, action: 'api-key.issued', entityType: 'api-key', entityId: issued.key.id, after: issued.key, requestId });
++      recordMutation(this.deps, 'api-key', 'issued', { actor, requestId, after: issued.key });
+       return issued;
+     });
+   }
+ 
+   revoke(id: string, actor: Actor, requestId: string | null): void {
+-    const existing = this.get(id);
+-    if (actor.kind === 'api-key' && actor.id === id) {
+-      throw new ConflictError('An API key cannot revoke itself');
+-    }
+-    if (existing.revokedAt !== null) {
+-      throw new ConflictError(`API key ${id} is already revoked`);
+-    }
+     transaction(this.deps.db, () => {
++      const existing = this.get(id);
++      if (actor.kind === 'api-key' && actor.id === id) {
++        throw new ConflictError('An API key cannot revoke itself');
++      }
++      if (existing.revokedAt !== null) {
++        throw new ConflictError(`API key ${id} is already revoked`);
++      }
+       this.deps.repos.apiKeys.revoke(id);
+-      this.deps.audit.record({ actor, action: 'api-key.revoked', entityType: 'api-key', entityId: id, before: existing, requestId });
++      recordMutation(this.deps, 'api-key', 'revoked', { actor, requestId, before: existing, after: this.get(id) });
+     });
+   }
+ }
+diff --git a/src/modules/attachments/service.ts b/src/modules/attachments/service.ts
+index 1f23a05..86b9f11 100644
+--- a/src/modules/attachments/service.ts
++++ b/src/modules/attachments/service.ts
+@@ -1,4 +1,5 @@
+ import { transaction, type Database } from '../../core/db.js';
++import { recordMutation } from '../../core/mutations.js';
+ import type { Actor, AuditLog } from '../../core/audit.js';
+ import type { EventOutbox } from '../../core/events.js';
+ import type { Page, PageResult } from '../../core/schemas.js';
+@@ -18,7 +19,7 @@ export interface AttachmentServiceDeps {
+ 
+ /**
+  * Attachments record a stored file against an entity. The bytes live in object storage under storageKey; only metadata is kept here.
+- * Writes go through `transaction`; audit rows are not recorded yet.
++ * Writes go through `transaction`; every mutation records an audit row and publishes a domain event.
+  */
+ export class AttachmentService {
+   constructor(private readonly deps: AttachmentServiceDeps) {}
+@@ -36,9 +37,9 @@ export class AttachmentService {
+   }
+ 
+   create(input: CreateAttachmentInput, actor: Actor, requestId: string | null): Attachment {
+-
+     return transaction(this.deps.db, () => {
+       const created = this.deps.repos.attachments.create(input);
++      recordMutation(this.deps, 'attachment', 'created', { actor, requestId, after: created });
+       return created;
+     });
+   }
+@@ -58,22 +59,22 @@ export class AttachmentService {
+   }
+ 
+   update(id: string, input: UpdateAttachmentInput, actor: Actor, requestId: string | null): Attachment {
+-    const existing = this.get(id);
+-
+     return transaction(this.deps.db, () => {
++      const existing = this.get(id);
+       const updated = this.deps.repos.attachments.update(id, input);
+       if (!updated) {
+         throw new NotFoundError('Attachment', id);
+       }
++      recordMutation(this.deps, 'attachment', 'updated', { actor, requestId, before: existing, after: updated });
+       return updated;
+     });
+   }
+ 
+   delete(id: string, actor: Actor, requestId: string | null): void {
+-    const existing = this.get(id);
+-
+     transaction(this.deps.db, () => {
++      const existing = this.get(id);
+       this.deps.repos.attachments.delete(id);
++      recordMutation(this.deps, 'attachment', 'deleted', { actor, requestId, before: existing });
+     });
+   }
+ 
+diff --git a/src/modules/budgets/service.ts b/src/modules/budgets/service.ts
+index be1114d..2b2f476 100644
+--- a/src/modules/budgets/service.ts
++++ b/src/modules/budgets/service.ts
+@@ -1,4 +1,5 @@
+ import { transaction, type Database } from '../../core/db.js';
++import { recordMutation } from '../../core/mutations.js';
+ import type { Actor, AuditLog } from '../../core/audit.js';
+ import type { EventOutbox } from '../../core/events.js';
+ import type { Page, PageResult } from '../../core/schemas.js';
+@@ -28,7 +29,7 @@ export interface BudgetServiceDeps {
+ 
+ /**
+  * Budgets cap the spend of a category over a repeating period. Usage is read from entries whose category name matches.
+- * Writes go through `transaction`; every mutation records an audit row.
++ * Writes go through `transaction`; every mutation records an audit row and publishes a domain event.
+  */
+ export class BudgetService {
+   constructor(private readonly deps: BudgetServiceDeps) {}
+@@ -46,13 +47,13 @@ export class BudgetService {
+   }
+ 
+   create(input: CreateBudgetInput, actor: Actor, requestId: string | null): Budget {
+-    this.assertCategoryIdExists(input.categoryId);
+-    if (input.endsOn !== undefined && input.endsOn !== null && input.endsOn < input.startsOn) {
+-      throw new ValidationError('Invalid budget', [{ path: 'endsOn', message: 'endsOn must not be before startsOn' }]);
+-    }
+     return transaction(this.deps.db, () => {
++      this.assertCategoryIdExists(input.categoryId);
++      if (input.endsOn !== undefined && input.endsOn !== null && input.endsOn < input.startsOn) {
++        throw new ValidationError('Invalid budget', [{ path: 'endsOn', message: 'endsOn must not be before startsOn' }]);
++      }
+       const created = this.deps.repos.budgets.create(input);
+-      this.deps.audit.record({ actor, action: 'budget.created', entityType: 'budget', entityId: created.id, after: created, requestId });
++      recordMutation(this.deps, 'budget', 'created', { actor, requestId, after: created });
+       return created;
+     });
+   }
+@@ -72,26 +73,25 @@ export class BudgetService {
+   }
+ 
+   update(id: string, input: UpdateBudgetInput, actor: Actor, requestId: string | null): Budget {
+-    const existing = this.get(id);
+-    if (input.categoryId !== undefined) {
+-      this.assertCategoryIdExists(input.categoryId);
+-    }
+     return transaction(this.deps.db, () => {
++      const existing = this.get(id);
++      if (input.categoryId !== undefined) {
++        this.assertCategoryIdExists(input.categoryId);
++      }
+       const updated = this.deps.repos.budgets.update(id, input);
+       if (!updated) {
+         throw new NotFoundError('Budget', id);
+       }
+-      this.deps.audit.record({ actor, action: 'budget.updated', entityType: 'budget', entityId: id, before: existing, after: updated, requestId });
++      recordMutation(this.deps, 'budget', 'updated', { actor, requestId, before: existing, after: updated });
+       return updated;
+     });
+   }
+ 
+   delete(id: string, actor: Actor, requestId: string | null): void {
+-    const existing = this.get(id);
+-
+     transaction(this.deps.db, () => {
++      const existing = this.get(id);
+       this.deps.repos.budgets.delete(id);
+-      this.deps.audit.record({ actor, action: 'budget.deleted', entityType: 'budget', entityId: id, before: existing, requestId });
++      recordMutation(this.deps, 'budget', 'deleted', { actor, requestId, before: existing });
+     });
+   }
+ 
+diff --git a/src/modules/categories/service.ts b/src/modules/categories/service.ts
+index b5038a0..57efa97 100644
+--- a/src/modules/categories/service.ts
++++ b/src/modules/categories/service.ts
+@@ -1,8 +1,9 @@
+ import { transaction, type Database } from '../../core/db.js';
++import { recordMutation } from '../../core/mutations.js';
+ import type { Actor, AuditLog } from '../../core/audit.js';
+ import type { EventOutbox } from '../../core/events.js';
+ import type { Page, PageResult } from '../../core/schemas.js';
+-import { ConflictError, NotFoundError, ValidationError } from '../../shared/errors.js';
++import { DuplicateNameError, HasDependentsError, NotFoundError, ValidationError } from '../../shared/errors.js';
+ import type { Clock } from '../../shared/clock.js';
+ import type { Repositories } from '../index.js';
+ import type { Category, CategoryFilter } from './repository.js';
+@@ -18,7 +19,7 @@ export interface CategoryServiceDeps {
+ 
+ /**
+  * Categories name what an entry is for. Entries carry the category name; budgets reference the category row.
+- * Writes go through `transaction`; audit rows are not recorded yet.
++ * Writes go through `transaction`; every mutation records an audit row and publishes a domain event.
+  */
+ export class CategoryService {
+   constructor(private readonly deps: CategoryServiceDeps) {}
+@@ -36,10 +37,11 @@ export class CategoryService {
+   }
+ 
+   create(input: CreateCategoryInput, actor: Actor, requestId: string | null): Category {
+-    this.assertParentIdExists(input.parentId);
+-    this.assertNameAvailable(input.name);
+     return transaction(this.deps.db, () => {
++      this.assertParentIdExists(input.parentId);
++      this.assertNameAvailable(input.name);
+       const created = this.deps.repos.categories.create(input);
++      recordMutation(this.deps, 'category', 'created', { actor, requestId, after: created });
+       return created;
+     });
+   }
+@@ -59,30 +61,32 @@ export class CategoryService {
+   }
+ 
+   update(id: string, input: UpdateCategoryInput, actor: Actor, requestId: string | null): Category {
+-    const existing = this.get(id);
+-    if (input.parentId !== undefined) {
+-      this.assertParentIdExists(input.parentId);
+-    }
+-    if (input.name !== undefined) {
+-      this.assertNameAvailable(input.name, id);
+-    }
+     return transaction(this.deps.db, () => {
++      const existing = this.get(id);
++      if (input.parentId !== undefined) {
++        this.assertParentIdExists(input.parentId);
++      }
++      if (input.name !== undefined) {
++        this.assertNameAvailable(input.name, id);
++      }
+       const updated = this.deps.repos.categories.update(id, input);
+       if (!updated) {
+         throw new NotFoundError('Category', id);
+       }
++      recordMutation(this.deps, 'category', 'updated', { actor, requestId, before: existing, after: updated });
+       return updated;
+     });
+   }
+ 
+   delete(id: string, actor: Actor, requestId: string | null): void {
+-    const existing = this.get(id);
+-    const dependents = this.deps.repos.categories.dependents(id);
+-    if (Object.keys(dependents).length > 0) {
+-      throw new ConflictError('Category is still referenced and cannot be deleted', dependents);
+-    }
+     transaction(this.deps.db, () => {
++      const existing = this.get(id);
++      const dependents = this.deps.repos.categories.dependents(id);
++      if (Object.keys(dependents).length > 0) {
++        throw new HasDependentsError('Category', dependents);
++      }
+       this.deps.repos.categories.delete(id);
++      recordMutation(this.deps, 'category', 'deleted', { actor, requestId, before: existing });
+     });
+   }
+ 
+@@ -98,7 +102,7 @@ export class CategoryService {
+   private assertNameAvailable(name: string, exceptId?: string): void {
+     const existing = this.deps.repos.categories.findByName(name);
+     if (existing && existing.id !== exceptId) {
+-      throw new ConflictError(`A category named "${name}" already exists`);
++      throw new DuplicateNameError('Category', name);
+     }
+   }
+ 
+diff --git a/src/modules/counterparties/repository.ts b/src/modules/counterparties/repository.ts
+index 03f7e96..bd3ff7b 100644
+--- a/src/modules/counterparties/repository.ts
++++ b/src/modules/counterparties/repository.ts
+@@ -162,12 +162,14 @@ export class CounterpartyRepository {
+ 
+   /** Rows in other tables that point at this counterparty; a non-empty result blocks deletion. */
+   dependents(id: string): Record<string, number> {
+-    const counts: Record<string, number> = {};
+-    const entries = queryOne<{ count: number }>(this.db, 'SELECT COUNT(*) AS count FROM entries WHERE counterparty_id = ?', [id]);
+-    if (Number(entries?.count ?? 0) > 0) counts.entries = Number(entries?.count ?? 0);
+-    const invoices = queryOne<{ count: number }>(this.db, 'SELECT COUNT(*) AS count FROM invoices WHERE counterparty_id = ?', [id]);
+-    if (Number(invoices?.count ?? 0) > 0) counts.invoices = Number(invoices?.count ?? 0);
+-    return counts;
++    const counts = queryOne<Record<string, number>>(
++      this.db,
++      `SELECT (SELECT COUNT(*) FROM entries WHERE counterparty_id = ?) AS entries,
++              (SELECT COUNT(*) FROM invoices WHERE counterparty_id = ?) AS invoices,
++              (SELECT COUNT(*) FROM recurring_rules WHERE counterparty_id = ?) AS recurringRules`,
++      [id, id, id],
++    );
++    return Object.fromEntries(Object.entries(counts ?? {}).filter(([, count]) => count > 0));
+   }
+ 
+ }
+diff --git a/src/modules/counterparties/service.ts b/src/modules/counterparties/service.ts
+index eb68f9a..6dccb91 100644
+--- a/src/modules/counterparties/service.ts
++++ b/src/modules/counterparties/service.ts
+@@ -1,8 +1,9 @@
+ import { transaction, type Database } from '../../core/db.js';
++import { recordMutation } from '../../core/mutations.js';
+ import type { Actor, AuditLog } from '../../core/audit.js';
+ import type { EventOutbox } from '../../core/events.js';
+ import type { Page, PageResult } from '../../core/schemas.js';
+-import { ConflictError, NotFoundError } from '../../shared/errors.js';
++import { DuplicateNameError, HasDependentsError, NotFoundError } from '../../shared/errors.js';
+ import type { Clock } from '../../shared/clock.js';
+ import type { Repositories } from '../index.js';
+ import type { Counterparty, CounterpartyFilter } from './repository.js';
+@@ -18,7 +19,7 @@ export interface CounterpartyServiceDeps {
+ 
+ /**
+  * Counterparties are the people and companies on the other side of entries and invoices.
+- * Writes go through `transaction`; audit rows are not recorded yet and publishes a domain event.
++ * Writes go through `transaction`; every mutation records an audit row and publishes a domain event.
+  */
+ export class CounterpartyService {
+   constructor(private readonly deps: CounterpartyServiceDeps) {}
+@@ -36,11 +37,10 @@ export class CounterpartyService {
+   }
+ 
+   create(input: CreateCounterpartyInput, actor: Actor, requestId: string | null): Counterparty {
+-
+-    this.assertNameAvailable(input.name);
+     return transaction(this.deps.db, () => {
++      this.assertNameAvailable(input.name);
+       const created = this.deps.repos.counterparties.create(input);
+-      this.deps.events.publish('counterparty.created', 'counterparty', created.id, created);
++      recordMutation(this.deps, 'counterparty', 'created', { actor, requestId, after: created });
+       return created;
+     });
+   }
+@@ -60,37 +60,37 @@ export class CounterpartyService {
+   }
+ 
+   update(id: string, input: UpdateCounterpartyInput, actor: Actor, requestId: string | null): Counterparty {
+-    const existing = this.get(id);
+-
+-    if (input.name !== undefined) {
+-      this.assertNameAvailable(input.name, id);
+-    }
+     return transaction(this.deps.db, () => {
++      const existing = this.get(id);
++
++      if (input.name !== undefined) {
++        this.assertNameAvailable(input.name, id);
++      }
+       const updated = this.deps.repos.counterparties.update(id, input);
+       if (!updated) {
+         throw new NotFoundError('Counterparty', id);
+       }
+-      this.deps.events.publish('counterparty.updated', 'counterparty', id, updated);
++      recordMutation(this.deps, 'counterparty', 'updated', { actor, requestId, before: existing, after: updated });
+       return updated;
+     });
+   }
+ 
+   delete(id: string, actor: Actor, requestId: string | null): void {
+-    const existing = this.get(id);
+-    const dependents = this.deps.repos.counterparties.dependents(id);
+-    if (Object.keys(dependents).length > 0) {
+-      throw new ConflictError('Counterparty is still referenced and cannot be deleted', dependents);
+-    }
+     transaction(this.deps.db, () => {
++      const existing = this.get(id);
++      const dependents = this.deps.repos.counterparties.dependents(id);
++      if (Object.keys(dependents).length > 0) {
++        throw new HasDependentsError('Counterparty', dependents);
++      }
+       this.deps.repos.counterparties.delete(id);
+-      this.deps.events.publish('counterparty.deleted', 'counterparty', id, { id });
++      recordMutation(this.deps, 'counterparty', 'deleted', { actor, requestId, before: existing });
+     });
+   }
+ 
+   private assertNameAvailable(name: string, exceptId?: string): void {
+     const existing = this.deps.repos.counterparties.findByName(name);
+     if (existing && existing.id !== exceptId) {
+-      throw new ConflictError(`A counterparty named "${name}" already exists`);
++      throw new DuplicateNameError('Counterparty', name);
+     }
+   }
+ 
+diff --git a/src/modules/entries/service.ts b/src/modules/entries/service.ts
+index 76a3a01..48844cb 100644
+--- a/src/modules/entries/service.ts
++++ b/src/modules/entries/service.ts
+@@ -1,4 +1,5 @@
+ import { transaction, type Database } from '../../core/db.js';
++import { recordMutation } from '../../core/mutations.js';
+ import type { Actor, AuditLog } from '../../core/audit.js';
+ import type { EventOutbox } from '../../core/events.js';
+ import type { Page, PageResult } from '../../core/schemas.js';
+@@ -18,7 +19,7 @@ export interface EntryServiceDeps {
+ 
+ /**
+  * Entries are the signed movements on an account, in integer cents. The category is free text that reports group by.
+- * Writes go through `transaction`; every mutation records an audit row.
++ * Writes go through `transaction`; every mutation records an audit row and publishes a domain event.
+  */
+ export class EntryService {
+   constructor(private readonly deps: EntryServiceDeps) {}
+@@ -36,11 +37,11 @@ export class EntryService {
+   }
+ 
+   create(input: CreateEntryInput, actor: Actor, requestId: string | null): Entry {
+-    this.assertAccountIdExists(input.accountId);
+-    this.assertCounterpartyIdExists(input.counterpartyId);
+     return transaction(this.deps.db, () => {
++      this.assertAccountIdExists(input.accountId);
++      this.assertCounterpartyIdExists(input.counterpartyId);
+       const created = this.deps.repos.entries.create(input);
+-      this.deps.audit.record({ actor, action: 'entry.created', entityType: 'entry', entityId: created.id, after: created, requestId });
++      recordMutation(this.deps, 'entry', 'created', { actor, requestId, after: created });
+       return created;
+     });
+   }
+@@ -60,29 +61,28 @@ export class EntryService {
+   }
+ 
+   update(id: string, input: UpdateEntryInput, actor: Actor, requestId: string | null): Entry {
+-    const existing = this.get(id);
+-    if (input.accountId !== undefined) {
+-      this.assertAccountIdExists(input.accountId);
+-    }
+-    if (input.counterpartyId !== undefined) {
+-      this.assertCounterpartyIdExists(input.counterpartyId);
+-    }
+     return transaction(this.deps.db, () => {
++      const existing = this.get(id);
++      if (input.accountId !== undefined) {
++        this.assertAccountIdExists(input.accountId);
++      }
++      if (input.counterpartyId !== undefined) {
++        this.assertCounterpartyIdExists(input.counterpartyId);
++      }
+       const updated = this.deps.repos.entries.update(id, input);
+       if (!updated) {
+         throw new NotFoundError('Entry', id);
+       }
+-      this.deps.audit.record({ actor, action: 'entry.updated', entityType: 'entry', entityId: id, before: existing, after: updated, requestId });
++      recordMutation(this.deps, 'entry', 'updated', { actor, requestId, before: existing, after: updated });
+       return updated;
+     });
+   }
+ 
+   delete(id: string, actor: Actor, requestId: string | null): void {
+-    const existing = this.get(id);
+-
+     transaction(this.deps.db, () => {
++      const existing = this.get(id);
+       this.deps.repos.entries.delete(id);
+-      this.deps.audit.record({ actor, action: 'entry.deleted', entityType: 'entry', entityId: id, before: existing, requestId });
++      recordMutation(this.deps, 'entry', 'deleted', { actor, requestId, before: existing });
+     });
+   }
+ 
+diff --git a/src/modules/exchange-rates/service.ts b/src/modules/exchange-rates/service.ts
+index 6a2f9da..bd5925e 100644
+--- a/src/modules/exchange-rates/service.ts
++++ b/src/modules/exchange-rates/service.ts
+@@ -1,4 +1,5 @@
+ import { transaction, type Database } from '../../core/db.js';
++import { recordMutation } from '../../core/mutations.js';
+ import type { Actor, AuditLog } from '../../core/audit.js';
+ import type { EventOutbox } from '../../core/events.js';
+ import type { Page, PageResult } from '../../core/schemas.js';
+@@ -28,7 +29,7 @@ export interface ExchangeRateServiceDeps {
+ 
+ /**
+  * Exchange rates are one quote per currency pair per day, stored as micro-units (rateMicros = rate x 1,000,000).
+- * Writes go through `transaction`; every mutation records an audit row.
++ * Writes go through `transaction`; every mutation records an audit row and publishes a domain event.
+  */
+ export class ExchangeRateService {
+   constructor(private readonly deps: ExchangeRateServiceDeps) {}
+@@ -46,16 +47,15 @@ export class ExchangeRateService {
+   }
+ 
+   create(input: CreateExchangeRateInput, actor: Actor, requestId: string | null): ExchangeRate {
+-
+-    if (input.base === input.quote) {
+-      throw new ValidationError('Invalid exchange rate', [{ path: 'quote', message: 'quote must differ from base' }]);
+-    }
+-    if (this.deps.repos.exchangeRates.findForDay(input.base, input.quote, input.asOf)) {
+-      throw new ConflictError(`A rate for ${input.base}/${input.quote} on ${input.asOf} already exists`);
+-    }
+     return transaction(this.deps.db, () => {
++      if (input.base === input.quote) {
++        throw new ValidationError('Invalid exchange rate', [{ path: 'quote', message: 'quote must differ from base' }]);
++      }
++      if (this.deps.repos.exchangeRates.findForDay(input.base, input.quote, input.asOf)) {
++        throw new ConflictError(`A rate for ${input.base}/${input.quote} on ${input.asOf} already exists`);
++      }
+       const created = this.deps.repos.exchangeRates.create(input);
+-      this.deps.audit.record({ actor, action: 'exchange-rate.created', entityType: 'exchange-rate', entityId: created.id, after: created, requestId });
++      recordMutation(this.deps, 'exchange-rate', 'created', { actor, requestId, after: created });
+       return created;
+     });
+   }
+@@ -75,24 +75,22 @@ export class ExchangeRateService {
+   }
+ 
+   update(id: string, input: UpdateExchangeRateInput, actor: Actor, requestId: string | null): ExchangeRate {
+-    const existing = this.get(id);
+-
+     return transaction(this.deps.db, () => {
++      const existing = this.get(id);
+       const updated = this.deps.repos.exchangeRates.update(id, input);
+       if (!updated) {
+         throw new NotFoundError('ExchangeRate', id);
+       }
+-      this.deps.audit.record({ actor, action: 'exchange-rate.updated', entityType: 'exchange-rate', entityId: id, before: existing, after: updated, requestId });
++      recordMutation(this.deps, 'exchange-rate', 'updated', { actor, requestId, before: existing, after: updated });
+       return updated;
+     });
+   }
+ 
+   delete(id: string, actor: Actor, requestId: string | null): void {
+-    const existing = this.get(id);
+-
+     transaction(this.deps.db, () => {
++      const existing = this.get(id);
+       this.deps.repos.exchangeRates.delete(id);
+-      this.deps.audit.record({ actor, action: 'exchange-rate.deleted', entityType: 'exchange-rate', entityId: id, before: existing, requestId });
++      recordMutation(this.deps, 'exchange-rate', 'deleted', { actor, requestId, before: existing });
+     });
+   }
+ 
+diff --git a/src/modules/invoices/routes.ts b/src/modules/invoices/routes.ts
+index 0e74f3c..b1ddd96 100644
+--- a/src/modules/invoices/routes.ts
++++ b/src/modules/invoices/routes.ts
+@@ -6,6 +6,7 @@ import { batchCreateInvoiceSchema, createInvoiceSchema, listInvoicesQuerySchema,
+ import { isoDateSchema } from '../../core/schemas.js';
+ import { z } from 'zod';
+ 
++const renumberSchema = updateInvoiceSchema.safeExtend({ number: createInvoiceSchema.shape.number });
+ const overdueQuerySchema = z.object({ asOf: isoDateSchema.optional() }).strict();
+ export function registerInvoiceRoutes(app: FastifyInstance, context: ModuleContext & { services: Services }): void {
+   const service = context.services.invoices;
+@@ -38,6 +39,13 @@ export function registerInvoiceRoutes(app: FastifyInstance, context: ModuleConte
+ 
+   app.patch('/invoices/:id', { config: { permission: 'invoices:write' } }, async (request) => {
+     const { id } = parseWith(idParamSchema, request.params, 'invoice id');
++    // Numbers are immutable. Report a collision specifically, keeping strict validation for other attempts.
++    if (request.body && typeof request.body === 'object' && 'number' in request.body) {
++      const attempt = renumberSchema.safeParse(request.body);
++      if (attempt.success) {
++        service.checkRenumber(id, attempt.data.number);
++      }
++    }
+     const input = parseWith(updateInvoiceSchema, request.body, 'invoice');
+     return service.update(id, input, request.actor, request.id);
+   });
+diff --git a/src/modules/invoices/service.ts b/src/modules/invoices/service.ts
+index dfb04d3..98bd795 100644
+--- a/src/modules/invoices/service.ts
++++ b/src/modules/invoices/service.ts
+@@ -1,8 +1,9 @@
+ import { transaction, type Database } from '../../core/db.js';
++import { recordMutation } from '../../core/mutations.js';
+ import type { Actor, AuditLog } from '../../core/audit.js';
+ import type { EventOutbox } from '../../core/events.js';
+ import type { Page, PageResult } from '../../core/schemas.js';
+-import { ConflictError, InvalidTransitionError, NotFoundError, ValidationError } from '../../shared/errors.js';
++import { ConflictError, DuplicateNameError, HasDependentsError, InvalidTransitionError, NotFoundError, ValidationError } from '../../shared/errors.js';
+ import type { Clock } from '../../shared/clock.js';
+ import type { Repositories } from '../index.js';
+ import type { Invoice, InvoiceFilter } from './repository.js';
+@@ -43,15 +44,14 @@ export class InvoiceService {
+   }
+ 
+   create(input: CreateInvoiceInput, actor: Actor, requestId: string | null): Invoice {
+-    this.assertCounterpartyIdExists(input.counterpartyId);
+-    this.assertNumberAvailable(input.number);
+-    if (input.dueOn < input.issuedOn) {
+-      throw new ValidationError('Invalid invoice', [{ path: 'dueOn', message: 'dueOn must not be before issuedOn' }]);
+-    }
+     return transaction(this.deps.db, () => {
++      this.assertCounterpartyIdExists(input.counterpartyId);
++      this.assertNumberAvailable(input.number);
++      if (input.dueOn < input.issuedOn) {
++        throw new ValidationError('Invalid invoice', [{ path: 'dueOn', message: 'dueOn must not be before issuedOn' }]);
++      }
+       const created = this.deps.repos.invoices.create(input);
+-      this.deps.audit.record({ actor, action: 'invoice.created', entityType: 'invoice', entityId: created.id, after: created, requestId });
+-      this.deps.events.publish('invoice.created', 'invoice', created.id, created);
++      recordMutation(this.deps, 'invoice', 'created', { actor, requestId, after: created });
+       return created;
+     });
+   }
+@@ -71,49 +71,47 @@ export class InvoiceService {
+   }
+ 
+   update(id: string, input: UpdateInvoiceInput, actor: Actor, requestId: string | null): Invoice {
+-    const existing = this.get(id);
+-
+-    if (existing.status !== 'draft') {
+-      throw new ConflictError(`Only a draft invoice can be changed (status is ${existing.status})`);
+-    }
+     return transaction(this.deps.db, () => {
++      const existing = this.get(id);
++
++      if (existing.status !== 'draft') {
++        throw new ConflictError(`Only a draft invoice can be changed (status is ${existing.status})`);
++      }
+       const updated = this.deps.repos.invoices.update(id, input);
+       if (!updated) {
+         throw new NotFoundError('Invoice', id);
+       }
+-      this.deps.audit.record({ actor, action: 'invoice.updated', entityType: 'invoice', entityId: id, before: existing, after: updated, requestId });
+-      this.deps.events.publish('invoice.updated', 'invoice', id, updated);
++      recordMutation(this.deps, 'invoice', 'updated', { actor, requestId, before: existing, after: updated });
+       return updated;
+     });
+   }
+ 
+   delete(id: string, actor: Actor, requestId: string | null): void {
+-    const existing = this.get(id);
+-    const dependents = this.deps.repos.invoices.dependents(id);
+-    if (Object.keys(dependents).length > 0) {
+-      throw new ConflictError('Invoice is still referenced and cannot be deleted', dependents);
+-    }
+     transaction(this.deps.db, () => {
++      const existing = this.get(id);
++      const dependents = this.deps.repos.invoices.dependents(id);
++      if (Object.keys(dependents).length > 0) {
++        throw new HasDependentsError('Invoice', dependents);
++      }
+       this.deps.repos.invoices.delete(id);
+-      this.deps.audit.record({ actor, action: 'invoice.deleted', entityType: 'invoice', entityId: id, before: existing, requestId });
+-      this.deps.events.publish('invoice.deleted', 'invoice', id, { id });
++      recordMutation(this.deps, 'invoice', 'deleted', { actor, requestId, before: existing });
+     });
+   }
+ 
+   /** The invoice state machine: issue: draft -> issued, pay: issued -> paid, void: draft|issued -> void. */
+   transition(id: string, to: Invoice['status'], actor: Actor, requestId: string | null): Invoice {
+-    const existing = this.get(id);
+-    const allowed = {"issued":["draft"],"paid":["issued"],"void":["draft","issued"]} as Record<string, string[]>;
+-    if (!(allowed[to] ?? []).includes(existing.status)) {
+-      throw new InvalidTransitionError('Invoice', existing.status, to);
+-    }
+     return transaction(this.deps.db, () => {
++      const existing = this.get(id);
++      const allowed = {"issued":["draft"],"paid":["issued"],"void":["draft","issued"]} as Record<string, string[]>;
++      const underpaid = to === 'paid' && this.deps.repos.invoices.paidCents(id) < existing.totalCents;
++      if (!(allowed[to] ?? []).includes(existing.status) || underpaid) {
++        throw new InvalidTransitionError('Invoice', existing.status, to);
++      }
+       const updated = this.deps.repos.invoices.setStatus(id, to, to === 'paid' ? this.deps.clock.now().toISOString() : existing.paidAt);
+       if (!updated) {
+         throw new NotFoundError('Invoice', id);
+       }
+-      this.deps.audit.record({ actor, action: `invoice.${to}`, entityType: 'invoice', entityId: id, before: existing, after: updated, requestId });
+-      this.deps.events.publish(`invoice.${to}`, 'invoice', id, updated);
++      recordMutation(this.deps, 'invoice', to, { actor, requestId, before: existing, after: updated });
+       return updated;
+     });
+   }
+@@ -124,10 +122,16 @@ export class InvoiceService {
+     }
+   }
+ 
++  checkRenumber(id: string, number: string): void {
++    if (this.deps.repos.invoices.exists(id)) {
++      this.assertNumberAvailable(number, id);
++    }
++  }
++
+   private assertNumberAvailable(number: string, exceptId?: string): void {
+     const existing = this.deps.repos.invoices.findByNumber(number);
+     if (existing && existing.id !== exceptId) {
+-      throw new ConflictError(`A invoice named "${number}" already exists`);
++      throw new DuplicateNameError('Invoice', number);
+     }
+   }
+ 
+diff --git a/src/modules/notes/service.ts b/src/modules/notes/service.ts
+index 43f56a5..d491647 100644
+--- a/src/modules/notes/service.ts
++++ b/src/modules/notes/service.ts
+@@ -1,4 +1,5 @@
+ import { transaction, type Database } from '../../core/db.js';
++import { recordMutation } from '../../core/mutations.js';
+ import type { Actor, AuditLog } from '../../core/audit.js';
+ import type { EventOutbox } from '../../core/events.js';
+ import type { Page, PageResult } from '../../core/schemas.js';
+@@ -18,7 +19,7 @@ export interface NoteServiceDeps {
+ 
+ /**
+  * Notes are free text pinned to an entity by whoever holds the key.
+- * Writes go through `transaction`; audit rows are not recorded yet.
++ * Writes go through `transaction`; every mutation records an audit row and publishes a domain event.
+  */
+ export class NoteService {
+   constructor(private readonly deps: NoteServiceDeps) {}
+@@ -36,9 +37,9 @@ export class NoteService {
+   }
+ 
+   create(input: CreateNoteInput, actor: Actor, requestId: string | null): Note {
+-
+     return transaction(this.deps.db, () => {
+       const created = this.deps.repos.notes.create(input, actor.kind === 'api-key' ? actor.id : null);
++      recordMutation(this.deps, 'note', 'created', { actor, requestId, after: created });
+       return created;
+     });
+   }
+@@ -58,22 +59,22 @@ export class NoteService {
+   }
+ 
+   update(id: string, input: UpdateNoteInput, actor: Actor, requestId: string | null): Note {
+-    const existing = this.get(id);
+-
+     return transaction(this.deps.db, () => {
++      const existing = this.get(id);
+       const updated = this.deps.repos.notes.update(id, input);
+       if (!updated) {
+         throw new NotFoundError('Note', id);
+       }
++      recordMutation(this.deps, 'note', 'updated', { actor, requestId, before: existing, after: updated });
+       return updated;
+     });
+   }
+ 
+   delete(id: string, actor: Actor, requestId: string | null): void {
+-    const existing = this.get(id);
+-
+     transaction(this.deps.db, () => {
++      const existing = this.get(id);
+       this.deps.repos.notes.delete(id);
++      recordMutation(this.deps, 'note', 'deleted', { actor, requestId, before: existing });
+     });
+   }
+ 
+diff --git a/src/modules/payments/routes.ts b/src/modules/payments/routes.ts
+index 2546b16..20103ca 100644
+--- a/src/modules/payments/routes.ts
++++ b/src/modules/payments/routes.ts
+@@ -1,11 +1,9 @@
+ import type { FastifyInstance } from 'fastify';
+-import { idParamSchema, parseWith, toListResponse } from '../../core/schemas.js';
++import { idempotencyHeaderSchema, idParamSchema, parseWith, toListResponse } from '../../core/schemas.js';
+ import type { ModuleContext, Services } from '../index.js';
+ import type { PaymentFilter } from './repository.js';
+ import { batchCreatePaymentSchema, createPaymentSchema, listPaymentsQuerySchema, updatePaymentSchema } from './schema.js';
+-import { z } from 'zod';
+ 
+-const idempotencyHeaderSchema = z.string().trim().min(1).max(200);
+ export function registerPaymentRoutes(app: FastifyInstance, context: ModuleContext & { services: Services }): void {
+   const service = context.services.payments;
+ 
+diff --git a/src/modules/payments/service.ts b/src/modules/payments/service.ts
+index 8a09868..316cf8f 100644
+--- a/src/modules/payments/service.ts
++++ b/src/modules/payments/service.ts
+@@ -1,4 +1,5 @@
+ import { transaction, type Database } from '../../core/db.js';
++import { recordMutation } from '../../core/mutations.js';
+ import type { Actor, AuditLog } from '../../core/audit.js';
+ import type { EventOutbox } from '../../core/events.js';
+ import type { Page, PageResult } from '../../core/schemas.js';
+@@ -8,8 +9,7 @@ import type { Repositories } from '../index.js';
+ import type { Payment, PaymentFilter } from './repository.js';
+ import type { CreatePaymentInput, UpdatePaymentInput } from './schema.js';
+ import type { IdempotencyStore } from '../../core/idempotency.js';
+-import { hashRequest } from '../../core/idempotency.js';
+-import { AmountExceedsBalanceError, ConflictError, CurrencyMismatchError, IdempotencyMismatchError } from '../../shared/errors.js';
++import { AmountExceedsBalanceError, ConflictError, CurrencyMismatchError } from '../../shared/errors.js';
+ 
+ export const paymentsRoute = 'POST /payments';
+ export interface PaymentServiceDeps {
+@@ -41,27 +41,26 @@ export class PaymentService {
+   }
+ 
+   create(input: CreatePaymentInput, actor: Actor, requestId: string | null): Payment {
+-    this.assertInvoiceIdExists(input.invoiceId);
+-    this.assertAccountIdExists(input.accountId);
+-    const invoice = this.deps.repos.invoices.findById(input.invoiceId);
+-    const account = this.deps.repos.accounts.findById(input.accountId);
+-    if (!invoice || !account) {
+-      throw new NotFoundError('Invoice', input.invoiceId);
+-    }
+-    if (invoice.status !== 'issued') {
+-      throw new ConflictError(`Only an issued invoice can take payments (status is ${invoice.status})`);
+-    }
+-    if (invoice.currency !== account.currency) {
+-      throw new CurrencyMismatchError(invoice.currency, account.currency);
+-    }
+-    const outstanding = invoice.totalCents - this.deps.repos.invoices.paidCents(invoice.id);
+-    if (input.amountCents > outstanding) {
+-      throw new AmountExceedsBalanceError(outstanding, input.amountCents);
+-    }
+     return transaction(this.deps.db, () => {
++      this.assertInvoiceIdExists(input.invoiceId);
++      this.assertAccountIdExists(input.accountId);
++      const invoice = this.deps.repos.invoices.findById(input.invoiceId);
++      const account = this.deps.repos.accounts.findById(input.accountId);
++      if (!invoice || !account) {
++        throw new NotFoundError('Invoice', input.invoiceId);
++      }
++      if (invoice.status !== 'issued') {
++        throw new ConflictError(`Only an issued invoice can take payments (status is ${invoice.status})`);
++      }
++      if (invoice.currency !== account.currency) {
++        throw new CurrencyMismatchError(invoice.currency, account.currency);
++      }
++      const outstanding = invoice.totalCents - this.deps.repos.invoices.paidCents(invoice.id);
++      if (input.amountCents > outstanding) {
++        throw new AmountExceedsBalanceError(outstanding, input.amountCents);
++      }
+       const created = this.deps.repos.payments.create(input);
+-      this.deps.audit.record({ actor, action: 'payment.created', entityType: 'payment', entityId: created.id, after: created, requestId });
+-      this.deps.events.publish('payment.created', 'payment', created.id, created);
++      recordMutation(this.deps, 'payment', 'created', { actor, requestId, after: created });
+       return created;
+     });
+   }
+@@ -81,43 +80,38 @@ export class PaymentService {
+   }
+ 
+   update(id: string, input: UpdatePaymentInput, actor: Actor, requestId: string | null): Payment {
+-    const existing = this.get(id);
+-
+     return transaction(this.deps.db, () => {
++      const existing = this.get(id);
+       const updated = this.deps.repos.payments.update(id, input);
+       if (!updated) {
+         throw new NotFoundError('Payment', id);
+       }
+-      this.deps.audit.record({ actor, action: 'payment.updated', entityType: 'payment', entityId: id, before: existing, after: updated, requestId });
+-      this.deps.events.publish('payment.updated', 'payment', id, updated);
++      recordMutation(this.deps, 'payment', 'updated', { actor, requestId, before: existing, after: updated });
+       return updated;
+     });
+   }
+ 
+   delete(id: string, actor: Actor, requestId: string | null): void {
+-    const existing = this.get(id);
+-
+     transaction(this.deps.db, () => {
++      const existing = this.get(id);
+       this.deps.repos.payments.delete(id);
+-      this.deps.audit.record({ actor, action: 'payment.deleted', entityType: 'payment', entityId: id, before: existing, requestId });
+-      this.deps.events.publish('payment.deleted', 'payment', id, { id });
++      recordMutation(this.deps, 'payment', 'deleted', { actor, requestId, before: existing });
+     });
+   }
+ 
+   /** The payment state machine: fail: pending -> failed. */
+   transition(id: string, to: Payment['status'], actor: Actor, requestId: string | null): Payment {
+-    const existing = this.get(id);
+-    const allowed = {"failed":["pending"]} as Record<string, string[]>;
+-    if (!(allowed[to] ?? []).includes(existing.status)) {
+-      throw new InvalidTransitionError('Payment', existing.status, to);
+-    }
+     return transaction(this.deps.db, () => {
++      const existing = this.get(id);
++      const allowed = {"failed":["pending"]} as Record<string, string[]>;
++      if (!(allowed[to] ?? []).includes(existing.status)) {
++        throw new InvalidTransitionError('Payment', existing.status, to);
++      }
+       const updated = this.deps.repos.payments.setStatus(id, to, to === 'settled' ? this.deps.clock.now().toISOString() : existing.settledAt);
+       if (!updated) {
+         throw new NotFoundError('Payment', id);
+       }
+-      this.deps.audit.record({ actor, action: `payment.${to}`, entityType: 'payment', entityId: id, before: existing, after: updated, requestId });
+-      this.deps.events.publish(`payment.${to}`, 'payment', id, updated);
++      recordMutation(this.deps, 'payment', to, { actor, requestId, before: existing, after: updated });
+       return updated;
+     });
+   }
+@@ -139,17 +133,7 @@ export class PaymentService {
+    * another body is `idempotency_mismatch`.
+    */
+   createIdempotent(key: string, input: CreatePaymentInput, actor: Actor, requestId: string | null): { statusCode: number; body: Payment; replayed: boolean } {
+-    const requestHash = hashRequest(input);
+-    const stored = this.deps.idempotency.find(paymentsRoute, key);
+-    if (stored) {
+-      if (stored.requestHash !== requestHash) {
+-        throw new IdempotencyMismatchError(key);
+-      }
+-      return { statusCode: stored.statusCode, body: stored.body as Payment, replayed: true };
+-    }
+-    const created = this.create(input, actor, requestId);
+-    this.deps.idempotency.save(paymentsRoute, key, requestHash, 201, created);
+-    return { statusCode: 201, body: created, replayed: false };
++    return this.deps.idempotency.createOnce(paymentsRoute, key, input, () => this.create(input, actor, requestId));
+   }
+ 
+   /**
+@@ -157,15 +141,15 @@ export class PaymentService {
+    * invoice is fully paid, marks the invoice paid. One transaction.
+    */
+   settle(id: string, actor: Actor, requestId: string | null): Payment {
+-    const payment = this.get(id);
+-    if (payment.status !== 'pending') {
+-      throw new InvalidTransitionError('Payment', payment.status, 'settled');
+-    }
+-    const invoice = this.deps.repos.invoices.findById(payment.invoiceId);
+-    if (!invoice) {
+-      throw new NotFoundError('Invoice', payment.invoiceId);
+-    }
+     return transaction(this.deps.db, () => {
++      const payment = this.get(id);
++      if (payment.status !== 'pending') {
++        throw new InvalidTransitionError('Payment', payment.status, 'settled');
++      }
++      const invoice = this.deps.repos.invoices.findById(payment.invoiceId);
++      if (!invoice) {
++        throw new NotFoundError('Invoice', payment.invoiceId);
++      }
+       const now = this.deps.clock.now().toISOString();
+       const entry = this.deps.repos.entries.create({
+         accountId: payment.accountId,
+@@ -175,15 +159,19 @@ export class PaymentService {
+         occurredAt: payment.paidOn,
+         counterpartyId: invoice.counterpartyId,
+       });
++      recordMutation(this.deps, 'entry', 'created', { actor, requestId, after: entry });
+       const settled = this.deps.repos.payments.settle(id, entry.id, now);
+       if (!settled) {
+         throw new NotFoundError('Payment', id);
+       }
+-      this.deps.audit.record({ actor, action: 'payment.settled', entityType: 'payment', entityId: id, before: payment, after: settled, requestId });
+-      this.deps.events.publish('payment.settled', 'payment', id, settled);
++      recordMutation(this.deps, 'payment', 'settled', { actor, requestId, before: payment, after: settled });
+       const paid = this.deps.repos.payments.sumForInvoice(invoice.id, 'settled');
+-      if (paid >= invoice.totalCents) {
+-        this.deps.repos.invoices.setStatus(invoice.id, 'paid', now);
++      if (invoice.status === 'issued' && paid >= invoice.totalCents) {
++        const updated = this.deps.repos.invoices.setStatus(invoice.id, 'paid', now);
++        if (!updated) {
++          throw new NotFoundError('Invoice', invoice.id);
++        }
++        recordMutation(this.deps, 'invoice', 'paid', { actor, requestId, before: invoice, after: updated });
+       }
+       return settled;
+     });
+diff --git a/src/modules/reconciliations/service.ts b/src/modules/reconciliations/service.ts
+index e4a0626..bf16692 100644
+--- a/src/modules/reconciliations/service.ts
++++ b/src/modules/reconciliations/service.ts
+@@ -1,4 +1,5 @@
+ import { transaction, type Database } from '../../core/db.js';
++import { recordMutation } from '../../core/mutations.js';
+ import type { Actor, AuditLog } from '../../core/audit.js';
+ import type { EventOutbox } from '../../core/events.js';
+ import type { Page, PageResult } from '../../core/schemas.js';
+@@ -36,12 +37,11 @@ export class ReconciliationService {
+   }
+ 
+   create(input: CreateReconciliationInput, actor: Actor, requestId: string | null): Reconciliation {
+-    this.assertAccountIdExists(input.accountId);
+-    this.assertStatementIdExists(input.statementId);
+     return transaction(this.deps.db, () => {
++      this.assertAccountIdExists(input.accountId);
++      this.assertStatementIdExists(input.statementId);
+       const created = this.deps.repos.reconciliations.create(input, this.deps.repos.reconciliations.actualBalance(input.accountId, input.asOf));
+-      this.deps.audit.record({ actor, action: 'reconciliation.created', entityType: 'reconciliation', entityId: created.id, after: created, requestId });
+-      this.deps.events.publish('reconciliation.created', 'reconciliation', created.id, created);
++      recordMutation(this.deps, 'reconciliation', 'created', { actor, requestId, after: created });
+       return created;
+     });
+   }
+@@ -61,45 +61,41 @@ export class ReconciliationService {
+   }
+ 
+   update(id: string, input: UpdateReconciliationInput, actor: Actor, requestId: string | null): Reconciliation {
+-    const existing = this.get(id);
+-    if (input.statementId !== undefined) {
+-      this.assertStatementIdExists(input.statementId);
+-    }
+     return transaction(this.deps.db, () => {
++      const existing = this.get(id);
++      if (input.statementId !== undefined) {
++        this.assertStatementIdExists(input.statementId);
++      }
+       const updated = this.deps.repos.reconciliations.update(id, input);
+       if (!updated) {
+         throw new NotFoundError('Reconciliation', id);
+       }
+-      this.deps.audit.record({ actor, action: 'reconciliation.updated', entityType: 'reconciliation', entityId: id, before: existing, after: updated, requestId });
+-      this.deps.events.publish('reconciliation.updated', 'reconciliation', id, updated);
++      recordMutation(this.deps, 'reconciliation', 'updated', { actor, requestId, before: existing, after: updated });
+       return updated;
+     });
+   }
+ 
+   delete(id: string, actor: Actor, requestId: string | null): void {
+-    const existing = this.get(id);
+-
+     transaction(this.deps.db, () => {
++      const existing = this.get(id);
+       this.deps.repos.reconciliations.delete(id);
+-      this.deps.audit.record({ actor, action: 'reconciliation.deleted', entityType: 'reconciliation', entityId: id, before: existing, requestId });
+-      this.deps.events.publish('reconciliation.deleted', 'reconciliation', id, { id });
++      recordMutation(this.deps, 'reconciliation', 'deleted', { actor, requestId, before: existing });
+     });
+   }
+ 
+   /** The reconciliation state machine: complete: open|matched -> completed. */
+   transition(id: string, to: Reconciliation['status'], actor: Actor, requestId: string | null): Reconciliation {
+-    const existing = this.get(id);
+-    const allowed = {"completed":["open","matched"]} as Record<string, string[]>;
+-    if (!(allowed[to] ?? []).includes(existing.status)) {
+-      throw new InvalidTransitionError('Reconciliation', existing.status, to);
+-    }
+     return transaction(this.deps.db, () => {
++      const existing = this.get(id);
++      const allowed = {"completed":["open","matched"]} as Record<string, string[]>;
++      if (!(allowed[to] ?? []).includes(existing.status)) {
++        throw new InvalidTransitionError('Reconciliation', existing.status, to);
++      }
+       const updated = this.deps.repos.reconciliations.setStatus(id, to, to === 'completed' ? this.deps.clock.now().toISOString() : existing.completedAt);
+       if (!updated) {
+         throw new NotFoundError('Reconciliation', id);
+       }
+-      this.deps.audit.record({ actor, action: `reconciliation.${to}`, entityType: 'reconciliation', entityId: id, before: existing, after: updated, requestId });
+-      this.deps.events.publish(`reconciliation.${to}`, 'reconciliation', id, updated);
++      recordMutation(this.deps, 'reconciliation', to, { actor, requestId, before: existing, after: updated });
+       return updated;
+     });
+   }
+@@ -131,7 +127,7 @@ export class ReconciliationService {
+       if (!updated) {
+         throw new NotFoundError('Reconciliation', id);
+       }
+-      this.deps.audit.record({ actor, action: 'reconciliation.refreshed', entityType: 'reconciliation', entityId: id, before: existing, after: updated, requestId });
++      recordMutation(this.deps, 'reconciliation', 'refreshed', { actor, requestId, before: existing, after: updated });
+       return updated;
+     });
+   }
+diff --git a/src/modules/recurring-rules/service.ts b/src/modules/recurring-rules/service.ts
+index d2f8ad1..342f946 100644
+--- a/src/modules/recurring-rules/service.ts
++++ b/src/modules/recurring-rules/service.ts
+@@ -1,4 +1,5 @@
+ import { transaction, type Database } from '../../core/db.js';
++import { recordMutation } from '../../core/mutations.js';
+ import type { Actor, AuditLog } from '../../core/audit.js';
+ import type { EventOutbox } from '../../core/events.js';
+ import type { Page, PageResult } from '../../core/schemas.js';
+@@ -48,12 +49,11 @@ export class RecurringRuleService {
+   }
+ 
+   create(input: CreateRecurringRuleInput, actor: Actor, requestId: string | null): RecurringRule {
+-    this.assertAccountIdExists(input.accountId);
+-    this.assertCounterpartyIdExists(input.counterpartyId);
+     return transaction(this.deps.db, () => {
++      this.assertAccountIdExists(input.accountId);
++      this.assertCounterpartyIdExists(input.counterpartyId);
+       const created = this.deps.repos.recurringRules.create(input);
+-      this.deps.audit.record({ actor, action: 'recurring-rule.created', entityType: 'recurring-rule', entityId: created.id, after: created, requestId });
+-      this.deps.events.publish('recurring-rule.created', 'recurring-rule', created.id, created);
++      recordMutation(this.deps, 'recurring-rule', 'created', { actor, requestId, after: created });
+       return created;
+     });
+   }
+@@ -73,31 +73,28 @@ export class RecurringRuleService {
+   }
+ 
+   update(id: string, input: UpdateRecurringRuleInput, actor: Actor, requestId: string | null): RecurringRule {
+-    const existing = this.get(id);
+-    if (input.accountId !== undefined) {
+-      this.assertAccountIdExists(input.accountId);
+-    }
+-    if (input.counterpartyId !== undefined) {
+-      this.assertCounterpartyIdExists(input.counterpartyId);
+-    }
+     return transaction(this.deps.db, () => {
++      const existing = this.get(id);
++      if (input.accountId !== undefined) {
++        this.assertAccountIdExists(input.accountId);
++      }
++      if (input.counterpartyId !== undefined) {
++        this.assertCounterpartyIdExists(input.counterpartyId);
++      }
+       const updated = this.deps.repos.recurringRules.update(id, input);
+       if (!updated) {
+         throw new NotFoundError('RecurringRule', id);
+       }
+-      this.deps.audit.record({ actor, action: 'recurring-rule.updated', entityType: 'recurring-rule', entityId: id, before: existing, after: updated, requestId });
+-      this.deps.events.publish('recurring-rule.updated', 'recurring-rule', id, updated);
++      recordMutation(this.deps, 'recurring-rule', 'updated', { actor, requestId, before: existing, after: updated });
+       return updated;
+     });
+   }
+ 
+   delete(id: string, actor: Actor, requestId: string | null): void {
+-    const existing = this.get(id);
+-
+     transaction(this.deps.db, () => {
++      const existing = this.get(id);
+       this.deps.repos.recurringRules.delete(id);
+-      this.deps.audit.record({ actor, action: 'recurring-rule.deleted', entityType: 'recurring-rule', entityId: id, before: existing, requestId });
+-      this.deps.events.publish('recurring-rule.deleted', 'recurring-rule', id, { id });
++      recordMutation(this.deps, 'recurring-rule', 'deleted', { actor, requestId, before: existing });
+     });
+   }
+ 
+@@ -137,7 +134,8 @@ export class RecurringRuleService {
+         if (!advanced) {
+           throw new NotFoundError('RecurringRule', current.id);
+         }
+-        this.deps.audit.record({ actor, action: 'recurring-rule.materialized', entityType: 'recurring-rule', entityId: current.id, after: { entryId: entry.id, occurredAt: current.nextRunOn }, requestId });
++        recordMutation(this.deps, 'entry', 'created', { actor, requestId, after: entry });
++        recordMutation(this.deps, 'recurring-rule', 'materialized', { actor, requestId, before: current, after: advanced });
+         return advanced;
+       });
+       created += 1;
+diff --git a/src/modules/statements/repository.ts b/src/modules/statements/repository.ts
+index da9e4f6..60ef8c0 100644
+--- a/src/modules/statements/repository.ts
++++ b/src/modules/statements/repository.ts
+@@ -174,6 +174,15 @@ export class StatementRepository {
+     return next;
+   }
+ 
++  dependents(id: string): Record<string, number> {
++    const counts = queryOne<Record<string, number>>(
++      this.db,
++      `SELECT (SELECT COUNT(*) FROM reconciliations WHERE statement_id = ?) AS reconciliations`,
++      [id],
++    );
++    return Object.fromEntries(Object.entries(counts ?? {}).filter(([, count]) => count > 0));
++  }
++
+   delete(id: string): boolean {
+     const result = execute(this.db, 'DELETE FROM statements WHERE id = ?', [id]);
+     return result.changes > 0;
+diff --git a/src/modules/statements/service.ts b/src/modules/statements/service.ts
+index 7af2c56..643b94d 100644
+--- a/src/modules/statements/service.ts
++++ b/src/modules/statements/service.ts
+@@ -1,8 +1,9 @@
+ import { transaction, type Database } from '../../core/db.js';
++import { recordMutation } from '../../core/mutations.js';
+ import type { Actor, AuditLog } from '../../core/audit.js';
+ import type { EventOutbox } from '../../core/events.js';
+ import type { Page, PageResult } from '../../core/schemas.js';
+-import { InvalidTransitionError, NotFoundError, ValidationError } from '../../shared/errors.js';
++import { HasDependentsError, InvalidTransitionError, NotFoundError, ValidationError } from '../../shared/errors.js';
+ import type { Clock } from '../../shared/clock.js';
+ import type { Repositories } from '../index.js';
+ import type { Statement, StatementFilter } from './repository.js';
+@@ -19,7 +20,7 @@ export interface StatementServiceDeps {
+ 
+ /**
+  * Statements freeze the opening and closing balance of an account over a period. Periods of one account must not overlap.
+- * Writes go through `transaction`; every mutation records an audit row.
++ * Writes go through `transaction`; every mutation records an audit row and publishes a domain event.
+  */
+ export class StatementService {
+   constructor(private readonly deps: StatementServiceDeps) {}
+@@ -37,17 +38,17 @@ export class StatementService {
+   }
+ 
+   create(input: CreateStatementInput, actor: Actor, requestId: string | null): Statement {
+-    this.assertAccountIdExists(input.accountId);
+-    if (input.periodEnd < input.periodStart) {
+-      throw new ValidationError('Invalid statement', [{ path: 'periodEnd', message: 'periodEnd must not be before periodStart' }]);
+-    }
+-    const overlapping = this.deps.repos.statements.overlapping(input.accountId, input.periodStart, input.periodEnd);
+-    if (overlapping) {
+-      throw new PeriodOverlapError('Statement', overlapping.id);
+-    }
+     return transaction(this.deps.db, () => {
++      this.assertAccountIdExists(input.accountId);
++      if (input.periodEnd < input.periodStart) {
++        throw new ValidationError('Invalid statement', [{ path: 'periodEnd', message: 'periodEnd must not be before periodStart' }]);
++      }
++      const overlapping = this.deps.repos.statements.overlapping(input.accountId, input.periodStart, input.periodEnd);
++      if (overlapping) {
++        throw new PeriodOverlapError('Statement', overlapping.id);
++      }
+       const created = this.deps.repos.statements.create(input, this.deps.repos.statements.totals(input.accountId, input.periodStart, input.periodEnd));
+-      this.deps.audit.record({ actor, action: 'statement.created', entityType: 'statement', entityId: created.id, after: created, requestId });
++      recordMutation(this.deps, 'statement', 'created', { actor, requestId, after: created });
+       return created;
+     });
+   }
+@@ -67,40 +68,42 @@ export class StatementService {
+   }
+ 
+   update(id: string, input: UpdateStatementInput, actor: Actor, requestId: string | null): Statement {
+-    const existing = this.get(id);
+-
+     return transaction(this.deps.db, () => {
++      const existing = this.get(id);
+       const updated = this.deps.repos.statements.update(id, input);
+       if (!updated) {
+         throw new NotFoundError('Statement', id);
+       }
+-      this.deps.audit.record({ actor, action: 'statement.updated', entityType: 'statement', entityId: id, before: existing, after: updated, requestId });
++      recordMutation(this.deps, 'statement', 'updated', { actor, requestId, before: existing, after: updated });
+       return updated;
+     });
+   }
+ 
+   delete(id: string, actor: Actor, requestId: string | null): void {
+-    const existing = this.get(id);
+-
+     transaction(this.deps.db, () => {
++      const existing = this.get(id);
++      const dependents = this.deps.repos.statements.dependents(id);
++      if (Object.keys(dependents).length > 0) {
++        throw new HasDependentsError('Statement', dependents);
++      }
+       this.deps.repos.statements.delete(id);
+-      this.deps.audit.record({ actor, action: 'statement.deleted', entityType: 'statement', entityId: id, before: existing, requestId });
++      recordMutation(this.deps, 'statement', 'deleted', { actor, requestId, before: existing });
+     });
+   }
+ 
+   /** The statement state machine: close: open -> closed. */
+   transition(id: string, to: Statement['status'], actor: Actor, requestId: string | null): Statement {
+-    const existing = this.get(id);
+-    const allowed = {"closed":["open"]} as Record<string, string[]>;
+-    if (!(allowed[to] ?? []).includes(existing.status)) {
+-      throw new InvalidTransitionError('Statement', existing.status, to);
+-    }
+     return transaction(this.deps.db, () => {
++      const existing = this.get(id);
++      const allowed = {"closed":["open"]} as Record<string, string[]>;
++      if (!(allowed[to] ?? []).includes(existing.status)) {
++        throw new InvalidTransitionError('Statement', existing.status, to);
++      }
+       const updated = this.deps.repos.statements.setStatus(id, to, to === 'closed' ? this.deps.clock.now().toISOString() : existing.closedAt);
+       if (!updated) {
+         throw new NotFoundError('Statement', id);
+       }
+-      this.deps.audit.record({ actor, action: `statement.${to}`, entityType: 'statement', entityId: id, before: existing, after: updated, requestId });
++      recordMutation(this.deps, 'statement', to, { actor, requestId, before: existing, after: updated });
+       return updated;
+     });
+   }
+@@ -127,7 +130,7 @@ export class StatementService {
+       if (!updated) {
+         throw new NotFoundError('Statement', id);
+       }
+-      this.deps.audit.record({ actor, action: 'statement.refreshed', entityType: 'statement', entityId: id, before: existing, after: updated, requestId });
++      recordMutation(this.deps, 'statement', 'refreshed', { actor, requestId, before: existing, after: updated });
+       return updated;
+     });
+   }
+diff --git a/src/modules/tags/service.ts b/src/modules/tags/service.ts
+index 4879b46..3fd5903 100644
+--- a/src/modules/tags/service.ts
++++ b/src/modules/tags/service.ts
+@@ -1,8 +1,9 @@
+ import { transaction, type Database } from '../../core/db.js';
++import { recordMutation } from '../../core/mutations.js';
+ import type { Actor, AuditLog } from '../../core/audit.js';
+ import type { EventOutbox } from '../../core/events.js';
+ import type { Page, PageResult } from '../../core/schemas.js';
+-import { ConflictError, NotFoundError } from '../../shared/errors.js';
++import { DuplicateNameError, HasDependentsError, NotFoundError } from '../../shared/errors.js';
+ import type { Clock } from '../../shared/clock.js';
+ import type { Repositories } from '../index.js';
+ import type { Tag, TagFilter } from './repository.js';
+@@ -18,7 +19,7 @@ export interface TagServiceDeps {
+ 
+ /**
+  * Tags are free labels on entries. An entry can carry many tags and a tag many entries (entry_tags).
+- * Writes go through `transaction`; audit rows are not recorded yet.
++ * Writes go through `transaction`; every mutation records an audit row and publishes a domain event.
+  */
+ export class TagService {
+   constructor(private readonly deps: TagServiceDeps) {}
+@@ -36,10 +37,10 @@ export class TagService {
+   }
+ 
+   create(input: CreateTagInput, actor: Actor, requestId: string | null): Tag {
+-
+-    this.assertNameAvailable(input.name);
+     return transaction(this.deps.db, () => {
++      this.assertNameAvailable(input.name);
+       const created = this.deps.repos.tags.create(input);
++      recordMutation(this.deps, 'tag', 'created', { actor, requestId, after: created });
+       return created;
+     });
+   }
+@@ -59,35 +60,37 @@ export class TagService {
+   }
+ 
+   update(id: string, input: UpdateTagInput, actor: Actor, requestId: string | null): Tag {
+-    const existing = this.get(id);
+-
+-    if (input.name !== undefined) {
+-      this.assertNameAvailable(input.name, id);
+-    }
+     return transaction(this.deps.db, () => {
++      const existing = this.get(id);
++
++      if (input.name !== undefined) {
++        this.assertNameAvailable(input.name, id);
++      }
+       const updated = this.deps.repos.tags.update(id, input);
+       if (!updated) {
+         throw new NotFoundError('Tag', id);
+       }
++      recordMutation(this.deps, 'tag', 'updated', { actor, requestId, before: existing, after: updated });
+       return updated;
+     });
+   }
+ 
+   delete(id: string, actor: Actor, requestId: string | null): void {
+-    const existing = this.get(id);
+-    const dependents = this.deps.repos.tags.dependents(id);
+-    if (Object.keys(dependents).length > 0) {
+-      throw new ConflictError('Tag is still referenced and cannot be deleted', dependents);
+-    }
+     transaction(this.deps.db, () => {
++      const existing = this.get(id);
++      const dependents = this.deps.repos.tags.dependents(id);
++      if (Object.keys(dependents).length > 0) {
++        throw new HasDependentsError('Tag', dependents);
++      }
+       this.deps.repos.tags.delete(id);
++      recordMutation(this.deps, 'tag', 'deleted', { actor, requestId, before: existing });
+     });
+   }
+ 
+   private assertNameAvailable(name: string, exceptId?: string): void {
+     const existing = this.deps.repos.tags.findByName(name);
+     if (existing && existing.id !== exceptId) {
+-      throw new ConflictError(`A tag named "${name}" already exists`);
++      throw new DuplicateNameError('Tag', name);
+     }
+   }
+ 
+diff --git a/src/modules/transfers/routes.ts b/src/modules/transfers/routes.ts
+index 428ad03..57aba1c 100644
+--- a/src/modules/transfers/routes.ts
++++ b/src/modules/transfers/routes.ts
+@@ -1,5 +1,5 @@
+ import type { FastifyInstance } from 'fastify';
+-import { idParamSchema, parseWith, toListResponse } from '../../core/schemas.js';
++import { idempotencyHeaderSchema, idParamSchema, parseWith, toListResponse } from '../../core/schemas.js';
+ import type { ModuleContext, Services } from '../index.js';
+ import type { TransferFilter } from './repository.js';
+ import { batchCreateTransferSchema, createTransferSchema, listTransfersQuerySchema, updateTransferSchema } from './schema.js';
+@@ -9,6 +9,12 @@ export function registerTransferRoutes(app: FastifyInstance, context: ModuleCont
+ 
+   app.post('/transfers', { config: { permission: 'transfers:write' } }, async (request, reply) => {
+     const input = parseWith(createTransferSchema, request.body, 'transfer');
++    const header = request.headers['idempotency-key'];
++    if (typeof header === 'string') {
++      const key = parseWith(idempotencyHeaderSchema, header, 'Idempotency-Key');
++      const result = service.createIdempotent(key, input, request.actor, request.id);
++      return reply.status(result.statusCode).header('idempotency-replayed', result.replayed ? 'true' : 'false').send(result.body);
++    }
+     const created = service.create(input, request.actor, request.id);
+     return reply.status(201).send(created);
+   });
+diff --git a/src/modules/transfers/service.ts b/src/modules/transfers/service.ts
+index fe444c6..eeb98ec 100644
+--- a/src/modules/transfers/service.ts
++++ b/src/modules/transfers/service.ts
+@@ -1,4 +1,5 @@
+ import { transaction, type Database } from '../../core/db.js';
++import { recordMutation } from '../../core/mutations.js';
+ import type { Actor, AuditLog } from '../../core/audit.js';
+ import type { EventOutbox } from '../../core/events.js';
+ import type { Page, PageResult } from '../../core/schemas.js';
+@@ -8,12 +9,17 @@ import type { Repositories } from '../index.js';
+ import type { Transfer, TransferFilter } from './repository.js';
+ import type { CreateTransferInput, UpdateTransferInput } from './schema.js';
+ import { CurrencyMismatchError, InsufficientFundsError } from '../../shared/errors.js';
++import type { IdempotencyStore } from '../../core/idempotency.js';
++
++export const transfersRoute = 'POST /transfers';
++
+ export interface TransferServiceDeps {
+   db: Database;
+   clock: Clock;
+   repos: Repositories;
+   audit: AuditLog;
+   events: EventOutbox;
++  idempotency: IdempotencyStore;
+ }
+ 
+ /**
+@@ -36,39 +42,44 @@ export class TransferService {
+   }
+ 
+   create(input: CreateTransferInput, actor: Actor, requestId: string | null): Transfer {
+-    this.assertFromAccountIdExists(input.fromAccountId);
+-    this.assertToAccountIdExists(input.toAccountId);
+-    if (input.fromAccountId === input.toAccountId) {
+-      throw new ValidationError('Invalid transfer', [{ path: 'toAccountId', message: 'destination must differ from source' }]);
+-    }
+-    const from = this.deps.repos.accounts.findById(input.fromAccountId);
+-    const to = this.deps.repos.accounts.findById(input.toAccountId);
+-    if (!from || !to) {
+-      throw new NotFoundError('Account', from ? input.toAccountId : input.fromAccountId);
+-    }
+-    if (from.currency !== to.currency) {
+-      throw new CurrencyMismatchError(from.currency, to.currency);
+-    }
+-    if (!from.allowNegative) {
+-      const balance = this.deps.repos.accounts.balance(from.id).balanceCents;
+-      if (balance < input.amountCents) {
+-        throw new InsufficientFundsError(from.id, balance, input.amountCents);
+-      }
+-    }
+     return transaction(this.deps.db, () => {
++      this.assertFromAccountIdExists(input.fromAccountId);
++      this.assertToAccountIdExists(input.toAccountId);
++      if (input.fromAccountId === input.toAccountId) {
++        throw new ValidationError('Invalid transfer', [{ path: 'toAccountId', message: 'destination must differ from source' }]);
++      }
++      const from = this.deps.repos.accounts.findById(input.fromAccountId);
++      const to = this.deps.repos.accounts.findById(input.toAccountId);
++      if (!from || !to) {
++        throw new NotFoundError('Account', from ? input.toAccountId : input.fromAccountId);
++      }
++      if (from.currency !== to.currency) {
++        throw new CurrencyMismatchError(from.currency, to.currency);
++      }
++      if (!from.allowNegative) {
++        const balance = this.deps.repos.accounts.balance(from.id).balanceCents;
++        if (balance < input.amountCents) {
++          throw new InsufficientFundsError(from.id, balance, input.amountCents);
++        }
++      }
+       const created = this.deps.repos.transfers.create(input);
+-      this.deps.audit.record({ actor, action: 'transfer.created', entityType: 'transfer', entityId: created.id, after: created, requestId });
+-      this.deps.events.publish('transfer.created', 'transfer', created.id, created);
+       const debit = this.deps.repos.entries.create({ accountId: created.fromAccountId, amountCents: -created.amountCents, category: 'transfer', memo: created.memo, occurredAt: created.occurredAt });
+       const credit = this.deps.repos.entries.create({ accountId: created.toAccountId, amountCents: created.amountCents, category: 'transfer', memo: created.memo, occurredAt: created.occurredAt });
++      recordMutation(this.deps, 'entry', 'created', { actor, requestId, after: debit });
++      recordMutation(this.deps, 'entry', 'created', { actor, requestId, after: credit });
+       const linked = this.deps.repos.transfers.link(created.id, debit.id, credit.id);
+       if (!linked) {
+         throw new NotFoundError('Transfer', created.id);
+       }
++      recordMutation(this.deps, 'transfer', 'created', { actor, requestId, after: linked });
+       return linked;
+     });
+   }
+ 
++  createIdempotent(key: string, input: CreateTransferInput, actor: Actor, requestId: string | null) {
++    return this.deps.idempotency.createOnce(transfersRoute, key, input, () => this.create(input, actor, requestId));
++  }
++
+   /** Creates several transfers in one transaction: either every row is written or none is. */
+   createMany(inputs: CreateTransferInput[], actor: Actor, requestId: string | null): Transfer[] {
+     return transaction(this.deps.db, () => inputs.map((input) => this.create(input, actor, requestId)));
+@@ -84,26 +95,22 @@ export class TransferService {
+   }
+ 
+   update(id: string, input: UpdateTransferInput, actor: Actor, requestId: string | null): Transfer {
+-    const existing = this.get(id);
+-
+     return transaction(this.deps.db, () => {
++      const existing = this.get(id);
+       const updated = this.deps.repos.transfers.update(id, input);
+       if (!updated) {
+         throw new NotFoundError('Transfer', id);
+       }
+-      this.deps.audit.record({ actor, action: 'transfer.updated', entityType: 'transfer', entityId: id, before: existing, after: updated, requestId });
+-      this.deps.events.publish('transfer.updated', 'transfer', id, updated);
++      recordMutation(this.deps, 'transfer', 'updated', { actor, requestId, before: existing, after: updated });
+       return updated;
+     });
+   }
+ 
+   delete(id: string, actor: Actor, requestId: string | null): void {
+-    const existing = this.get(id);
+-
+     transaction(this.deps.db, () => {
++      const existing = this.get(id);
+       this.deps.repos.transfers.delete(id);
+-      this.deps.audit.record({ actor, action: 'transfer.deleted', entityType: 'transfer', entityId: id, before: existing, requestId });
+-      this.deps.events.publish('transfer.deleted', 'transfer', id, { id });
++      recordMutation(this.deps, 'transfer', 'deleted', { actor, requestId, before: existing });
+     });
+   }
+ 
+diff --git a/src/modules/webhooks/service.ts b/src/modules/webhooks/service.ts
+index 2e14e07..04cfb52 100644
+--- a/src/modules/webhooks/service.ts
++++ b/src/modules/webhooks/service.ts
+@@ -1,4 +1,5 @@
+ import { transaction, type Database } from '../../core/db.js';
++import { recordMutation } from '../../core/mutations.js';
+ import type { Actor, AuditLog } from '../../core/audit.js';
+ import type { EventOutbox } from '../../core/events.js';
+ import type { Page, PageResult } from '../../core/schemas.js';
+@@ -49,7 +50,7 @@ export interface WebhookServiceDeps {
+ 
+ /**
+  * Webhooks deliver domain events from the outbox to an HTTPS endpoint, signed with the webhook secret.
+- * Writes go through `transaction`; every mutation records an audit row.
++ * Writes go through `transaction`; every mutation records an audit row and publishes a domain event.
+  */
+ export class WebhookService {
+   constructor(private readonly deps: WebhookServiceDeps) {}
+@@ -67,10 +68,9 @@ export class WebhookService {
+   }
+ 
+   create(input: CreateWebhookInput, actor: Actor, requestId: string | null): Webhook {
+-
+     return transaction(this.deps.db, () => {
+       const created = this.deps.repos.webhooks.create(input);
+-      this.deps.audit.record({ actor, action: 'webhook.created', entityType: 'webhook', entityId: created.id, after: created, requestId });
++      recordMutation(this.deps, 'webhook', 'created', { actor, requestId, after: created });
+       return created;
+     });
+   }
+@@ -90,24 +90,22 @@ export class WebhookService {
+   }
+ 
+   update(id: string, input: UpdateWebhookInput, actor: Actor, requestId: string | null): Webhook {
+-    const existing = this.get(id);
+-
+     return transaction(this.deps.db, () => {
++      const existing = this.get(id);
+       const updated = this.deps.repos.webhooks.update(id, input);
+       if (!updated) {
+         throw new NotFoundError('Webhook', id);
+       }
+-      this.deps.audit.record({ actor, action: 'webhook.updated', entityType: 'webhook', entityId: id, before: existing, after: updated, requestId });
++      recordMutation(this.deps, 'webhook', 'updated', { actor, requestId, before: existing, after: updated });
+       return updated;
+     });
+   }
+ 
+   delete(id: string, actor: Actor, requestId: string | null): void {
+-    const existing = this.get(id);
+-
+     transaction(this.deps.db, () => {
++      const existing = this.get(id);
+       this.deps.repos.webhooks.delete(id);
+-      this.deps.audit.record({ actor, action: 'webhook.deleted', entityType: 'webhook', entityId: id, before: existing, requestId });
++      recordMutation(this.deps, 'webhook', 'deleted', { actor, requestId, before: existing });
+     });
+   }
+ 
+@@ -144,7 +142,7 @@ export class WebhookService {
+   /** Sends a synthetic `webhook.ping` event to one webhook. */
+   async ping(id: string): Promise<WebhookDelivery> {
+     const hook = this.get(id);
+-    const event: DomainEvent = { id: `ping-${this.deps.clock.now().getTime()}`, name: 'webhook.ping', entityType: 'webhook', entityId: hook.id, payload: { webhookId: hook.id }, occurredAt: this.deps.clock.now().toISOString(), publishedAt: null };
++    const event: DomainEvent = { id: `ping-${this.deps.clock.now().getTime()}`, name: 'webhook.ping', requestId: null, entityType: 'webhook', entityId: hook.id, payload: { webhookId: hook.id }, occurredAt: this.deps.clock.now().toISOString(), publishedAt: null };
+     return this.deliver(hook, event);
+   }
+ 
+diff --git a/test/integration/invoice-lifecycle.test.ts b/test/integration/invoice-lifecycle.test.ts
+index 71e9c1a..0305e42 100644
+--- a/test/integration/invoice-lifecycle.test.ts
++++ b/test/integration/invoice-lifecycle.test.ts
+@@ -54,12 +54,13 @@ describe('invoice lifecycle', () => {
+     assert.equal((await post(`/reconciliations/${reconciliation.id}/complete`)).statusCode, 200);
+ 
+     const trail = ctx.app.audit.forEntity('invoice', invoice.id).map((row) => row.action);
+-    assert.deepEqual(trail, ['invoice.created', 'invoice.issued']);
++    assert.deepEqual(trail, ['invoice.created', 'invoice.issued', 'invoice.paid']);
+     const paymentTrail = ctx.app.audit.forEntity('payment', first.id).map((row) => row.action);
+     assert.deepEqual(paymentTrail, ['payment.created', 'payment.settled']);
+     const events = ctx.app.events.unpublished().map((event) => event.name);
+     assert.ok(events.includes('payment.settled'));
+     assert.ok(events.includes('invoice.issued'));
++    assert.deepEqual(ctx.app.events.byName('statement.closed').map(e => e.payload), [ctx.app.services.statements.get(statement.id)]);
+   });
+ 
+   it('refuses to overpay across two pending payments once the first settles', async () => {
+diff --git a/test/integration/mutations.test.ts b/test/integration/mutations.test.ts
+new file mode 100644
+index 0000000..fd6ea9a
+--- /dev/null
++++ b/test/integration/mutations.test.ts
+@@ -0,0 +1,238 @@
++import assert from 'node:assert/strict';
++import { afterEach, beforeEach, describe, it } from 'node:test';
++import * as h from '../helpers.js';
++
++describe('business mutations', () => {
++  let ctx: h.TestContext;
++  beforeEach(async () => { ctx = await h.createTestApp(); });
++  afterEach(async () => { await ctx.close(); });
++
++  it('records the returned rows, actor and request once per CRUD mutation across resources', async () => {
++    const { app, headers } = ctx;
++    const actorId = app.repos.apiKeys.findBySecret(ctx.secret)!.id;
++    const accountId = (await h.createAccount(ctx)).id;
++    const toAccountId = (await h.createAccount(ctx)).id;
++    const categoryId = (await h.createCategory(ctx)).id;
++    const counterpartyId = (await h.createCounterparty(ctx)).id;
++    const invoiceId = (await h.createInvoice(ctx)).id;
++    await app.inject({ method: 'POST', url: `/invoices/${invoiceId}/issue`, headers });
++    const cases: [string, string, object, object][] = [
++      ['accounts', 'account', h.sampleAccount(), { name: 'Cash' }],
++      ['categories', 'category', h.sampleCategory(), { name: 'Rent' }],
++      ['counterparties', 'counterparty', h.sampleCounterparty(), { name: 'Acme' }],
++      ['tags', 'tag', h.sampleTag(), { name: 'Travel' }],
++      ['budgets', 'budget', h.sampleBudget({ categoryId }), { amountCents: 3000 }],
++      ['entries', 'entry', h.sampleEntry({ accountId }), { memo: 'Entry' }],
++      ['invoices', 'invoice', h.sampleInvoice({ counterpartyId }), { memo: 'Draft' }],
++      ['payments', 'payment', h.samplePayment({ accountId, invoiceId }), { method: 'cash' }],
++      ['statements', 'statement', h.sampleStatement({ accountId }), { note: 'May' }],
++      ['exchange-rates', 'exchange-rate', h.sampleExchangeRate(), { source: 'Manual' }],
++      ['reconciliations', 'reconciliation', h.sampleReconciliation({ accountId }), { note: 'June' }],
++      ['transfers', 'transfer', h.sampleTransfer({ fromAccountId: accountId, toAccountId }), { memo: 'Sweep' }],
++      ['recurring-rules', 'recurring-rule', h.sampleRecurringRule({ accountId }), { active: false }],
++      ['webhooks', 'webhook', h.sampleWebhook(), { active: false }],
++      ['attachments', 'attachment', h.sampleAttachment(), { fileName: 'receipt.pdf' }],
++      ['notes', 'note', h.sampleNote(), { pinned: true }],
++    ];
++    for (const [route, entity, payload, patch] of cases) {
++      const create = await app.inject({ method: 'POST', url: '/' + route, headers, payload });
++      assert.equal(create.statusCode, 201, create.body);
++      const created = create.json<{ id: string }>();
++      const url = `/${route}/${created.id}`;
++      const update = await app.inject({ method: 'PATCH', url, headers, payload: patch });
++      assert.equal(update.statusCode, 200, update.body);
++      const updated = update.json();
++      const remove = await app.inject({ method: 'DELETE', url, headers });
++      assert.equal(remove.statusCode, 204, remove.body);
++      const audit = app.audit.forEntity(entity, created.id);
++      const events = app.events.forEntity(entity, created.id);
++      assert.equal(audit.length, 3, route);
++      assert.equal(events.length, 3, route);
++      for (const [i, response] of [create, update, remove].entries()) {
++        const name = entity + '.' + ['created', 'updated', 'deleted'][i];
++        const requestId = response.headers['x-request-id'];
++        const row = audit[i]!;
++        const event = events[i]!;
++        assert.deepEqual([row.actorKind, row.actorId, row.action, row.requestId], ['api-key', actorId, name, requestId]);
++        assert.deepEqual(row.before, [null, created, updated][i]);
++        assert.deepEqual(row.after, [created, updated, null][i]);
++        assert.deepEqual([event.name, event.requestId, event.payload], [name, requestId, [created, updated, { id: created.id }][i]]);
++      }
++    }
++  });
++
++  it('traces each batch row and rolls back both logs on a later duplicate', async () => {
++    const { app, headers } = ctx;
++    const batch = await app.inject({ method: 'POST', url: '/notes/batch', headers, payload: [h.sampleNote(), h.sampleNote({ body: 'Second' })] });
++    assert.equal(batch.statusCode, 201);
++    const requestId = batch.headers['x-request-id'];
++    const rows = batch.json<{ data: { id: string }[] }>().data;
++    assert.equal(rows.length, 2);
++    for (const row of rows) {
++      assert.deepEqual(app.audit.forEntity('note', row.id).map(r => [r.action, r.requestId, r.after]), [['note.created', requestId, row]]);
++      assert.deepEqual(app.events.forEntity('note', row.id).map(e => [e.name, e.requestId, e.payload]), [['note.created', requestId, row]]);
++    }
++    const tag = h.sampleTag();
++    const failed = await app.inject({ method: 'POST', url: '/tags/batch', headers, payload: [tag, tag] });
++    assert.equal(failed.statusCode, 409);
++    assert.equal(app.audit.count(), 2);
++    assert.equal(app.events.count(), 2);
++  });
++
++  it('reports the conflicting value on creation and rename', async () => {
++    const { app, headers } = ctx;
++    const counterpartyId = (await h.createCounterparty(ctx)).id;
++    const cases = [
++      ['accounts', h.sampleAccount], ['categories', h.sampleCategory],
++      ['counterparties', h.sampleCounterparty], ['tags', h.sampleTag],
++      ['invoices', () => h.sampleInvoice({ counterpartyId })],
++    ] as const;
++    for (const [route, sample] of cases) {
++      const url = '/' + route;
++      const payload = sample();
++      const first = await app.inject({ method: 'POST', url, headers, payload });
++      assert.equal(first.statusCode, 201);
++      const duplicate = await app.inject({ method: 'POST', url, headers, payload });
++      const name = payload.name ?? payload.number;
++      assert.equal(duplicate.statusCode, 409);
++      assert.equal(duplicate.json().error.code, 'duplicate_name');
++      assert.equal(duplicate.json().error.details.name, name);
++      const field = route === 'invoices' ? 'number' : 'name';
++      const second = await app.inject({ method: 'POST', url, headers, payload: sample() });
++      const rename = await app.inject({ method: 'PATCH', url: url + '/' + second.json().id, headers, payload: { [field]: name } });
++      assert.equal(rename.statusCode, 409);
++      assert.equal(rename.json().error.code, 'duplicate_name');
++      assert.equal(rename.json().error.details.name, name);
++    }
++  });
++
++  it('keeps unused invoice numbers immutable', async () => {
++    const invoice = await h.createInvoice(ctx);
++    const response = await ctx.app.inject({
++      method: 'PATCH', url: `/invoices/${invoice.id}`, headers: ctx.headers, payload: { number: 'UNUSED' },
++    });
++    assert.equal(response.statusCode, 400);
++    assert.equal(response.json().error.code, 'validation_error');
++  });
++
++  it('rejects duplicate key names and keeps the issued secret out of both logs', async () => {
++    const { app, headers } = ctx;
++    const issue = () => app.inject({ method: 'POST', url: '/api-keys', headers, payload: { name: 'Reports' } });
++    const first = await issue();
++    assert.equal(first.statusCode, 201);
++    const { secret, ...key } = first.json();
++    const duplicate = await issue();
++    assert.equal(duplicate.statusCode, 409);
++    assert.equal(duplicate.json().error.code, 'duplicate_name');
++    assert.equal(duplicate.json().error.details.name, 'Reports');
++    assert.deepEqual(app.events.forEntity('api-key', key.id).map(e => e.payload), [key]);
++    assert.deepEqual(app.audit.forEntity('api-key', key.id).map(r => r.after), [key]);
++  });
++
++  it('reports counts for every blocking foreign key', async () => {
++    const { app, headers } = ctx;
++    const accountId = (await h.createAccount(ctx)).id;
++    const counterpartyId = (await h.createCounterparty(ctx)).id;
++    const invoiceId = (await h.createInvoice(ctx, { counterpartyId })).id;
++    await h.createPayment(ctx, { accountId, invoiceId });
++    await h.createRecurringRule(ctx, { accountId, counterpartyId });
++    await h.createTransfer(ctx, { toAccountId: accountId });
++    const statementId = (await h.createStatement(ctx, { accountId })).id;
++    await h.createReconciliation(ctx, { accountId, statementId });
++    const categoryId = (await h.createCategory(ctx)).id;
++    await h.createCategory(ctx, { parentId: categoryId });
++    await h.createBudget(ctx, { categoryId });
++    const entry = await h.createEntry(ctx, { accountId, counterpartyId });
++    const tag = await h.createTag(ctx);
++    await app.inject({ method: 'POST', url: `/tags/${tag.id}/entries/${entry.id}`, headers });
++    for (const [url, details] of [
++      [`/accounts/${accountId}`, { entries: 2, transfers: 1, payments: 1, statements: 1, recurringRules: 1, reconciliations: 1 }],
++      [`/categories/${categoryId}`, { children: 1, budgets: 1 }],
++      [`/counterparties/${counterpartyId}`, { entries: 1, invoices: 1, recurringRules: 1 }],
++      [`/invoices/${invoiceId}`, { payments: 1 }],
++      [`/tags/${tag.id}`, { entries: 1 }],
++      [`/statements/${statementId}`, { reconciliations: 1 }],
++    ] as const) {
++      const response = await app.inject({ method: 'DELETE', url, headers });
++      assert.equal(response.statusCode, 409, url);
++      assert.equal(response.json().error.code, 'has_dependents');
++      assert.deepEqual(response.json().error.details, details);
++    }
++  });
++
++  it('replays the original linked transfer once and scopes the key to the route', async () => {
++    const { app } = ctx;
++    const fromAccountId = (await h.createAccount(ctx)).id;
++    const toAccountId = (await h.createAccount(ctx)).id;
++    const invoiceId = (await h.createInvoice(ctx)).id;
++    const headers = { ...ctx.headers, 'idempotency-key': 'shared-key' };
++    await app.inject({ method: 'POST', url: `/invoices/${invoiceId}/issue`, headers });
++    const payment = await app.inject({
++      method: 'POST', url: '/payments', headers, payload: h.samplePayment({ accountId: fromAccountId, invoiceId }),
++    });
++    assert.equal(payment.statusCode, 201);
++    const payload = h.sampleTransfer({ fromAccountId, toAccountId });
++    const transfer = (body: object) => app.inject({ method: 'POST', url: '/transfers', headers, payload: body });
++    const first = await transfer(payload);
++    assert.equal(first.statusCode, 201);
++    assert.equal(first.headers['idempotency-replayed'], 'false');
++    const replay = await transfer(payload);
++    assert.equal(replay.statusCode, 201);
++    assert.equal(replay.body, first.body);
++    assert.equal(replay.headers['idempotency-replayed'], 'true');
++    const mismatch = await transfer({ ...payload, amountCents: 1 });
++    assert.equal(mismatch.statusCode, 422);
++    assert.equal(mismatch.json().error.code, 'idempotency_mismatch');
++    assert.deepEqual(mismatch.json().error.details, { key: 'shared-key' });
++    assert.equal(app.repos.transfers.count(), 1);
++    assert.equal(app.repos.entries.count(), 2);
++    assert.deepEqual(app.repos.accounts.balance(fromAccountId), { balanceCents: -2500, entryCount: 1 });
++    assert.deepEqual(app.repos.accounts.balance(toAccountId), { balanceCents: 2500, entryCount: 1 });
++    assert.equal(app.events.byName('transfer.created').length, 1);
++    assert.equal(app.audit.forEntity('transfer', first.json().id).length, 1);
++  });
++
++  it('requires settled funds and records only the settlement that pays the invoice', async () => {
++    const { app, headers } = ctx;
++    const invoiceId = (await h.createInvoice(ctx)).id;
++    const url = `/invoices/${invoiceId}`;
++    const post = (path: string) => app.inject({ method: 'POST', url: path, headers });
++    const issued = (await post(url + '/issue')).json();
++    async function assertUnpaid() {
++      const response = await post(url + '/pay');
++      assert.equal(response.statusCode, 409);
++      assert.equal(response.json().error.code, 'invalid_transition');
++      assert.deepEqual(app.services.invoices.get(invoiceId), issued);
++      assert.equal(app.events.byName('invoice.paid').length, 0);
++      assert.equal(app.audit.forEntity('invoice', invoiceId).length, 2);
++    }
++    await assertUnpaid();
++    const first = await h.createPayment(ctx, { invoiceId, amountCents: 1500 });
++    const second = await h.createPayment(ctx, { invoiceId, amountCents: 1000 });
++    const failed = await h.createPayment(ctx, { invoiceId });
++    await post(`/payments/${failed.id}/fail`);
++    await assertUnpaid();
++    assert.equal((await post(`/payments/${first.id}/settle`)).statusCode, 200);
++    await assertUnpaid();
++    const settled = await post(`/payments/${second.id}/settle`);
++    assert.equal(settled.statusCode, 200);
++    const requestId = settled.headers['x-request-id'];
++    const paid = app.services.invoices.get(invoiceId);
++    assert.equal(paid.status, 'paid');
++    assert.equal((await post(`/payments/${second.id}/settle`)).statusCode, 409);
++    assert.deepEqual(app.events.byName('invoice.paid').map(e => [e.requestId, e.payload]), [[requestId, paid]]);
++    const trail = app.audit.forEntity('invoice', invoiceId).filter(r => r.action === 'invoice.paid');
++    assert.deepEqual(trail.map(r => [r.requestId, r.before, r.after]), [[requestId, issued, paid]]);
++  });
++
++  it('accepts an explicit pay when settled funds already cover an issued invoice', async () => {
++    const { app, headers } = ctx;
++    const payment = await h.createPayment(ctx);
++    const entry = await h.createEntry(ctx, { accountId: payment.accountId, amountCents: payment.amountCents });
++    app.repos.payments.settle(payment.id, entry.id, ctx.clock.now().toISOString());
++    const result = await app.inject({ method: 'POST', url: `/invoices/${payment.invoiceId}/pay`, headers });
++    assert.equal(result.statusCode, 200);
++    assert.equal(result.json().status, 'paid');
++    assert.deepEqual(app.events.byName('invoice.paid').map(e => e.payload), [result.json()]);
++  });
++});
+diff --git a/test/modules/webhooks.test.ts b/test/modules/webhooks.test.ts
+index 6b4b1b4..7896e48 100644
+--- a/test/modules/webhooks.test.ts
++++ b/test/modules/webhooks.test.ts
+@@ -105,7 +105,7 @@ describe('webhooks routes', () => {
+     await createWebhook(ctx, { events: ['account.created'] });
+     const counterparty = await createCounterparty(ctx);
+     const dispatch = await ctx.app.inject({ method: 'POST', url: '/webhooks/dispatch', headers: ctx.headers });
+-    assert.deepEqual(dispatch.json(), { events: 1, deliveries: 1, delivered: 1, failed: 0 });
++    assert.deepEqual(dispatch.json(), { events: 3, deliveries: 1, delivered: 1, failed: 0 });
+     assert.equal(sent.length, 1);
+     const request = sent[0]!;
+     assert.equal(request.url, hook.url);
+@@ -137,7 +137,7 @@ describe('webhooks routes', () => {
+     await createWebhook(ctx, { events: ['counterparty.created'], active: false });
+     await createCounterparty(ctx);
+     const dispatch = await ctx.app.inject({ method: 'POST', url: '/webhooks/dispatch', headers: ctx.headers });
+-    assert.deepEqual(dispatch.json(), { events: 1, deliveries: 0, delivered: 0, failed: 0 });
++    assert.deepEqual(dispatch.json(), { events: 2, deliveries: 0, delivered: 0, failed: 0 });
+     assert.equal(sent.length, 0);
+   });
+ });

@@ -1,0 +1,585 @@
+diff --git a/changelogs/fragments/nxos_interfaces-enabled-defaults.yaml b/changelogs/fragments/nxos_interfaces-enabled-defaults.yaml
+new file mode 100644
+index 0000000000..f9d5aad537
+--- /dev/null
++++ b/changelogs/fragments/nxos_interfaces-enabled-defaults.yaml
+@@ -0,0 +1,2 @@
++bugfixes:
++  - nxos_interfaces - the ``enabled`` option no longer has a default value; ``shutdown``/``no shutdown`` are computed against the interface default state (system defaults, platform, interface type and mode) to fix idempotence.
+diff --git a/lib/ansible/module_utils/network/nxos/argspec/interfaces/interfaces.py b/lib/ansible/module_utils/network/nxos/argspec/interfaces/interfaces.py
+index fc8349fd08..1d9b7d0ead 100644
+--- a/lib/ansible/module_utils/network/nxos/argspec/interfaces/interfaces.py
++++ b/lib/ansible/module_utils/network/nxos/argspec/interfaces/interfaces.py
+@@ -47,7 +47,6 @@ class InterfacesArgs(object):  # pylint: disable=R0903
+                     'type': 'str'
+                 },
+                 'enabled': {
+-                    'default': True,
+                     'type': 'bool'
+                 },
+                 'fabric_forwarding_anycast_gateway': {
+diff --git a/lib/ansible/module_utils/network/nxos/config/interfaces/interfaces.py b/lib/ansible/module_utils/network/nxos/config/interfaces/interfaces.py
+index e95c9d1c3e..cfc75ca981 100644
+--- a/lib/ansible/module_utils/network/nxos/config/interfaces/interfaces.py
++++ b/lib/ansible/module_utils/network/nxos/config/interfaces/interfaces.py
+@@ -15,8 +15,9 @@ from __future__ import absolute_import, division, print_function
+ __metaclass__ = type
+ 
+ from ansible.module_utils.network.common.cfg.base import ConfigBase
+-from ansible.module_utils.network.common.utils import dict_diff, to_list, remove_empties
++from ansible.module_utils.network.common.utils import to_list, remove_empties
+ from ansible.module_utils.network.nxos.facts.facts import Facts
++from ansible.module_utils.network.nxos.nxos import default_intf_enabled
+ from ansible.module_utils.network.nxos.utils.utils import normalize_interface, search_obj_in_list
+ 
+ 
+@@ -34,23 +35,29 @@ class Interfaces(ConfigBase):
+         'interfaces',
+     ]
+ 
+-    exclude_params = [
+-        'description',
+-        'mtu',
+-        'speed',
+-        'duplex',
+-    ]
+-
+     def __init__(self, module):
+         super(Interfaces, self).__init__(module)
++        self.sysdefs = {}
++        self.default_only = []
++
++    def edit_config(self, commands):
++        """ Apply configuration commands through the connection
++
++        :param commands: list of commands
++        :returns: the edit_config result
++        """
++        return self._connection.edit_config(commands)
+ 
+     def get_interfaces_facts(self):
+         """ Get the 'facts' (the current configuration)
+ 
+-        :rtype: A dictionary
+-        :returns: The current configuration as a dictionary
++        :rtype: A list
++        :returns: The current configuration as a list of dictionaries
+         """
+         facts, _warnings = Facts(self._module).get_facts(self.gather_subset, self.gather_network_resources)
++        extra = facts.get('nxos_interfaces_defaults', {})
++        self.sysdefs = extra.get('sysdefs', {})
++        self.default_only = extra.get('default_only', [])
+         interfaces_facts = facts['ansible_network_resources'].get('interfaces')
+         if not interfaces_facts:
+             return []
+@@ -70,7 +77,7 @@ class Interfaces(ConfigBase):
+         commands.extend(self.set_config(existing_interfaces_facts))
+         if commands:
+             if not self._module.check_mode:
+-                self._connection.edit_config(commands)
++                self.edit_config(commands)
+             result['changed'] = True
+         result['commands'] = commands
+ 
+@@ -104,8 +111,8 @@ class Interfaces(ConfigBase):
+     def set_state(self, want, have):
+         """ Select the appropriate function based on the state provided
+ 
+-        :param want: the desired configuration as a dictionary
+-        :param have: the current configuration as a dictionary
++        :param want: the desired configuration as a list of dictionaries
++        :param have: the current configuration as a list of dictionaries
+         :rtype: A list
+         :returns: the commands necessary to migrate the current configuration
+                   to the desired configuration
+@@ -116,173 +123,102 @@ class Interfaces(ConfigBase):
+ 
+         commands = list()
+         if state == 'overridden':
+-            commands.extend(self._state_overridden(want, have))
++            for h in have:
++                if not search_obj_in_list(h['name'], want, 'name'):
++                    commands.extend(self.interface_commands(None, h, 'deleted'))
++            for w in want:
++                commands.extend(self.interface_commands(w, search_obj_in_list(w['name'], have, 'name'), 'overridden'))
+         elif state == 'deleted':
+-            commands.extend(self._state_deleted(want, have))
++            if want:
++                for w in want:
++                    h = search_obj_in_list(w['name'], have, 'name')
++                    commands.extend(self.interface_commands(None, h, 'deleted', w['name']))
++            else:
++                for h in have:
++                    commands.extend(self.interface_commands(None, h, 'deleted'))
+         else:
+             for w in want:
+-                if state == 'merged':
+-                    commands.extend(self._state_merged(w, have))
+-                elif state == 'replaced':
+-                    commands.extend(self._state_replaced(w, have))
++                commands.extend(self.interface_commands(w, search_obj_in_list(w['name'], have, 'name'), state))
+         return commands
+ 
+-    def _state_replaced(self, w, have):
+-        """ The command generator when state is replaced
++    def default_enabled(self, want=None, have=None, action=''):
++        """ Determine the default administrative state of an interface
+ 
+-        :rtype: A list
+-        :returns: the commands necessary to migrate the current configuration
+-                  to the desired configuration
++        :param want: the desired interface dict (may be None)
++        :param have: the current interface dict (may be None)
++        :param action: the state being applied (merged, replaced, overridden, deleted)
++        :returns: True, False, or None when no default applies
+         """
+-        commands = []
+-        obj_in_have = search_obj_in_list(w['name'], have, 'name')
+-        if obj_in_have:
+-            diff = dict_diff(w, obj_in_have)
++        want = want or {}
++        have = have or {}
++        name = want.get('name') or have.get('name') or ''
++        sysmode = self.sysdefs.get('mode')
++        if action in ('replaced', 'overridden', 'deleted'):
++            # a mode that is not requested gets reset to the device default
++            mode = want.get('mode') or sysmode
+         else:
+-            diff = w
+-        merged_commands = self.set_commands(w, have)
+-        if 'name' not in diff:
+-            diff['name'] = w['name']
+-        wkeys = w.keys()
+-        dkeys = diff.keys()
+-        for k in wkeys:
+-            if k in self.exclude_params and k in dkeys:
+-                del diff[k]
+-        replaced_commands = self.del_attribs(diff)
+-
+-        if merged_commands:
+-            cmds = set(replaced_commands).intersection(set(merged_commands))
+-            for cmd in cmds:
+-                merged_commands.remove(cmd)
+-            commands.extend(replaced_commands)
+-            commands.extend(merged_commands)
+-        return commands
+-
+-    def _state_overridden(self, want, have):
+-        """ The command generator when state is overridden
+-
+-        :rtype: A list
+-        :returns: the commands necessary to migrate the current configuration
+-                  to the desired configuration
+-        """
+-        commands = []
+-        for h in have:
+-            obj_in_want = search_obj_in_list(h['name'], want, 'name')
+-            if h == obj_in_want:
+-                continue
+-            for w in want:
+-                if h['name'] == w['name']:
+-                    wkeys = w.keys()
+-                    hkeys = h.keys()
+-                    for k in wkeys:
+-                        if k in self.exclude_params and k in hkeys:
+-                            del h[k]
+-            commands.extend(self.del_attribs(h))
+-        for w in want:
+-            commands.extend(self.set_commands(w, have))
+-        return commands
+-
+-    def _state_merged(self, w, have):
+-        """ The command generator when state is merged
++            mode = want.get('mode') or have.get('mode') or sysmode
++        return default_intf_enabled(name=name, sysdefs=self.sysdefs, mode=mode)
+ 
+-        :rtype: A list
+-        :returns: the commands necessary to merge the provided into
+-                  the current configuration
+-        """
+-        return self.set_commands(w, have)
++    @staticmethod
++    def _mode_cmd(mode):
++        return 'switchport' if mode == 'layer2' else 'no switchport'
+ 
+-    def _state_deleted(self, want, have):
+-        """ The command generator when state is deleted
++    def interface_commands(self, w, h, action, name=None):
++        """ Build the commands of a single interface
+ 
+-        :rtype: A list
+-        :returns: the commands necessary to remove the current configuration
+-                  of the provided objects
++        :param w: desired interface dict, None to reset to defaults
++        :param h: current interface dict (None if absent or default-only)
++        :param action: merged, replaced, overridden or deleted
++        :returns: list of commands including the interface header
+         """
+-        commands = []
+-        if want:
+-            for w in want:
+-                obj_in_have = search_obj_in_list(w['name'], have, 'name')
+-                commands.extend(self.del_attribs(obj_in_have))
++        name = name or (w or h)['name']
++        exists = bool(h) or name in self.default_only
++        h = h or {}
++        reset = action in ('replaced', 'overridden', 'deleted')
++        w = w or {}
++        sysmode = self.sysdefs.get('mode')
++        cmds = []
++
++        # mode first
++        have_mode = h.get('mode') or sysmode
++        if 'mode' in w:
++            want_mode = w['mode']
++        elif reset and exists:
++            want_mode = sysmode
+         else:
+-            if not have:
+-                return commands
+-            for h in have:
+-                commands.extend(self.del_attribs(h))
+-        return commands
++            want_mode = have_mode
++        if want_mode != have_mode:
++            cmds.append(self._mode_cmd(want_mode))
+ 
+-    def del_attribs(self, obj):
+-        commands = []
+-        if not obj or len(obj.keys()) == 1:
+-            return commands
+-        commands.append('interface ' + obj['name'])
+-        if 'description' in obj:
+-            commands.append('no description')
+-        if 'speed' in obj:
+-            commands.append('no speed')
+-        if 'duplex' in obj:
+-            commands.append('no duplex')
+-        if 'enabled' in obj and obj['enabled'] is False:
+-            commands.append('no shutdown')
+-        if 'mtu' in obj:
+-            commands.append('no mtu')
+-        if 'ip_forward' in obj and obj['ip_forward'] is True:
+-            commands.append('no ip forward')
+-        if 'fabric_forwarding_anycast_gateway' in obj and obj['fabric_forwarding_anycast_gateway'] is True:
+-            commands.append('no fabric forwarding mode anycast-gateway')
+-        if 'mode' in obj and obj['mode'] != 'layer2':
+-            commands.append('switchport')
+-
+-        return commands
+-
+-    def diff_of_dicts(self, w, obj):
+-        diff = set(w.items()) - set(obj.items())
+-        diff = dict(diff)
+-        if diff and w['name'] == obj['name']:
+-            diff.update({'name': w['name']})
+-        return diff
+-
+-    def add_commands(self, d):
+-        commands = []
+-        if not d:
+-            return commands
+-        commands.append('interface' + ' ' + d['name'])
+-        if 'description' in d:
+-            commands.append('description ' + d['description'])
+-        if 'speed' in d:
+-            commands.append('speed ' + str(d['speed']))
+-        if 'duplex' in d:
+-            commands.append('duplex ' + d['duplex'])
+-        if 'enabled' in d:
+-            if d['enabled'] is True:
+-                commands.append('no shutdown')
+-            else:
+-                commands.append('shutdown')
+-        if 'mtu' in d:
+-            commands.append('mtu ' + str(d['mtu']))
+-        if 'ip_forward' in d:
+-            if d['ip_forward'] is True:
+-                commands.append('ip forward')
+-            else:
+-                commands.append('no ip forward')
+-        if 'fabric_forwarding_anycast_gateway' in d:
+-            if d['fabric_forwarding_anycast_gateway'] is True:
+-                commands.append('fabric forwarding mode anycast-gateway')
+-            else:
+-                commands.append('no fabric forwarding mode anycast-gateway')
+-        if 'mode' in d:
+-            if d['mode'] == 'layer2':
+-                commands.append('switchport')
+-            elif d['mode'] == 'layer3':
+-                commands.append('no switchport')
+-
+-        return commands
+-
+-    def set_commands(self, w, have):
+-        commands = []
+-        obj_in_have = search_obj_in_list(w['name'], have, 'name')
+-        if not obj_in_have:
+-            commands = self.add_commands(w)
++        # shutdown
++        if action == 'deleted':
++            want_enabled = self.default_enabled(None, dict(h, name=name), action)
+         else:
+-            diff = self.diff_of_dicts(w, obj_in_have)
+-            commands = self.add_commands(diff)
+-        return commands
++            want_enabled = w.get('enabled')
++        if want_enabled is not None:
++            if 'enabled' in h:
++                base = h['enabled']
++            else:
++                base = self.default_enabled(dict(w, name=name), h, action)
++            if base is None or base != want_enabled:
++                cmds.append('no shutdown' if want_enabled else 'shutdown')
++
++        # other attributes
++        for attr in ('description', 'speed', 'duplex', 'mtu'):
++            if attr in w:
++                if str(w[attr]) != str(h.get(attr)):
++                    cmds.append('{0} {1}'.format(attr, w[attr]))
++            elif reset and exists and attr in h:
++                cmds.append('no ' + attr)
++        for attr, cmd in (('ip_forward', 'ip forward'),
++                          ('fabric_forwarding_anycast_gateway', 'fabric forwarding mode anycast-gateway')):
++            if attr in w:
++                if bool(w[attr]) != bool(h.get(attr)):
++                    cmds.append(cmd if w[attr] else 'no ' + cmd)
++            elif reset and exists and h.get(attr):
++                cmds.append('no ' + cmd)
++
++        if cmds or (not exists and action != 'deleted'):
++            return ['interface ' + name] + cmds
++        return []
+diff --git a/lib/ansible/module_utils/network/nxos/facts/interfaces/interfaces.py b/lib/ansible/module_utils/network/nxos/facts/interfaces/interfaces.py
+index 294a6b982c..826232c36e 100644
+--- a/lib/ansible/module_utils/network/nxos/facts/interfaces/interfaces.py
++++ b/lib/ansible/module_utils/network/nxos/facts/interfaces/interfaces.py
+@@ -17,6 +17,7 @@ from copy import deepcopy
+ 
+ from ansible.module_utils.network.common import utils
+ from ansible.module_utils.network.nxos.argspec.interfaces.interfaces import InterfacesArgs
++from ansible.module_utils.network.nxos.nxos import get_capabilities
+ from ansible.module_utils.network.nxos.utils.utils import get_interface_type
+ 
+ 
+@@ -37,6 +38,30 @@ class InterfacesFacts(object):
+             facts_argument_spec = spec
+ 
+         self.generated_spec = utils.generate_dict(facts_argument_spec)
++        self.sysdefs = {}
++        self.default_only = []
++
++    def _device_info(self):
++        """Return the device info mapping (includes network_os_platform)"""
++        return get_capabilities(self._module).get('device_info', {})
++
++    def render_system_defaults(self, config):
++        """Parse the user system defaults and platform family and record the
++        device-wide default mode and default L2/L3 enabled states.
++
++        :param config: output of the 'system default switchport' query
++        """
++        config = config or ''
++        mode = 'layer2' if re.search(r'^system default switchport\s*$', config, re.M) else 'layer3'
++        l2_enabled = not re.search(r'^system default switchport shutdown\s*$', config, re.M)
++        platform = str(self._device_info().get('network_os_platform') or '')
++        match = re.match(r'(N[35679]K)', platform)
++        family = match.group(1) if match else ''
++        self.sysdefs = {
++            'mode': mode,
++            'L2_enabled': l2_enabled,
++            'L3_enabled': family in ('N3K', 'N5K', 'N6K'),
++        }
+ 
+     def populate_facts(self, connection, ansible_facts, data=None):
+         """ Populate the facts for interfaces
+@@ -46,6 +71,8 @@ class InterfacesFacts(object):
+         :returns: facts
+         """
+         objs = []
++        self.default_only = []
++        self.render_system_defaults(connection.get("show running-config all | incl 'system default switchport'"))
+         if not data:
+             data = connection.get('show running-config | section ^interface')
+ 
+@@ -56,6 +83,8 @@ class InterfacesFacts(object):
+                 obj = self.render_config(self.generated_spec, conf)
+                 if obj and len(obj.keys()) > 1:
+                     objs.append(obj)
++                elif obj:
++                    self.default_only.append(obj['name'])
+ 
+         ansible_facts['ansible_network_resources'].pop('interfaces', None)
+         facts = {}
+@@ -66,6 +95,10 @@ class InterfacesFacts(object):
+                 facts['interfaces'].append(utils.remove_empties(cfg))
+ 
+         ansible_facts['ansible_network_resources'].update(facts)
++        ansible_facts['nxos_interfaces_defaults'] = {
++            'sysdefs': self.sysdefs,
++            'default_only': self.default_only,
++        }
+         return ansible_facts
+ 
+     def render_config(self, spec, conf):
+@@ -81,7 +114,7 @@ class InterfacesFacts(object):
+ 
+         match = re.search(r'^(\S+)', conf)
+         intf = match.group(1)
+-        if get_interface_type(intf) == 'unknown':
++        if get_interface_type(intf) in ('unknown', 'management'):
+             return {}
+         config['name'] = intf
+         config['description'] = utils.parse_conf_arg(conf, 'description')
+@@ -90,8 +123,14 @@ class InterfacesFacts(object):
+         config['duplex'] = utils.parse_conf_arg(conf, 'duplex')
+         config['mode'] = utils.parse_conf_cmd_arg(conf, 'switchport', 'layer2', 'layer3')
+         config['enabled'] = utils.parse_conf_cmd_arg(conf, 'shutdown', False, True)
+-        config['fabric_forwarding_anycast_gateway'] = utils.parse_conf_arg(conf, 'fabric forwarding mode anycast-gateway')
+-        config['ip_forward'] = utils.parse_conf_arg(conf, 'ip forward')
++        if re.search(r'^\s*fabric forwarding mode anycast-gateway\s*$', conf, re.M):
++            config['fabric_forwarding_anycast_gateway'] = True
++        else:
++            config['fabric_forwarding_anycast_gateway'] = None
++        if re.search(r'^\s*ip forward\s*$', conf, re.M):
++            config['ip_forward'] = True
++        else:
++            config['ip_forward'] = None
+ 
+         interfaces_cfg = utils.remove_empties(config)
+         return interfaces_cfg
+diff --git a/lib/ansible/module_utils/network/nxos/nxos.py b/lib/ansible/module_utils/network/nxos/nxos.py
+index a049cf4693..7fbe2ba453 100644
+--- a/lib/ansible/module_utils/network/nxos/nxos.py
++++ b/lib/ansible/module_utils/network/nxos/nxos.py
+@@ -1269,6 +1269,28 @@ def get_interface_type(interface):
+         return 'unknown'
+ 
+ 
++def default_intf_enabled(name='', sysdefs=None, mode=None):
++    """Return the default administrative (enabled) state of an interface.
++
++    :param name: interface name
++    :param sysdefs: user system defaults ('mode', 'L2_enabled', 'L3_enabled')
++    :param mode: target mode ('layer2' or 'layer3'); the device-wide
++                 default mode is used when not given
++    :returns: True/False, or None when no default applies
++    """
++    sysdefs = sysdefs or {}
++    intf_type = get_interface_type(name)
++    if intf_type in ('loopback', 'portchannel'):
++        return True
++    if intf_type == 'ethernet':
++        mode = mode or sysdefs.get('mode')
++        if mode == 'layer2':
++            return sysdefs.get('L2_enabled')
++        if mode == 'layer3':
++            return sysdefs.get('L3_enabled')
++    return None
++
++
+ def read_module_context(module):
+     conn = get_connection(module)
+     return conn.read_module_context(module._name)
+diff --git a/lib/ansible/modules/network/nxos/nxos_interfaces.py b/lib/ansible/modules/network/nxos/nxos_interfaces.py
+index af1350906e..022d53fd4f 100644
+--- a/lib/ansible/modules/network/nxos/nxos_interfaces.py
++++ b/lib/ansible/modules/network/nxos/nxos_interfaces.py
+@@ -63,7 +63,6 @@ options:
+             Set the value to C(true) to administratively enable the interface
+             or C(false) to disable it
+         type: bool
+-        default: true
+       speed:
+         description:
+           - Interface link speed. Applicable for Ethernet interfaces only.
+diff --git a/test/units/modules/network/nxos/test_nxos_interfaces.py b/test/units/modules/network/nxos/test_nxos_interfaces.py
+new file mode 100644
+index 0000000000..fd33ad2cf9
+--- /dev/null
++++ b/test/units/modules/network/nxos/test_nxos_interfaces.py
+@@ -0,0 +1,84 @@
++# GNU General Public License v3.0+
++from __future__ import absolute_import, division, print_function
++__metaclass__ = type
++
++from units.compat.mock import patch, MagicMock
++from ansible.module_utils.network.nxos.config.interfaces.interfaces import Interfaces
++from ansible.module_utils.network.nxos.facts.interfaces.interfaces import InterfacesFacts
++from ansible.module_utils.network.nxos.nxos import default_intf_enabled
++
++SYS = {'mode': 'layer3', 'L2_enabled': True, 'L3_enabled': False}
++
++
++def _intf(state, config, have, sysdefs=None, default_only=()):
++    module = MagicMock()
++    module.params = {'state': state, 'config': config}
++    with patch('ansible.module_utils.network.common.cfg.base.get_resource_connection'):
++        obj = Interfaces(module)
++    obj.sysdefs = sysdefs or SYS
++    obj.default_only = list(default_only)
++    return obj.set_config(have)
++
++
++def test_default_intf_enabled():
++    assert default_intf_enabled('loopback1', SYS) is True
++    assert default_intf_enabled('port-channel1', SYS) is True
++    assert default_intf_enabled('Ethernet1/1', SYS) is False
++    assert default_intf_enabled('Ethernet1/1', SYS, 'layer2') is True
++
++
++def test_enabled_omitted_no_shutdown():
++    cfg = [{'name': 'Ethernet1/1', 'description': 'x'}]
++    assert _intf('merged', cfg, [{'name': 'Ethernet1/1'}]) == ['interface Ethernet1/1', 'description x']
++
++
++def test_merged_enabled_true_on_l3_default_disabled():
++    cfg = [{'name': 'Ethernet1/1', 'enabled': True}]
++    assert _intf('merged', cfg, [], default_only=['Ethernet1/1']) == ['interface Ethernet1/1', 'no shutdown']
++
++
++def test_merged_enabled_false_idempotent_and_new_interface():
++    assert _intf('merged', [{'name': 'Ethernet1/1', 'enabled': False}], [], default_only=['Ethernet1/1']) == []
++    assert _intf('merged', [{'name': 'loopback9'}], []) == ['interface loopback9']
++
++
++def test_mode_before_shutdown_and_explicit_state():
++    cfg = [{'name': 'Ethernet1/1', 'mode': 'layer2', 'enabled': False}]
++    assert _intf('merged', cfg, [], default_only=['Ethernet1/1']) == ['interface Ethernet1/1', 'switchport', 'shutdown']
++    have = [{'name': 'Ethernet1/1', 'enabled': False}]
++    assert _intf('merged', [{'name': 'Ethernet1/1', 'enabled': False}], have) == []
++
++
++def test_deleted_resets():
++    have = [{'name': 'Ethernet1/1', 'description': 'd', 'mode': 'layer2', 'enabled': False}]
++    cmds = _intf('deleted', [{'name': 'Ethernet1/1'}], have)
++    assert cmds == ['interface Ethernet1/1', 'no switchport', 'no description']
++    assert _intf('deleted', [{'name': 'Ethernet1/7'}], have) == []
++
++
++def test_replaced_and_overridden():
++    have = [{'name': 'Ethernet1/1', 'description': 'd', 'mtu': 1500}, {'name': 'Ethernet1/2', 'mtu': 9000}]
++    cfg = [{'name': 'Ethernet1/1', 'description': 'd'}]
++    assert _intf('replaced', cfg, have) == ['interface Ethernet1/1', 'no mtu']
++    assert _intf('overridden', cfg, have) == ['interface Ethernet1/2', 'no mtu', 'interface Ethernet1/1', 'no mtu']
++
++
++def test_facts_system_defaults():
++    facts = InterfacesFacts(MagicMock())
++    with patch.object(InterfacesFacts, '_device_info', return_value={'network_os_platform': 'N3K-C3048'}):
++        facts.render_system_defaults('system default switchport\nsystem default switchport shutdown\n')
++    assert facts.sysdefs == {'mode': 'layer2', 'L2_enabled': False, 'L3_enabled': True}
++
++
++def test_facts_populate():
++    facts = InterfacesFacts(MagicMock())
++    cmds = {
++        "show running-config all | incl 'system default switchport'": 'no system default switchport\n',
++        'show running-config | section ^interface': 'interface mgmt0\n  ip address 1.1.1.1/24\ninterface Ethernet1/1\n'
++                                                    '  ip forward\n  no shutdown\ninterface Ethernet1/2\n',
++    }
++    with patch.object(InterfacesFacts, '_device_info', return_value={'network_os_platform': 'N9K-C93180YC-EX'}):
++        out = facts.populate_facts(cmds, {'ansible_network_resources': {}})
++    assert out['ansible_network_resources']['interfaces'] == [
++        {'name': 'Ethernet1/1', 'ip_forward': True, 'enabled': True}]
++    assert out['nxos_interfaces_defaults']['default_only'] == ['Ethernet1/2']

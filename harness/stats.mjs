@@ -236,6 +236,10 @@ export function compute(records, manifest) {
     else if (k.metric === 'turnsMean') value = a.turns?.mean ?? null;
     // the arm's mean cost per run over another arm's, on the same cells (tenth-01: the bed-wide cost rules of §31)
     else if (k.metric === 'costRatioMean') { const o = perArm[k.vs]; value = o?.cost?.mean && a.cost?.mean !== null ? a.cost.mean / o.cost.mean : null; }
+    // codex-02 (D250): turns and tokens of the arm over another arm's on the same cells, and the solved-count gap
+    else if (k.metric === 'turnsRatioMean') { const o = perArm[k.vs]; value = o?.turns?.mean && a.turns?.mean !== null ? a.turns.mean / o.turns.mean : null; }
+    else if (k.metric === 'tokensRatioMean') { const o = perArm[k.vs]; value = o?.tokens?.mean && a.tokens?.mean !== null ? a.tokens.mean / o.tokens.mean : null; }
+    else if (k.metric === 'solvedCountVs') { const o = perArm[k.vs]; const sum = (x) => x.tasks.reduce((n, t) => n + (t.solvedCount || 0), 0); value = o && o.runs ? sum(a) - sum(o) : null; }
     const verdict = value === null ? 'unmeasured' : (k.min !== undefined && value < k.min) || (k.max !== undefined && value > k.max) ? 'missed' : 'met';
     planned.push({ id: k.id, test: k.test, mean: value, lo: null, hi: null, n: row ? row.runs : (a?.runs ?? 0), verdict });
   }

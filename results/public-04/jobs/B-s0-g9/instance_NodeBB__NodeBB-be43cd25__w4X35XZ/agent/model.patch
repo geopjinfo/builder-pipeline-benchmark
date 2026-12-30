@@ -1,0 +1,171 @@
+diff --git a/install/data/defaults.json b/install/data/defaults.json
+index acd8e9cf1..32c6f61e9 100644
+--- a/install/data/defaults.json
++++ b/install/data/defaults.json
+@@ -22,6 +22,7 @@
+     "notificationSendDelay": 60,
+     "newbiePostDelayThreshold": 3,
+     "postQueue": 0,
++    "topicBacklinks": 1,
+     "postQueueReputationThreshold": 0,
+     "groupsExemptFromPostQueue": ["administrators", "Global Moderators"],
+     "minimumPostLength": 8,
+diff --git a/public/language/en-GB/topic.json b/public/language/en-GB/topic.json
+index 201b6df31..ed3884b4a 100644
+--- a/public/language/en-GB/topic.json
++++ b/public/language/en-GB/topic.json
+@@ -51,6 +51,7 @@
+ 	"restored-by": "Restored by",
+ 	"moved-from-by": "Moved from %1 by",
+ 	"queued-by": "Post queued for approval &rarr;",
++	"backlink-by": "Referenced by a post",
+ 
+ 	"bookmark_instructions" : "Click here to return to the last read post in this thread.",
+ 
+diff --git a/src/topics/create.js b/src/topics/create.js
+index 2eac1a2f6..aa5317a42 100644
+--- a/src/topics/create.js
++++ b/src/topics/create.js
+@@ -211,6 +211,7 @@ module.exports = function (Topics) {
+ 		const { uid } = postData;
+ 		await Topics.markAsUnreadForAll(tid);
+ 		await Topics.markAsRead([tid], uid);
++		await Topics.syncBacklinks(postData);
+ 		const [
+ 			userInfo,
+ 			topicInfo,
+diff --git a/src/topics/events.js b/src/topics/events.js
+index 0e9e64182..4e203ad6d 100644
+--- a/src/topics/events.js
++++ b/src/topics/events.js
+@@ -6,6 +6,7 @@ const user = require('../user');
+ const posts = require('../posts');
+ const categories = require('../categories');
+ const plugins = require('../plugins');
++const meta = require('../meta');
+ 
+ const Events = module.exports;
+ 
+@@ -48,6 +49,10 @@ Events._types = {
+ 		icon: 'fa-arrow-circle-right',
+ 		// text: '[[topic:moved-from-by]]',
+ 	},
++	backlink: {
++		icon: 'fa-link',
++		text: '[[topic:backlink-by]]',
++	},
+ 	'post-queue': {
+ 		icon: 'fa-history',
+ 		text: '[[topic:queued-by]]',
+@@ -74,6 +79,9 @@ Events.get = async (tid, uid) => {
+ 	eventIds = eventIds.map(obj => obj.value);
+ 	let events = await db.getObjects(keys);
+ 	events = await modifyEvent({ tid, uid, eventIds, timestamps, events });
++	if (parseInt(meta.config.topicBacklinks, 10) !== 1) {
++		events = events.filter(event => event.type !== 'backlink');
++	}
+ 
+ 	return events;
+ };
+diff --git a/src/topics/posts.js b/src/topics/posts.js
+index 457e337fd..344401a15 100644
+--- a/src/topics/posts.js
++++ b/src/topics/posts.js
+@@ -4,6 +4,7 @@
+ const _ = require('lodash');
+ const validator = require('validator');
+ 
++const nconf = require('nconf');
+ const db = require('../database');
+ const user = require('../user');
+ const posts = require('../posts');
+@@ -12,6 +13,42 @@ const plugins = require('../plugins');
+ const utils = require('../../public/src/utils');
+ 
+ module.exports = function (Topics) {
++	Topics.syncBacklinks = async (postData) => {
++		if (!postData) {
++			throw new Error('[[error:invalid-data]]');
++		}
++		const content = typeof postData.content === 'string' ? postData.content : '';
++		const base = _.escapeRegExp(nconf.get('url'));
++		const regex = new RegExp(`(?:${base}|(?<![\\w/.:-]))/topic/(\\d+)(?:/[\\w-]*)?`, 'g');
++		const tids = _.uniq([...content.matchAll(regex)].map(m => parseInt(m[1], 10)));
++		if (!postData.pid) {
++			return 0;
++		}
++
++		const key = `pid:${postData.pid}:backlinks`;
++		const existing = (await db.getSortedSetRange(key, 0, -1)).map(Number);
++		const added = tids.filter(tid => !existing.includes(tid));
++		const removed = existing.filter(tid => !tids.includes(tid));
++		if (removed.length) {
++			await db.sortedSetRemove(key, removed);
++		}
++		if (!added.length) {
++			return 0;
++		}
++		await db.sortedSetAdd(key, added.map(() => Date.now()), added);
++
++		const targets = added.filter(tid => String(tid) !== String(postData.tid));
++		const exists = await Topics.exists(targets);
++		await Promise.all(targets.filter((tid, i) => exists[i]).map((tid) => {
++			const event = { type: 'backlink', href: `/post/${postData.pid}` };
++			if (postData.uid) {
++				event.uid = postData.uid;
++			}
++			return Topics.events.log(tid, event);
++		}));
++		return added.length;
++	};
++
+ 	Topics.onNewPostMade = async function (postData) {
+ 		await Topics.updateLastPostTime(postData.tid, postData.timestamp);
+ 		await Topics.addPostToTopic(postData.tid, postData);
+diff --git a/test/topics.js b/test/topics.js
+index de44b53ed..90ed0a457 100644
+--- a/test/topics.js
++++ b/test/topics.js
+@@ -52,6 +52,42 @@ describe('Topic\'s', () => {
+ 		};
+ 	});
+ 
++	describe('backlinks', () => {
++		it('should reject without data', async () => {
++			await assert.rejects(topics.syncBacklinks(), { message: '[[error:invalid-data]]' });
++		});
++
++		it('should return 0 when no topic is referenced', async () => {
++			assert.strictEqual(await topics.syncBacklinks({ pid: 99999, content: 'nothing' }), 0);
++		});
++
++		it('should create, hide and resync backlinks', async () => {
++			const a = await topics.post({ uid: adminUid, cid: categoryObj.cid, title: 'Backlink target', content: 'target content' });
++			const url = `${nconf.get('url')}/topic/${a.topicData.tid}/slug`;
++			const b = await topics.post({ uid: adminUid, cid: categoryObj.cid, title: 'Backlink source', content: `see ${url}` });
++			let events = await topics.events.get(a.topicData.tid, adminUid);
++			assert(events.some(e => e.type === 'backlink' && e.href === `/post/${b.postData.pid}`));
++			assert.deepStrictEqual(await db.getSortedSetRange(`pid:${b.postData.pid}:backlinks`, 0, -1), [String(a.topicData.tid)]);
++
++			await meta.configs.set('topicBacklinks', 0);
++			events = await topics.events.get(a.topicData.tid, adminUid);
++			assert(!events.some(e => e.type === 'backlink'));
++			await meta.configs.set('topicBacklinks', 1);
++
++			assert.strictEqual(await topics.syncBacklinks({ pid: b.postData.pid, content: 'gone' }), 0);
++			assert.deepStrictEqual(await db.getSortedSetRange(`pid:${b.postData.pid}:backlinks`, 0, -1), []);
++			events = await topics.events.get(a.topicData.tid, adminUid);
++			assert(events.some(e => e.type === 'backlink'));
++		});
++
++		it('should ignore self references', async () => {
++			const a = await topics.post({ uid: adminUid, cid: categoryObj.cid, title: 'Self ref', content: 'self content' });
++			await topics.syncBacklinks({ pid: a.postData.pid, tid: a.topicData.tid, content: `/topic/${a.topicData.tid}` });
++			const events = await topics.events.get(a.topicData.tid, adminUid);
++			assert(!events.some(e => e.type === 'backlink'));
++		});
++	});
++
+ 	describe('.post', () => {
+ 		it('should fail to create topic with invalid data', (done) => {
+ 			socketTopics.post({ uid: 0 }, null, (err) => {

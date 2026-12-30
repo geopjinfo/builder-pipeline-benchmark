@@ -1,0 +1,418 @@
+diff --git a/changelogs/fragments/worker-detach-stdio.yml b/changelogs/fragments/worker-detach-stdio.yml
+new file mode 100644
+index 0000000000..993e12bfeb
+--- /dev/null
++++ b/changelogs/fragments/worker-detach-stdio.yml
+@@ -0,0 +1,2 @@
++minor_changes:
++  - worker processes are now detached from the parent's standard input/output and run in their own session; ``TaskExecutor`` no longer takes ``new_stdin``.
+diff --git a/lib/ansible/executor/process/worker.py b/lib/ansible/executor/process/worker.py
+index f5e7b979f4..cf41c5575f 100644
+--- a/lib/ansible/executor/process/worker.py
++++ b/lib/ansible/executor/process/worker.py
+@@ -17,19 +17,32 @@
+ 
+ from __future__ import annotations
+ 
++import io
+ import os
+ import sys
+ import traceback
++import types
++import typing as t
+ 
+ from jinja2.exceptions import TemplateNotFound
+ from multiprocessing.queues import Queue
+ 
++from ansible import context
+ from ansible.errors import AnsibleConnectionFailure, AnsibleError
+ from ansible.executor.task_executor import TaskExecutor
+ from ansible.module_utils.common.text.converters import to_text
++from ansible.plugins.loader import init_plugin_loader
+ from ansible.utils.display import Display
+ from ansible.utils.multiprocessing import context as multiprocessing_context
+ 
++if t.TYPE_CHECKING:
++    from ansible.executor.task_queue_manager import FinalQueue
++    from ansible.inventory.host import Host
++    from ansible.parsing.dataloader import DataLoader
++    from ansible.playbook.play_context import PlayContext
++    from ansible.playbook.task import Task
++    from ansible.vars.manager import VariableManager
++
+ __all__ = ['WorkerProcess']
+ 
+ display = Display()
+@@ -53,7 +66,20 @@ class WorkerProcess(multiprocessing_context.Process):  # type: ignore[name-defin
+     for reading later.
+     """
+ 
+-    def __init__(self, final_q, task_vars, host, task, play_context, loader, variable_manager, shared_loader_obj, worker_id):
++    def __init__(
++        self,
++        *,
++        final_q: FinalQueue,
++        task_vars: dict,
++        host: Host,
++        task: Task,
++        play_context: PlayContext,
++        loader: DataLoader,
++        variable_manager: VariableManager,
++        shared_loader_obj: types.ModuleType,
++        worker_id: int,
++        cliargs: t.Mapping[str, t.Any],
++    ) -> None:
+ 
+         super(WorkerProcess, self).__init__()
+         # takes a task queue manager as the sole param:
+@@ -72,40 +98,35 @@ class WorkerProcess(multiprocessing_context.Process):  # type: ignore[name-defin
+ 
+         self.worker_queue = WorkerQueue(ctx=multiprocessing_context)
+         self.worker_id = worker_id
++        self._cliargs = cliargs
+ 
+-    def _save_stdin(self):
+-        self._new_stdin = None
+-        try:
+-            if sys.stdin.isatty() and sys.stdin.fileno() is not None:
+-                try:
+-                    self._new_stdin = os.fdopen(os.dup(sys.stdin.fileno()))
+-                except OSError:
+-                    # couldn't dupe stdin, most likely because it's
+-                    # not a valid file descriptor
+-                    pass
+-        except (AttributeError, ValueError):
+-            # couldn't get stdin's fileno
+-            pass
+-
+-        if self._new_stdin is None:
+-            self._new_stdin = open(os.devnull)
++    def start(self) -> None:
++        """Start the worker, holding the display lock so no thread is mid-write while forking."""
++        # FUTURE: this lock can be removed once a more generalized pre-fork thread pause is in place
++        with display._lock:
++            return super(WorkerProcess, self).start()
+ 
+-    def start(self):
++    def _detach(self) -> None:
+         """
+-        multiprocessing.Process replaces the worker's stdin with a new file
+-        but we wish to preserve it if it is connected to a terminal.
+-        Therefore dup a copy prior to calling the real start(),
+-        ensuring the descriptor is preserved somewhere in the new child, and
+-        make sure it is closed in the parent when start() completes.
++        Isolate this process from the parent's terminal: start a new session,
++        point fds 0-2 at the null device and swap the Python level streams.
+         """
++        os.setsid()
+ 
+-        self._save_stdin()
+-        # FUTURE: this lock can be removed once a more generalized pre-fork thread pause is in place
+-        with display._lock:
+-            try:
+-                return super(WorkerProcess, self).start()
+-            finally:
+-                self._new_stdin.close()
++        # Reopen the null device and put it over stdin/stdout/stderr
++        fd = os.open(os.devnull, os.O_RDWR)
++        os.dup2(fd, 0)
++        os.dup2(fd, 1)
++        os.dup2(fd, 2)
++        if fd > 2:
++            os.close(fd)
++
++        sys.stdout = io.StringIO()
++        sys.stderr = io.StringIO()
++
++        # reattach stdin to fd 0 and close it so reads fail fast instead of hanging
++        sys.stdin = os.fdopen(0, 'r', closefd=False)
++        sys.stdin.close()
+ 
+     def _hard_exit(self, e):
+         """
+@@ -135,6 +156,9 @@ class WorkerProcess(multiprocessing_context.Process):  # type: ignore[name-defin
+         a try/except added in far-away code can cause a crashed child process
+         to suddenly assume the role and prior state of its parent.
+         """
++        # Set the queue on Display so calls to Display.display are proxied over the queue
++        display.set_queue(self._final_q)
++        self._detach()
+         try:
+             return self._run()
+         except BaseException as e:
+@@ -165,8 +189,14 @@ class WorkerProcess(multiprocessing_context.Process):  # type: ignore[name-defin
+         # pr = cProfile.Profile()
+         # pr.enable()
+ 
+-        # Set the queue on Display so calls to Display.display are proxied over the queue
+-        display.set_queue(self._final_q)
++        if multiprocessing_context.get_start_method() != 'fork':
++            # a spawned/forkserver child does not share the parent's state
++            context.CLIARGS = self._cliargs
++            # Make sure plugin loader paths (collections) are set up in the new process
++            collections_path = context.CLIARGS.get('collections_path') or []
++            if not isinstance(collections_path, (list, tuple, set)):
++                collections_path = [collections_path]
++            init_plugin_loader(list(collections_path))
+ 
+         global current_worker
+         current_worker = self
+@@ -179,7 +209,6 @@ class WorkerProcess(multiprocessing_context.Process):  # type: ignore[name-defin
+                 self._task,
+                 self._task_vars,
+                 self._play_context,
+-                self._new_stdin,
+                 self._loader,
+                 self._shared_loader_obj,
+                 self._final_q,
+diff --git a/lib/ansible/executor/task_executor.py b/lib/ansible/executor/task_executor.py
+index 77fae99af3..f8e9fa93aa 100644
+--- a/lib/ansible/executor/task_executor.py
++++ b/lib/ansible/executor/task_executor.py
+@@ -92,12 +92,11 @@ class TaskExecutor:
+     class.
+     """
+ 
+-    def __init__(self, host, task, job_vars, play_context, new_stdin, loader, shared_loader_obj, final_q, variable_manager):
++    def __init__(self, host, task, job_vars, play_context, loader, shared_loader_obj, final_q, variable_manager):
+         self._host = host
+         self._task = task
+         self._job_vars = job_vars
+         self._play_context = play_context
+-        self._new_stdin = new_stdin
+         self._loader = loader
+         self._shared_loader_obj = shared_loader_obj
+         self._connection = None
+@@ -992,7 +991,6 @@ class TaskExecutor:
+         connection, plugin_load_context = self._shared_loader_obj.connection_loader.get_with_context(
+             conn_type,
+             self._play_context,
+-            self._new_stdin,
+             task_uuid=self._task._uuid,
+             ansible_playbook_pid=to_text(os.getppid())
+         )
+diff --git a/lib/ansible/executor/task_queue_manager.py b/lib/ansible/executor/task_queue_manager.py
+index d28f963aea..660ddbc4da 100644
+--- a/lib/ansible/executor/task_queue_manager.py
++++ b/lib/ansible/executor/task_queue_manager.py
+@@ -140,6 +140,10 @@ class TaskQueueManager:
+         self._run_tree = run_tree
+         self._forks = forks or 5
+ 
++        # forked workers must not inherit the parent's terminal descriptors
++        for fd in (0, 1, 2):
++            os.set_inheritable(fd, False)
++
+         self._callbacks_loaded = False
+         self._callback_plugins = []
+         self._start_at_done = False
+diff --git a/lib/ansible/plugins/strategy/__init__.py b/lib/ansible/plugins/strategy/__init__.py
+index 54721ad874..eff599ca6e 100644
+--- a/lib/ansible/plugins/strategy/__init__.py
++++ b/lib/ansible/plugins/strategy/__init__.py
+@@ -409,7 +409,16 @@ class StrategyBase:
+ 
+                     # Pass WorkerProcess its strategy worker number so it can send an identifier along with intra-task requests
+                     worker_prc = WorkerProcess(
+-                        self._final_q, task_vars, host, task, play_context, self._loader, self._variable_manager, plugin_loader, self._cur_worker,
++                        final_q=self._final_q,
++                        task_vars=task_vars,
++                        host=host,
++                        task=task,
++                        play_context=play_context,
++                        loader=self._loader,
++                        variable_manager=self._variable_manager,
++                        shared_loader_obj=plugin_loader,
++                        worker_id=self._cur_worker,
++                        cliargs=context.CLIARGS,
+                     )
+                     self._workers[self._cur_worker] = worker_prc
+                     self._tqm.send_callback('v2_runner_on_start', host, task)
+diff --git a/test/units/executor/process/test_worker_detach.py b/test/units/executor/process/test_worker_detach.py
+new file mode 100644
+index 0000000000..dd3f3f5f29
+--- /dev/null
++++ b/test/units/executor/process/test_worker_detach.py
+@@ -0,0 +1,49 @@
++from __future__ import annotations
++
++import io
++from unittest.mock import MagicMock, patch
++
++from ansible.executor.process import worker as worker_mod
++from ansible.executor.process.worker import WorkerProcess
++
++
++def _make(cliargs=None):
++    loader = MagicMock()
++    return WorkerProcess(
++        final_q=MagicMock(), task_vars={}, host=MagicMock(), task=MagicMock(), play_context=MagicMock(),
++        loader=loader, variable_manager=MagicMock(), shared_loader_obj=MagicMock(), worker_id=0,
++        cliargs=cliargs or {},
++    )
++
++
++def test_detach():
++    w = _make()
++    with patch('os.setsid') as setsid, patch('os.open', return_value=7) as op, patch('os.dup2') as dup2, \
++            patch('os.close'), patch('os.fdopen') as fdopen, patch('sys.stdout'), patch('sys.stderr'), patch('sys.stdin'):
++        w._detach()
++        import sys
++        assert isinstance(sys.stdout, io.StringIO) and isinstance(sys.stderr, io.StringIO)
++    setsid.assert_called_once()
++    assert op.call_args[0][0] == '/dev/null'
++    assert [c[0] for c in dup2.call_args_list] == [(7, 0), (7, 1), (7, 2)]
++    fdopen.return_value.close.assert_called_once()
++
++
++def test_run_order():
++    w = _make()
++    calls = MagicMock()
++    with patch.object(worker_mod.display, 'set_queue', calls.q), patch.object(w, '_detach', calls.d), patch.object(w, '_run', calls.r), \
++            patch('sys.stdout'), patch('sys.stderr'):
++        w.run()
++    assert [c[0] for c in calls.mock_calls[:3]] == ['q', 'd', 'r']
++
++
++def test_run_non_fork():
++    w = _make({'collections_path': '/custom/path'})
++    with patch.object(worker_mod.multiprocessing_context, 'get_start_method', return_value='spawn'), \
++            patch.object(worker_mod, 'init_plugin_loader') as init, patch.object(worker_mod, 'TaskExecutor'), \
++            patch.object(worker_mod.display, 'set_queue'), \
++            patch.object(worker_mod.context, 'CLIARGS', {}):
++        w._run()
++        assert worker_mod.context.CLIARGS is w._cliargs
++    init.assert_called_once_with(['/custom/path'])
+diff --git a/test/units/executor/test_task_executor.py b/test/units/executor/test_task_executor.py
+index 8f95d801db..2540d2b43f 100644
+--- a/test/units/executor/test_task_executor.py
++++ b/test/units/executor/test_task_executor.py
+@@ -42,7 +42,6 @@ class TestTaskExecutor(unittest.TestCase):
+         mock_task = MagicMock()
+         mock_play_context = MagicMock()
+         mock_shared_loader = MagicMock()
+-        new_stdin = None
+         job_vars = dict()
+         mock_queue = MagicMock()
+         te = TaskExecutor(
+@@ -50,7 +49,6 @@ class TestTaskExecutor(unittest.TestCase):
+             task=mock_task,
+             job_vars=job_vars,
+             play_context=mock_play_context,
+-            new_stdin=new_stdin,
+             loader=fake_loader,
+             shared_loader_obj=mock_shared_loader,
+             final_q=mock_queue,
+@@ -70,7 +68,6 @@ class TestTaskExecutor(unittest.TestCase):
+         mock_shared_loader = MagicMock()
+         mock_queue = MagicMock()
+ 
+-        new_stdin = None
+         job_vars = dict()
+ 
+         te = TaskExecutor(
+@@ -78,7 +75,6 @@ class TestTaskExecutor(unittest.TestCase):
+             task=mock_task,
+             job_vars=job_vars,
+             play_context=mock_play_context,
+-            new_stdin=new_stdin,
+             loader=fake_loader,
+             shared_loader_obj=mock_shared_loader,
+             final_q=mock_queue,
+@@ -101,7 +97,7 @@ class TestTaskExecutor(unittest.TestCase):
+         self.assertIn("failed", res)
+ 
+     def test_task_executor_run_clean_res(self):
+-        te = TaskExecutor(None, MagicMock(), None, None, None, None, None, None, None)
++        te = TaskExecutor(None, MagicMock(), None, None, None, None, None, None)
+         te._get_loop_items = MagicMock(return_value=[1])
+         te._run_loop = MagicMock(
+             return_value=[
+@@ -136,7 +132,6 @@ class TestTaskExecutor(unittest.TestCase):
+         mock_shared_loader = MagicMock()
+         mock_shared_loader.lookup_loader = lookup_loader
+ 
+-        new_stdin = None
+         job_vars = dict()
+         mock_queue = MagicMock()
+ 
+@@ -145,7 +140,6 @@ class TestTaskExecutor(unittest.TestCase):
+             task=mock_task,
+             job_vars=job_vars,
+             play_context=mock_play_context,
+-            new_stdin=new_stdin,
+             loader=fake_loader,
+             shared_loader_obj=mock_shared_loader,
+             final_q=mock_queue,
+@@ -176,7 +170,6 @@ class TestTaskExecutor(unittest.TestCase):
+         mock_shared_loader = MagicMock()
+         mock_queue = MagicMock()
+ 
+-        new_stdin = None
+         job_vars = dict()
+ 
+         te = TaskExecutor(
+@@ -184,7 +177,6 @@ class TestTaskExecutor(unittest.TestCase):
+             task=mock_task,
+             job_vars=job_vars,
+             play_context=mock_play_context,
+-            new_stdin=new_stdin,
+             loader=fake_loader,
+             shared_loader_obj=mock_shared_loader,
+             final_q=mock_queue,
+@@ -205,7 +197,6 @@ class TestTaskExecutor(unittest.TestCase):
+             task=MagicMock(),
+             job_vars={},
+             play_context=MagicMock(),
+-            new_stdin=None,
+             loader=DictDataLoader({}),
+             shared_loader_obj=MagicMock(),
+             final_q=MagicMock(),
+@@ -242,7 +233,6 @@ class TestTaskExecutor(unittest.TestCase):
+             task=MagicMock(),
+             job_vars={},
+             play_context=MagicMock(),
+-            new_stdin=None,
+             loader=DictDataLoader({}),
+             shared_loader_obj=MagicMock(),
+             final_q=MagicMock(),
+@@ -281,7 +271,6 @@ class TestTaskExecutor(unittest.TestCase):
+             task=MagicMock(),
+             job_vars={},
+             play_context=MagicMock(),
+-            new_stdin=None,
+             loader=DictDataLoader({}),
+             shared_loader_obj=MagicMock(),
+             final_q=MagicMock(),
+@@ -358,7 +347,6 @@ class TestTaskExecutor(unittest.TestCase):
+         mock_vm.get_delegated_vars_and_hostname.return_value = {}, None
+ 
+         shared_loader = MagicMock()
+-        new_stdin = None
+         job_vars = dict(omit="XXXXXXXXXXXXXXXXXXX")
+ 
+         te = TaskExecutor(
+@@ -366,7 +354,6 @@ class TestTaskExecutor(unittest.TestCase):
+             task=mock_task,
+             job_vars=job_vars,
+             play_context=mock_play_context,
+-            new_stdin=new_stdin,
+             loader=fake_loader,
+             shared_loader_obj=shared_loader,
+             final_q=mock_queue,
+@@ -415,7 +402,6 @@ class TestTaskExecutor(unittest.TestCase):
+         shared_loader = MagicMock()
+         shared_loader.action_loader = action_loader
+ 
+-        new_stdin = None
+         job_vars = dict(omit="XXXXXXXXXXXXXXXXXXX")
+ 
+         te = TaskExecutor(
+@@ -423,7 +409,6 @@ class TestTaskExecutor(unittest.TestCase):
+             task=mock_task,
+             job_vars=job_vars,
+             play_context=mock_play_context,
+-            new_stdin=new_stdin,
+             loader=fake_loader,
+             shared_loader_obj=shared_loader,
+             final_q=mock_queue,

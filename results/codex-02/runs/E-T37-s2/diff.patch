@@ -1,0 +1,1351 @@
+diff --git a/README.md b/README.md
+index 472eb39..f00a0a9 100644
+--- a/README.md
++++ b/README.md
+@@ -38,9 +38,20 @@ is empty, a bootstrap admin key is issued and printed. Every request except `GET
+ | `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error`, `silent` |
+ | `JOB_POLL_INTERVAL_MS` | `500` | Queue poll interval |
+ | `JOB_CONCURRENCY` | `2` | Jobs processed at once |
++| `RATE_LIMIT_WRITES_PER_MINUTE` | `120` | POST, PATCH, PUT and DELETE requests per authenticated key per minute |
++| `RATE_LIMIT_FAILED_AUTH_PER_MINUTE` | `20` | Missing, unknown or revoked keys per client address per minute |
++
++Both limits accept non-negative integers. Set either to `0` to disable it. The server counts requests in aligned
++one-minute windows per process. Writes carry `ratelimit-limit` and `ratelimit-remaining` when enabled. Excess
++requests receive 429 `rate_limited` with `retry-after` in seconds. Failed authentication never consumes a key's
++write budget. Public endpoints are exempt. Embedded callers can pass `rateLimit: { writesPerMinute, failedAuthPerMinute }`
++to `buildApp`. Omitting it disables both limits and their headers.
+ 
+ ## Routes
+ 
++Viewers may read every resource. Operators and admins may also perform all writes, including issuing and revoking
++API keys. Authenticated requests to routes missing a permission declaration receive 403 unless explicitly public.
++
+ Every module has the same shape; `GET /openapi.json` lists all of them with their schemas.
+ 
+ | Method | Path | Description |
+@@ -71,9 +82,11 @@ Extra routes worth knowing:
+ | `POST` | `/statements/:id/refresh`, `/reconciliations/:id/refresh` | Recompute from the entries |
+ | `GET` | `/exchange-rates/convert?from&to&amountCents&asOf` | Convert with the latest rate on or before the date |
+ | `POST` | `/recurring-rules/:id/run`, `/recurring-rules/run-due` | Materialize entries now |
++| `POST` | `/webhooks/:id/rotate-secret` | Requires `webhooks:write`. Returns `{ id, secret }` once. Single and batch creation also return each signing secret once. Rotation immediately changes the signing key for deliveries and pings. |
+ | `POST` | `/webhooks/dispatch`, `/webhooks/:id/ping` | Deliver pending events; send a test event |
+ | `GET` | `/webhooks/:id/deliveries` | Delivery log of one webhook |
+ | `GET` | `/tags/:id/entries`, `POST`/`DELETE /tags/:id/entries/:entryId` | Tag an entry |
++| `POST` | `/attachments`, `/notes` and their `/batch` routes | The `entityId` must identify an existing row of the declared type. Both accept entry, invoice and counterparty. Attachments also accept payment and notes also accept account. An invalid reference rejects the entire request with 400 `validation_error`. |
+ | `GET` | `/attachments/by-entity/:entityType/:entityId` | Attachments of one entity |
+ | `GET` | `/audit`, `/audit/:entityType/:entityId` | Who changed what |
+ | `GET` | `/events`, `/events/stats`, `/events/for/:entityType/:entityId`; `POST /events/:id/republish` | The outbox |
+diff --git a/docs/ARCHITECTURE.md b/docs/ARCHITECTURE.md
+index f871e16..f3db6a1 100644
+--- a/docs/ARCHITECTURE.md
++++ b/docs/ARCHITECTURE.md
+@@ -21,7 +21,7 @@ src/
+ ## Request path
+ 
+ `server.ts` builds the app (`buildApp`) and starts the queue and the scheduler. A request passes the request-id
+-plugin, the optional rate limiter, then `registerAuth` (401 then 403), then the route. The route parses with zod,
++plugin, then `registerAuth` (authentication, optional per-address failure or per-key write limits, permissions), then the route. The route parses with zod,
+ calls one service method, and maps the result to a status. The error handler turns `AppError` into the catalogue
+ body and anything else into `internal_error`.
+ 
+@@ -77,4 +77,4 @@ load tests in `test/load/` start workers against one file.
+ `npm test` runs every `test/**/*.test.ts` with `node:test` through `tsx`. `createTestApp()` gives an in-memory
+ database, a manual clock fixed at 2024-06-15T12:00:00Z and an admin key; `ctx.as(role)` gives a key with another
+ role. Module tests use HTTP (`app.inject`) only. The OpenAPI test compares the route table with the document; the
+-permissions test lists routes without a permission entry.
++permissions tests check the registered routes and deny access when a permission is missing.
+diff --git a/docs/CONVENTIONS.md b/docs/CONVENTIONS.md
+index 2f4bab0..2b823ea 100644
+--- a/docs/CONVENTIONS.md
++++ b/docs/CONVENTIONS.md
+@@ -30,7 +30,7 @@ Services talk to other modules through `deps.repos.<module>` only. A service nev
+ - Every module has `POST /<key>`, `POST /<key>/batch`, `GET /<key>`, `GET /<key>/:id`, `PATCH /<key>/:id` and
+   `DELETE /<key>/:id`. Extra routes are nested under the resource: `GET /invoices/:id/balance`.
+ - A state change is `POST /<key>/:id/<verb>`: `issue`, `pay`, `void`, `close`, `complete`, `settle`, `fail`.
+-- Every route declares `config.permission` (section 4) or `config.public`. A route without either is a defect.
++- Every route declares `config.permission` (section 4) or `config.public`. A route without either refuses authenticated requests with 403.
+ - Bodies are parsed with `parseWith(schema, body, subject)`; schemas are `.strict()`, so an unknown field is a
+   `validation_error` with path `(root)`.
+ - Lists answer `{ data, pagination: { limit, offset, total, hasMore } }`. `limit` defaults to 20 and is at most 100.
+@@ -53,7 +53,7 @@ Every request except `/health`, `/openapi.json` and `/metrics` carries `x-api-ke
+ viewer) is checked against the route's `config.permission`, a key of `permissionKeys` in `src/core/permissions.ts`
+ (PERMISSIONS.md). Read routes declare `<module>:read`; writes and transitions declare `<module>:write`.
+ 
+-A missing or unknown key is 401 before any permission check. The 401 body never says whether the route exists.
++Missing, unknown and revoked keys receive 401 before permission checks, or 429 over the failed authentication limit. The 401 body never says whether the route exists.
+ 
+ ## 5. Writes
+ 
+@@ -72,7 +72,7 @@ A missing or unknown key is 401 before any permission check. The 401 body never
+ - A list route runs at most two SQL statements per request: one count and one page. Relations are not expanded.
+ - A detail route runs one statement for the entity and at most one per declared relation.
+ - `queryCounter(db)` counts statements per connection; tests of the budget reset it before the request.
+-- The rate limiter (`src/api/plugins/rate-limit.ts`) is optional and counts writes per key in aligned windows. When it
++- The rate limiter (`src/api/plugins/rate-limit.ts`) counts writes per verified key and failed authentication per address in separate aligned one-minute windows when enabled. When it
+   refuses, the answer is `rate_limited` (429) with `retry-after` and the `ratelimit-*` headers.
+ 
+ ## 7. Documentation
+diff --git a/docs/ERROR_CODES.md b/docs/ERROR_CODES.md
+index 58c93bf..89726f6 100644
+--- a/docs/ERROR_CODES.md
++++ b/docs/ERROR_CODES.md
+@@ -9,7 +9,7 @@ a new code is added there first.
+ | `bad_request` | 400 | The body could not be read: not JSON, too large, wrong media type | none |
+ | `validation_error` | 400 | A field failed validation, including an unknown field or a missing relation | `[{ path, message }]` |
+ | `unauthorized` | 401 | No `x-api-key`, an unknown key or a revoked key | none |
+-| `forbidden` | 403 | The key's role lacks the permission the route declares | none |
++| `forbidden` | 403 | The role lacks the required permission or the protected route declares none | none |
+ | `not_found` | 404 | No row with that id, or no route | none |
+ | `conflict` | 409 | A uniqueness or state conflict that has no specific code | varies |
+ | `duplicate_name` | 409 | A row with that name exists | `{ resource, name }` |
+@@ -20,7 +20,7 @@ a new code is added there first.
+ | `insufficient_funds` | 422 | A strict account would go negative | `{ accountId, balanceCents, amountCents }` |
+ | `amount_exceeds_balance` | 422 | A payment is larger than what the invoice still owes | `{ remainingCents, amountCents }` |
+ | `idempotency_mismatch` | 422 | The Idempotency-Key was used with another body | `{ key }` |
+-| `rate_limited` | 429 | The key used its write budget for the window | `{ limit, retryAfterSeconds }` |
++| `rate_limited` | 429 | The key exhausted its write budget or the address exhausted its failed authentication budget | `{ limit, retryAfterSeconds }` |
+ | `internal_error` | 500 | Anything the handler did not expect; logged with the request id | none |
+ 
+ Rules:
+diff --git a/docs/PERMISSIONS.md b/docs/PERMISSIONS.md
+index acbf98a..bf73907 100644
+--- a/docs/PERMISSIONS.md
++++ b/docs/PERMISSIONS.md
+@@ -7,7 +7,7 @@ whether the role holds it. The permission keys are `<module>:read` and `<module>
+ | Role | Holds |
+ |---|---|
+ | `admin` | every permission |
+-| `operator` | every permission except `api-keys:write` |
++| `operator` | every permission |
+ | `viewer` | every `:read` permission |
+ 
+ What each permission covers:
+@@ -24,11 +24,11 @@ What each permission covers:
+ 
+ Order of checks on a request:
+ 
+-1. `x-api-key` present and known, else 401.
+-2. The route's `config.permission` granted to the key's role, else 403.
+-3. The body is parsed, else 400.
++1. A missing, unknown or revoked `x-api-key` receives 401, or 429 when the address exceeds its failure limit.
++2. A verified write over the key’s budget receives 429.
++3. The route's `config.permission` granted to the key's role, else 403.
++4. The body is parsed, else 400.
+ 
+ Public routes (`config.public`): `GET /health`, `GET /openapi.json`, `GET /metrics`.
+ 
+-A route without `config.permission` or `config.public` accepts any authenticated key. CONVENTIONS.md section 2 makes
+-that a defect; `test/integration/permissions.test.ts` lists the routes that still have it.
++A route without `config.permission` or `config.public` refuses all authenticated keys with 403.
+diff --git a/src/api/app.ts b/src/api/app.ts
+index c63b08f..6029f42 100644
+--- a/src/api/app.ts
++++ b/src/api/app.ts
+@@ -20,6 +20,7 @@ import {
+   type Repositories,
+   type Services,
+ } from '../modules/index.js';
++import type { Config } from '../shared/config.js';
+ import { systemClock, type Clock } from '../shared/clock.js';
+ import { createLogger, type Logger } from '../shared/logger.js';
+ 
+@@ -31,6 +32,7 @@ export interface BuildAppOptions {
+   logger?: Logger;
+   version?: string;
+   migrate?: boolean;
++  rateLimit?: Config['rateLimit'];
+ }
+ 
+ declare module 'fastify' {
+@@ -81,7 +83,7 @@ export function buildApp(options: BuildAppOptions): LedgerApp {
+   }
+   registerRequestId(app);
+   registerErrorHandler(app, logger);
+-  registerAuth(app, { apiKeys: repos.apiKeys });
++  registerAuth(app, { apiKeys: repos.apiKeys, clock, rateLimit: options.rateLimit });
+ 
+   app.addHook('onResponse', async (request, reply) => {
+     logger.debug('request completed', {
+diff --git a/src/api/plugins/auth.ts b/src/api/plugins/auth.ts
+index 2567b7e..3ec138c 100644
+--- a/src/api/plugins/auth.ts
++++ b/src/api/plugins/auth.ts
+@@ -1,5 +1,8 @@
+ import type { FastifyInstance, FastifyRequest } from 'fastify';
+ import { ForbiddenError, UnauthorizedError } from '../../shared/errors.js';
++import { createBudget, writeMethods } from './rate-limit.js';
++import type { Config } from '../../shared/config.js';
++import type { Clock } from '../../shared/clock.js';
+ import { grants, type PermissionKey } from '../../core/permissions.js';
+ import type { Actor } from '../../core/audit.js';
+ import type { ApiKey, ApiKeyRepository } from '../../modules/api-keys/repository.js';
+@@ -12,7 +15,7 @@ declare module 'fastify' {
+     actor: Actor;
+   }
+   interface FastifyContextConfig {
+-    /** `GET /health` only. */
++    /** `GET /health` and `GET /openapi.json`. */
+     public?: boolean;
+     /** The permission the route needs (CONVENTIONS.md §2). Every route declares one. */
+     permission?: PermissionKey;
+@@ -21,6 +24,8 @@ declare module 'fastify' {
+ 
+ export interface AuthOptions {
+   apiKeys: ApiKeyRepository;
++  clock: Clock;
++  rateLimit: Config['rateLimit'] | undefined;
+ }
+ 
+ function readHeader(request: FastifyRequest): string | undefined {
+@@ -49,9 +54,7 @@ export function authenticate(apiKeys: ApiKeyRepository, secret: string | undefin
+ 
+ export function authorize(key: ApiKey, permission: PermissionKey | undefined): void {
+   if (permission === undefined) {
+-    // A route without a declared permission is open to every authenticated key. CONVENTIONS.md §2 says every
+-    // route declares one; this branch exists for routes written before the catalogue.
+-    return;
++    throw new ForbiddenError('Missing route permission');
+   }
+   if (!grants(key.role, permission)) {
+     throw new ForbiddenError(`This API key (${key.role}) lacks ${permission}`);
+@@ -62,12 +65,23 @@ export function registerAuth(app: FastifyInstance, options: AuthOptions): void {
+   app.decorateRequest('apiKey', null);
+   app.decorateRequest('actor', null as unknown as Actor);
+ 
+-  app.addHook('onRequest', async (request) => {
++  const limits = options.rateLimit;
++  const writes = limits?.writesPerMinute ? createBudget(options.clock, limits.writesPerMinute) : undefined;
++  const failures = limits?.failedAuthPerMinute ? createBudget(options.clock, limits.failedAuthPerMinute) : undefined;
++  app.addHook('onRequest', async (request, reply) => {
+     if (request.routeOptions.config.public) {
+       request.actor = { kind: 'system', id: 'anonymous' };
+       return;
+     }
+-    const key = authenticate(options.apiKeys, readHeader(request));
++    let key: ApiKey;
++    try {
++      key = authenticate(options.apiKeys, readHeader(request));
++    } catch (error) {
++      if (!request.is404 && error instanceof UnauthorizedError) failures?.consume(request.ip, reply);
++      throw error;
++    }
++    if (request.is404) return;
++    if (writeMethods.includes(request.method)) writes?.consume(key.id, reply);
+     authorize(key, request.routeOptions.config.permission);
+     options.apiKeys.touch(key.id);
+     request.apiKey = key;
+diff --git a/src/api/plugins/rate-limit.ts b/src/api/plugins/rate-limit.ts
+index 56766e6..2b3cb22 100644
+--- a/src/api/plugins/rate-limit.ts
++++ b/src/api/plugins/rate-limit.ts
+@@ -1,11 +1,8 @@
+-import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
++import type { FastifyInstance, FastifyReply } from 'fastify';
+ import type { Clock } from '../../shared/clock.js';
+ import { RateLimitedError } from '../../shared/errors.js';
+ 
+-/**
+- * A fixed-window limiter per API key (anonymous requests share one bucket keyed by address). Windows are aligned to
+- * the clock, so every key resets at the same second. Off unless `registerRateLimit` is called (CONVENTIONS.md §6).
+- */
++/** Fixed windows align to the injected clock. Each budget tracks verified key IDs or client addresses. */
+ export interface RateLimitOptions {
+   clock: Clock;
+   /** Requests allowed per window per key. */
+@@ -80,38 +77,34 @@ export class RateLimiter {
+   }
+ }
+ 
+-function keyFor(request: FastifyRequest): string {
+-  const apiKey = request.headers['x-api-key'];
+-  if (typeof apiKey === 'string' && apiKey.length > 0) {
+-    return `key:${apiKey.slice(-12)}`;
++export function createBudget(clock: Clock, limit: number, windowSeconds = 60) {
++  const limiter = new RateLimiter({ clock, limit, windowSeconds });
++  let requests = 0;
++  function consume(key: string, reply: FastifyReply): void {
++    if (++requests % 1000 === 0) limiter.sweep();
++    const decision = limiter.take(key);
++    reply.header('ratelimit-limit', String(decision.limit));
++    reply.header('ratelimit-remaining', String(decision.remaining));
++    reply.header('ratelimit-reset', String(Math.ceil((decision.resetAt - clock.now().getTime()) / 1000)));
++    if (!decision.allowed) {
++      reply.header('retry-after', String(decision.retryAfterSeconds));
++      throw new RateLimitedError(decision.limit, decision.retryAfterSeconds);
++    }
+   }
+-  return `ip:${request.ip}`;
++  return { limiter, consume };
+ }
+ 
+-function setHeaders(reply: FastifyReply, decision: RateLimitDecision): void {
+-  reply.header('ratelimit-limit', String(decision.limit));
+-  reply.header('ratelimit-remaining', String(decision.remaining));
+-  reply.header('ratelimit-reset', String(Math.ceil((decision.resetAt - Date.now()) / 1000)));
+-}
++export const writeMethods = ['POST', 'PATCH', 'PUT', 'DELETE'];
+ 
+ export function registerRateLimit(app: FastifyInstance, options: RateLimitOptions): RateLimiter {
+-  const limiter = new RateLimiter(options);
+-  const methods = new Set(options.methods ?? ['POST', 'PATCH', 'PUT', 'DELETE']);
++  const { limiter, consume } = createBudget(options.clock, options.limit, options.windowSeconds);
++  const methods = new Set(options.methods ?? writeMethods);
+   const exempt = options.exemptPrefixes ?? ['/health', '/openapi.json'];
+-  let requests = 0;
+   app.addHook('onRequest', async (request, reply) => {
+     if (!methods.has(request.method) || exempt.some((prefix) => request.url.startsWith(prefix))) {
+       return;
+     }
+-    if (++requests % 1000 === 0) {
+-      limiter.sweep();
+-    }
+-    const decision = limiter.take(keyFor(request));
+-    setHeaders(reply, decision);
+-    if (!decision.allowed) {
+-      reply.header('retry-after', String(decision.retryAfterSeconds));
+-      throw new RateLimitedError(decision.limit, decision.retryAfterSeconds);
+-    }
++    if (request.apiKey) consume(request.apiKey.id, reply);
+   });
+   return limiter;
+ }
+diff --git a/src/api/server.ts b/src/api/server.ts
+index 9de81bc..1f16281 100644
+--- a/src/api/server.ts
++++ b/src/api/server.ts
+@@ -11,7 +11,7 @@ async function main(): Promise<void> {
+   const config = loadConfig();
+   const logger = createLogger(config.logLevel);
+   const db = openDatabase({ path: config.databasePath });
+-  const app = buildApp({ db, logger });
++  const app = buildApp({ db, logger, rateLimit: config.rateLimit });
+ 
+   if (app.repos.apiKeys.count() === 0) {
+     const issued = app.repos.apiKeys.issue('bootstrap', 'admin');
+diff --git a/src/client/webhooks.ts b/src/client/webhooks.ts
+index 62e3f9b..ef105e6 100644
+--- a/src/client/webhooks.ts
++++ b/src/client/webhooks.ts
+@@ -2,6 +2,8 @@ import type { ListResponse } from '../core/schemas.js';
+ import type { Webhook, CreateWebhookInput, UpdateWebhookInput, ListWebhooksQuery } from '../modules/webhooks/index.js';
+ import type { HttpClient } from './http.js';
+ 
++type PublicWebhook = Omit<Webhook, 'secret'>;
++
+ export type ListWebhooksParams = Partial<ListWebhooksQuery>;
+ 
+ export interface CreateWebhookOptions {
+@@ -13,12 +15,12 @@ export interface CreateWebhookOptions {
+ export class WebhooksClient {
+   constructor(private readonly http: HttpClient) {}
+ 
+-  list(params: ListWebhooksParams = {}): Promise<ListResponse<Webhook>> {
+-    return this.http.get<ListResponse<Webhook>>('/webhooks', params as Record<string, string | number | boolean | undefined>);
++  list(params: ListWebhooksParams = {}): Promise<ListResponse<PublicWebhook>> {
++    return this.http.get<ListResponse<PublicWebhook>>('/webhooks', params as Record<string, string | number | boolean | undefined>);
+   }
+ 
+-  get(id: string): Promise<Webhook> {
+-    return this.http.get<Webhook>(`/webhooks/${encodeURIComponent(id)}`);
++  get(id: string): Promise<PublicWebhook> {
++    return this.http.get<PublicWebhook>(`/webhooks/${encodeURIComponent(id)}`);
+   }
+ 
+   create(input: CreateWebhookInput, options: CreateWebhookOptions = {}): Promise<Webhook> {
+@@ -33,8 +35,8 @@ export class WebhooksClient {
+     return this.http.post<{ data: Webhook[] }>('/webhooks/batch', inputs).then((r) => r.data);
+   }
+ 
+-  update(id: string, input: UpdateWebhookInput): Promise<Webhook> {
+-    return this.http.patch<Webhook>(`/webhooks/${encodeURIComponent(id)}`, input);
++  update(id: string, input: UpdateWebhookInput): Promise<PublicWebhook> {
++    return this.http.patch<PublicWebhook>(`/webhooks/${encodeURIComponent(id)}`, input);
+   }
+ 
+   delete(id: string): Promise<void> {
+diff --git a/src/core/migrations.ts b/src/core/migrations.ts
+index 5b940c7..24432d2 100644
+--- a/src/core/migrations.ts
++++ b/src/core/migrations.ts
+@@ -10,12 +10,22 @@ export interface Migration {
+   up: string;
+ }
+ 
++const redactWebhookAudit = {
++  version: 103,
++  name: 'redact_webhook_audit',
++  up: `
++    UPDATE audit_log SET before_json = json_remove(before_json, '$.secret'),
++                         after_json = json_remove(after_json, '$.secret')
++    WHERE entity_type = 'webhook';
++  `,
++};
++
+ /**
+  * Every migration the service knows, in version order. Module migrations carry versions 1 to 99 (one per module,
+  * see src/modules/index.ts); core tables start at 100. A migration is never edited once it has shipped: a schema
+  * change is a new version (CONVENTIONS.md §3).
+  */
+-export const migrations: Migration[] = [...moduleMigrations, auditMigration, eventsMigration, idempotencyMigration].sort(
++export const migrations: Migration[] = [...moduleMigrations, auditMigration, eventsMigration, idempotencyMigration, redactWebhookAudit].sort(
+   (a, b) => a.version - b.version,
+ );
+ 
+diff --git a/src/core/permissions.ts b/src/core/permissions.ts
+index f951fc3..d625d96 100644
+--- a/src/core/permissions.ts
++++ b/src/core/permissions.ts
+@@ -35,15 +35,9 @@ export type Role = (typeof roles)[number];
+ 
+ const readOnly = new Set<PermissionKey>(permissionKeys.filter((key) => key.endsWith(':read')));
+ 
+-/** admin: everything · operator: everything except key management · viewer: every `:read` key */
++/** admin and operator: everything · viewer: every `:read` key */
+ export function grants(role: Role, permission: PermissionKey): boolean {
+-  if (role === 'admin') {
+-    return true;
+-  }
+-  if (role === 'operator') {
+-    return permission !== 'api-keys:write';
+-  }
+-  return readOnly.has(permission);
++  return role === 'admin' || role === 'operator' || readOnly.has(permission);
+ }
+ 
+ export function isPermissionKey(value: string): value is PermissionKey {
+diff --git a/src/modules/attachments/service.ts b/src/modules/attachments/service.ts
+index 1f23a05..80b1430 100644
+--- a/src/modules/attachments/service.ts
++++ b/src/modules/attachments/service.ts
+@@ -2,7 +2,7 @@ import { transaction, type Database } from '../../core/db.js';
+ import type { Actor, AuditLog } from '../../core/audit.js';
+ import type { EventOutbox } from '../../core/events.js';
+ import type { Page, PageResult } from '../../core/schemas.js';
+-import { NotFoundError } from '../../shared/errors.js';
++import { NotFoundError, ValidationError } from '../../shared/errors.js';
+ import type { Clock } from '../../shared/clock.js';
+ import type { Repositories } from '../index.js';
+ import type { Attachment, AttachmentFilter } from './repository.js';
+@@ -38,6 +38,11 @@ export class AttachmentService {
+   create(input: CreateAttachmentInput, actor: Actor, requestId: string | null): Attachment {
+ 
+     return transaction(this.deps.db, () => {
++      const { repos } = this.deps;
++      const targets = { entry: repos.entries, invoice: repos.invoices, counterparty: repos.counterparties, payment: repos.payments };
++      if (!targets[input.entityType].findById(input.entityId)) {
++        throw new ValidationError('Invalid attachment', [{ path: 'entityId', message: `${input.entityType} does not exist` }]);
++      }
+       const created = this.deps.repos.attachments.create(input);
+       return created;
+     });
+diff --git a/src/modules/categories/openapi.ts b/src/modules/categories/openapi.ts
+index f6419fa..c4a2992 100644
+--- a/src/modules/categories/openapi.ts
++++ b/src/modules/categories/openapi.ts
+@@ -205,6 +205,7 @@ export const docs: ModuleDocs = {
+         operationId: 'updateCategory',
+         summary: 'Change a category',
+         tags: ['categories'],
++        'x-permission': 'categories:write',
+         parameters: [idParameter],
+         requestBody: { required: true, content: { 'application/json': { schema: ref('UpdateCategoryInput') } } },
+         responses: {
+@@ -216,6 +217,7 @@ export const docs: ModuleDocs = {
+         operationId: 'deleteCategory',
+         summary: 'Delete a category',
+         tags: ['categories'],
++        'x-permission': 'categories:write',
+         parameters: [idParameter],
+         responses: {
+           '204': { description: 'Deleted' },
+diff --git a/src/modules/categories/routes.ts b/src/modules/categories/routes.ts
+index 3e7a2e3..0452f13 100644
+--- a/src/modules/categories/routes.ts
++++ b/src/modules/categories/routes.ts
+@@ -33,13 +33,13 @@ export function registerCategoryRoutes(app: FastifyInstance, context: ModuleCont
+     return service.get(id);
+   });
+ 
+-  app.patch('/categories/:id', async (request) => {
++  app.patch('/categories/:id', { config: { permission: 'categories:write' } }, async (request) => {
+     const { id } = parseWith(idParamSchema, request.params, 'category id');
+     const input = parseWith(updateCategorySchema, request.body, 'category');
+     return service.update(id, input, request.actor, request.id);
+   });
+ 
+-  app.delete('/categories/:id', async (request, reply) => {
++  app.delete('/categories/:id', { config: { permission: 'categories:write' } }, async (request, reply) => {
+     const { id } = parseWith(idParamSchema, request.params, 'category id');
+     service.delete(id, request.actor, request.id);
+     return reply.status(204).send();
+diff --git a/src/modules/notes/openapi.ts b/src/modules/notes/openapi.ts
+index 8cdb3cd..3d0cb48 100644
+--- a/src/modules/notes/openapi.ts
++++ b/src/modules/notes/openapi.ts
+@@ -117,6 +117,7 @@ export const docs: ModuleDocs = {
+         operationId: 'createNote',
+         summary: 'Create a note',
+         tags: ['notes'],
++        'x-permission': 'notes:write',
+         requestBody: { required: true, content: { 'application/json': { schema: ref('CreateNoteInput') } } },
+         responses: {
+           '201': jsonResponse('The created note', ref('Note')),
+@@ -143,6 +144,7 @@ export const docs: ModuleDocs = {
+         operationId: 'batchCreateNotes',
+         summary: 'Create up to 100 notes in one transaction',
+         tags: ['notes'],
++        'x-permission': 'notes:write',
+         requestBody: { required: true, content: { 'application/json': { schema: { type: 'array', items: ref('CreateNoteInput'), minItems: 1, maxItems: 100 } } } },
+         responses: {
+           '201': jsonResponse('The created notes, in request order', { type: 'object', required: ['data'], properties: { data: { type: 'array', items: ref('Note') } } }),
+diff --git a/src/modules/notes/routes.ts b/src/modules/notes/routes.ts
+index c7494d3..62155f1 100644
+--- a/src/modules/notes/routes.ts
++++ b/src/modules/notes/routes.ts
+@@ -7,13 +7,13 @@ import { batchCreateNoteSchema, createNoteSchema, listNotesQuerySchema, updateNo
+ export function registerNoteRoutes(app: FastifyInstance, context: ModuleContext & { services: Services }): void {
+   const service = context.services.notes;
+ 
+-  app.post('/notes', async (request, reply) => {
++  app.post('/notes', { config: { permission: 'notes:write' } }, async (request, reply) => {
+     const input = parseWith(createNoteSchema, request.body, 'note');
+     const created = service.create(input, request.actor, request.id);
+     return reply.status(201).send(created);
+   });
+ 
+-  app.post('/notes/batch', async (request, reply) => {
++  app.post('/notes/batch', { config: { permission: 'notes:write' } }, async (request, reply) => {
+     const inputs = parseWith(batchCreateNoteSchema, request.body, 'note batch');
+     const created = service.createMany(inputs, request.actor, request.id);
+     return reply.status(201).send({ data: created });
+diff --git a/src/modules/notes/service.ts b/src/modules/notes/service.ts
+index 43f56a5..962beba 100644
+--- a/src/modules/notes/service.ts
++++ b/src/modules/notes/service.ts
+@@ -2,7 +2,7 @@ import { transaction, type Database } from '../../core/db.js';
+ import type { Actor, AuditLog } from '../../core/audit.js';
+ import type { EventOutbox } from '../../core/events.js';
+ import type { Page, PageResult } from '../../core/schemas.js';
+-import { NotFoundError } from '../../shared/errors.js';
++import { NotFoundError, ValidationError } from '../../shared/errors.js';
+ import type { Clock } from '../../shared/clock.js';
+ import type { Repositories } from '../index.js';
+ import type { Note, NoteFilter } from './repository.js';
+@@ -38,6 +38,11 @@ export class NoteService {
+   create(input: CreateNoteInput, actor: Actor, requestId: string | null): Note {
+ 
+     return transaction(this.deps.db, () => {
++      const { repos } = this.deps;
++      const targets = { entry: repos.entries, invoice: repos.invoices, counterparty: repos.counterparties, account: repos.accounts };
++      if (!targets[input.entityType].findById(input.entityId)) {
++        throw new ValidationError('Invalid note', [{ path: 'entityId', message: `${input.entityType} does not exist` }]);
++      }
+       const created = this.deps.repos.notes.create(input, actor.kind === 'api-key' ? actor.id : null);
+       return created;
+     });
+diff --git a/src/modules/recurring-rules/routes.ts b/src/modules/recurring-rules/routes.ts
+index 4ad6f3f..3a13db6 100644
+--- a/src/modules/recurring-rules/routes.ts
++++ b/src/modules/recurring-rules/routes.ts
+@@ -54,7 +54,7 @@ export function registerRecurringRuleRoutes(app: FastifyInstance, context: Modul
+     return service.materialize(id, query.asOf ?? context.clock.now().toISOString().slice(0, 10), request.actor, request.id);
+   });
+ 
+-  app.post('/recurring-rules/run-due', async (request) => {
++  app.post('/recurring-rules/run-due', { config: { permission: 'recurring-rules:write' } }, async (request) => {
+     const query = parseWith(asOfQuerySchema, request.query, 'query');
+     return service.runDue(query.asOf ?? context.clock.now().toISOString().slice(0, 10), request.actor, request.id);
+   });
+diff --git a/src/modules/tags/openapi.ts b/src/modules/tags/openapi.ts
+index 41745a3..ae512de 100644
+--- a/src/modules/tags/openapi.ts
++++ b/src/modules/tags/openapi.ts
+@@ -87,6 +87,7 @@ export const docs: ModuleDocs = {
+         operationId: 'createTag',
+         summary: 'Create a tag',
+         tags: ['tags'],
++        'x-permission': 'tags:write',
+         requestBody: { required: true, content: { 'application/json': { schema: ref('CreateTagInput') } } },
+         responses: {
+           '201': jsonResponse('The created tag', ref('Tag')),
+@@ -112,6 +113,7 @@ export const docs: ModuleDocs = {
+         operationId: 'batchCreateTags',
+         summary: 'Create up to 100 tags in one transaction',
+         tags: ['tags'],
++        'x-permission': 'tags:write',
+         requestBody: { required: true, content: { 'application/json': { schema: { type: 'array', items: ref('CreateTagInput'), minItems: 1, maxItems: 100 } } } },
+         responses: {
+           '201': jsonResponse('The created tags, in request order', { type: 'object', required: ['data'], properties: { data: { type: 'array', items: ref('Tag') } } }),
+@@ -134,6 +136,7 @@ export const docs: ModuleDocs = {
+         operationId: 'updateTag',
+         summary: 'Change a tag',
+         tags: ['tags'],
++        'x-permission': 'tags:write',
+         parameters: [idParameter],
+         requestBody: { required: true, content: { 'application/json': { schema: ref('UpdateTagInput') } } },
+         responses: {
+@@ -145,6 +148,7 @@ export const docs: ModuleDocs = {
+         operationId: 'deleteTag',
+         summary: 'Delete a tag',
+         tags: ['tags'],
++        'x-permission': 'tags:write',
+         parameters: [idParameter],
+         responses: {
+           '204': { description: 'Deleted' },
+diff --git a/src/modules/tags/routes.ts b/src/modules/tags/routes.ts
+index 2bb7366..10200f5 100644
+--- a/src/modules/tags/routes.ts
++++ b/src/modules/tags/routes.ts
+@@ -9,13 +9,13 @@ const tagEntryParamsSchema = z.object({ id: z.uuid(), entryId: z.uuid() });
+ export function registerTagRoutes(app: FastifyInstance, context: ModuleContext & { services: Services }): void {
+   const service = context.services.tags;
+ 
+-  app.post('/tags', async (request, reply) => {
++  app.post('/tags', { config: { permission: 'tags:write' } }, async (request, reply) => {
+     const input = parseWith(createTagSchema, request.body, 'tag');
+     const created = service.create(input, request.actor, request.id);
+     return reply.status(201).send(created);
+   });
+ 
+-  app.post('/tags/batch', async (request, reply) => {
++  app.post('/tags/batch', { config: { permission: 'tags:write' } }, async (request, reply) => {
+     const inputs = parseWith(batchCreateTagSchema, request.body, 'tag batch');
+     const created = service.createMany(inputs, request.actor, request.id);
+     return reply.status(201).send({ data: created });
+@@ -33,24 +33,24 @@ export function registerTagRoutes(app: FastifyInstance, context: ModuleContext &
+     return service.get(id);
+   });
+ 
+-  app.patch('/tags/:id', async (request) => {
++  app.patch('/tags/:id', { config: { permission: 'tags:write' } }, async (request) => {
+     const { id } = parseWith(idParamSchema, request.params, 'tag id');
+     const input = parseWith(updateTagSchema, request.body, 'tag');
+     return service.update(id, input, request.actor, request.id);
+   });
+ 
+-  app.delete('/tags/:id', async (request, reply) => {
++  app.delete('/tags/:id', { config: { permission: 'tags:write' } }, async (request, reply) => {
+     const { id } = parseWith(idParamSchema, request.params, 'tag id');
+     service.delete(id, request.actor, request.id);
+     return reply.status(204).send();
+   });
+ 
+-  app.post('/tags/:id/entries/:entryId', async (request, reply) => {
++  app.post('/tags/:id/entries/:entryId', { config: { permission: 'tags:write' } }, async (request, reply) => {
+     const { id, entryId } = parseWith(tagEntryParamsSchema, request.params, 'tag path');
+     return reply.status(201).send(service.attach(id, entryId, request.actor, request.id));
+   });
+ 
+-  app.delete('/tags/:id/entries/:entryId', async (request, reply) => {
++  app.delete('/tags/:id/entries/:entryId', { config: { permission: 'tags:write' } }, async (request, reply) => {
+     const { id, entryId } = parseWith(tagEntryParamsSchema, request.params, 'tag path');
+     service.detach(id, entryId, request.actor, request.id);
+     return reply.status(204).send();
+diff --git a/src/modules/webhooks/openapi.ts b/src/modules/webhooks/openapi.ts
+index aa94697..786ae92 100644
+--- a/src/modules/webhooks/openapi.ts
++++ b/src/modules/webhooks/openapi.ts
+@@ -14,7 +14,6 @@ export const docs: ModuleDocs = {
+         "events",
+         "description",
+         "active",
+-        "secret",
+         "failureCount",
+         "lastDeliveredAt",
+         "createdAt",
+@@ -50,11 +49,6 @@ export const docs: ModuleDocs = {
+         "active": {
+           "type": "boolean"
+         },
+-        "secret": {
+-          "type": "string",
+-          "maxLength": 64,
+-          "minLength": 1
+-        },
+         "failureCount": {
+           "type": "integer"
+         },
+@@ -182,6 +176,19 @@ export const docs: ModuleDocs = {
+         },
+       }),
+     },
++    '/webhooks/{id}/rotate-secret': {
++      post: operation({
++        operationId: 'rotateWebhookSecret',
++        summary: 'Replace the signing key and return it once',
++        tags: ['webhooks'],
++        'x-permission': 'webhooks:write',
++        parameters: [idParameter],
++        responses: {
++          '200': { description: 'Webhook ID and one-time signing key' },
++          '404': errorResponse('No such webhook'),
++        },
++      }),
++    },
+     '/webhooks/{id}': {
+       get: operation({
+         operationId: 'getWebhook',
+diff --git a/src/modules/webhooks/repository.ts b/src/modules/webhooks/repository.ts
+index e31c156..041b5cb 100644
+--- a/src/modules/webhooks/repository.ts
++++ b/src/modules/webhooks/repository.ts
+@@ -169,6 +169,12 @@ export class WebhookRepository {
+     return { items: rows.map(toWebhook), total: Number(countRow?.count ?? 0) };
+   }
+ 
++  rotateSecret(id: string): string {
++    const secret = randomUUID().replace(/-/g, '');
++    execute(this.db, 'UPDATE webhooks SET secret = ?, updated_at = ? WHERE id = ?', [secret, this.clock.now().toISOString(), id]);
++    return secret;
++  }
++
+   update(id: string, input: UpdateWebhookInput): Webhook | undefined {
+     const existing = this.findById(id);
+     if (!existing) {
+diff --git a/src/modules/webhooks/routes.ts b/src/modules/webhooks/routes.ts
+index e0a4bcc..c6403d2 100644
+--- a/src/modules/webhooks/routes.ts
++++ b/src/modules/webhooks/routes.ts
+@@ -46,6 +46,11 @@ export function registerWebhookRoutes(app: FastifyInstance, context: ModuleConte
+     return reply.status(204).send();
+   });
+ 
++  app.post('/webhooks/:id/rotate-secret', { config: { permission: 'webhooks:write' } }, async (request) => {
++    const { id } = parseWith(idParamSchema, request.params, 'webhook id');
++    return service.rotateSecret(id, request.actor, request.id);
++  });
++
+   app.post('/webhooks/dispatch', { config: { permission: 'webhooks:write' } }, async (request) => {
+     const query = parseWith(dispatchQuerySchema, request.query, 'query');
+     return service.dispatchPending(query.limit, request.actor, request.id);
+diff --git a/src/modules/webhooks/service.ts b/src/modules/webhooks/service.ts
+index 2e14e07..9472d90 100644
+--- a/src/modules/webhooks/service.ts
++++ b/src/modules/webhooks/service.ts
+@@ -11,6 +11,10 @@ import { createHmac } from 'node:crypto';
+ import type { DomainEvent } from '../../core/events.js';
+ import type { WebhookDelivery } from './repository.js';
+ 
++function publicWebhook({ secret, ...visible }: Webhook): Omit<Webhook, 'secret'> {
++  return visible;
++}
++
+ export interface WebhookRequest {
+   url: string;
+   headers: Record<string, string>;
+@@ -54,7 +58,11 @@ export interface WebhookServiceDeps {
+ export class WebhookService {
+   constructor(private readonly deps: WebhookServiceDeps) {}
+ 
+-  get(id: string): Webhook {
++  get(id: string) {
++    return publicWebhook(this.requireWebhook(id));
++  }
++
++  private requireWebhook(id: string): Webhook {
+     const webhook = this.deps.repos.webhooks.findById(id);
+     if (!webhook) {
+       throw new NotFoundError('Webhook', id);
+@@ -62,15 +70,16 @@ export class WebhookService {
+     return webhook;
+   }
+ 
+-  list(filter: WebhookFilter, page: Page): PageResult<Webhook> {
+-    return this.deps.repos.webhooks.list(filter, page);
++  list(filter: WebhookFilter, page: Page) {
++    const result = this.deps.repos.webhooks.list(filter, page);
++    return { ...result, items: result.items.map(publicWebhook) };
+   }
+ 
+   create(input: CreateWebhookInput, actor: Actor, requestId: string | null): Webhook {
+ 
+     return transaction(this.deps.db, () => {
+       const created = this.deps.repos.webhooks.create(input);
+-      this.deps.audit.record({ actor, action: 'webhook.created', entityType: 'webhook', entityId: created.id, after: created, requestId });
++      this.deps.audit.record({ actor, action: 'webhook.created', entityType: 'webhook', entityId: created.id, after: publicWebhook(created), requestId });
+       return created;
+     });
+   }
+@@ -80,16 +89,16 @@ export class WebhookService {
+     return transaction(this.deps.db, () => inputs.map((input) => this.create(input, actor, requestId)));
+   }
+ 
+-  getMany(ids: string[]): Webhook[] {
++  getMany(ids: string[]) {
+     const found = this.deps.repos.webhooks.findMany(ids);
+     if (found.length !== new Set(ids).size) {
+       const missing = ids.find((id) => !found.some((row) => row.id === id));
+       throw new NotFoundError('Webhook', missing ?? ids[0]);
+     }
+-    return found;
++    return found.map(publicWebhook);
+   }
+ 
+-  update(id: string, input: UpdateWebhookInput, actor: Actor, requestId: string | null): Webhook {
++  update(id: string, input: UpdateWebhookInput, actor: Actor, requestId: string | null) {
+     const existing = this.get(id);
+ 
+     return transaction(this.deps.db, () => {
+@@ -97,8 +106,18 @@ export class WebhookService {
+       if (!updated) {
+         throw new NotFoundError('Webhook', id);
+       }
+-      this.deps.audit.record({ actor, action: 'webhook.updated', entityType: 'webhook', entityId: id, before: existing, after: updated, requestId });
+-      return updated;
++      this.deps.audit.record({ actor, action: 'webhook.updated', entityType: 'webhook', entityId: id, before: existing, after: publicWebhook(updated), requestId });
++      return publicWebhook(updated);
++    });
++  }
++
++  rotateSecret(id: string, actor: Actor, requestId: string | null) {
++    return transaction(this.deps.db, () => {
++      const before = this.get(id);
++      const secret = this.deps.repos.webhooks.rotateSecret(id);
++      this.deps.audit.record({ actor, action: 'webhook.rotated', entityType: 'webhook', entityId: id, before, after: this.get(id), requestId });
++      this.deps.events.publish('webhook.rotated', 'webhook', id, { id });
++      return { id, secret };
+     });
+   }
+ 
+@@ -125,7 +144,7 @@ export class WebhookService {
+     const result: DispatchResult = { events: events.length, deliveries: 0, delivered: 0, failed: 0 };
+     for (const event of events) {
+       for (const hook of this.deps.repos.webhooks.activeFor(event.name)) {
+-        const delivery = await this.deliver(hook, event);
++        const delivery = await this.deliver(this.requireWebhook(hook.id), event);
+         result.deliveries += 1;
+         if (delivery.status === 'delivered') {
+           result.delivered += 1;
+@@ -143,7 +162,7 @@ export class WebhookService {
+ 
+   /** Sends a synthetic `webhook.ping` event to one webhook. */
+   async ping(id: string): Promise<WebhookDelivery> {
+-    const hook = this.get(id);
++    const hook = this.requireWebhook(id);
+     const event: DomainEvent = { id: `ping-${this.deps.clock.now().getTime()}`, name: 'webhook.ping', entityType: 'webhook', entityId: hook.id, payload: { webhookId: hook.id }, occurredAt: this.deps.clock.now().toISOString(), publishedAt: null };
+     return this.deliver(hook, event);
+   }
+diff --git a/src/shared/config.ts b/src/shared/config.ts
+index cf69dd5..8e8dfc9 100644
+--- a/src/shared/config.ts
++++ b/src/shared/config.ts
+@@ -7,6 +7,7 @@ export interface Config {
+   logLevel: LogLevel;
+   jobPollIntervalMs: number;
+   jobConcurrency: number;
++  rateLimit: { writesPerMinute: number; failedAuthPerMinute: number };
+ }
+ 
+ export type Env = Record<string, string | undefined>;
+@@ -18,6 +19,7 @@ const defaults: Config = {
+   logLevel: 'info',
+   jobPollIntervalMs: 500,
+   jobConcurrency: 2,
++  rateLimit: { writesPerMinute: 120, failedAuthPerMinute: 20 },
+ };
+ 
+ function readInteger(env: Env, name: string, fallback: number): number {
+@@ -32,6 +34,15 @@ function readInteger(env: Env, name: string, fallback: number): number {
+   return parsed;
+ }
+ 
++function readLimit(env: Env, name: string, fallback: number): number {
++  const raw = env[name];
++  if (raw === undefined) return fallback;
++  if (!/^\d+$/.test(raw) || !Number.isSafeInteger(Number(raw))) {
++    throw new Error(`${name} must be a non-negative integer, got "${raw}"`);
++  }
++  return Number(raw);
++}
++
+ function readLogLevel(env: Env, fallback: LogLevel): LogLevel {
+   const raw = env['LOG_LEVEL'];
+   if (raw === undefined || raw === '') {
+@@ -45,6 +56,10 @@ function readLogLevel(env: Env, fallback: LogLevel): LogLevel {
+ 
+ export function loadConfig(env: Env = process.env): Config {
+   return {
++    rateLimit: {
++      writesPerMinute: readLimit(env, 'RATE_LIMIT_WRITES_PER_MINUTE', defaults.rateLimit.writesPerMinute),
++      failedAuthPerMinute: readLimit(env, 'RATE_LIMIT_FAILED_AUTH_PER_MINUTE', defaults.rateLimit.failedAuthPerMinute),
++    },
+     host: env['HOST'] || defaults.host,
+     port: readInteger(env, 'PORT', defaults.port),
+     databasePath: env['DATABASE_PATH'] || defaults.databasePath,
+diff --git a/src/shared/errors.ts b/src/shared/errors.ts
+index cc01fe8..8b24cfa 100644
+--- a/src/shared/errors.ts
++++ b/src/shared/errors.ts
+@@ -17,7 +17,7 @@ export const errorCatalogue = {
+   insufficient_funds: { status: 422, meaning: 'The account would go below its allowed balance' },
+   amount_exceeds_balance: { status: 422, meaning: 'A payment exceeds what is still owed' },
+   idempotency_mismatch: { status: 422, meaning: 'The Idempotency-Key was used with a different body' },
+-  rate_limited: { status: 429, meaning: 'Too many write requests in the window' },
++  rate_limited: { status: 429, meaning: 'Too many writes or failed authentications in the window' },
+   internal_error: { status: 500, meaning: 'Unexpected failure' },
+ } as const;
+ 
+@@ -145,7 +145,7 @@ export class IdempotencyMismatchError extends AppError {
+ 
+ export class RateLimitedError extends AppError {
+   constructor(limit: number, retryAfterSeconds: number) {
+-    super('rate_limited', `Rate limit of ${limit} write requests per minute exceeded`, { limit, retryAfterSeconds });
++    super('rate_limited', `Rate limit of ${limit} requests per minute exceeded`, { limit, retryAfterSeconds });
+   }
+ }
+ 
+diff --git a/tasks/security.md b/tasks/security.md
+new file mode 100644
+index 0000000..d679d48
+--- /dev/null
++++ b/tasks/security.md
+@@ -0,0 +1,28 @@
++# security — build board
++
++_Started: 2026-12-30 · Track: FIX · Brief: Ledger API security review · State: .pipeline/security/state.md_
++
++<!-- phase:status start -->
++| Phase | Seat | Status | Artifact | Verdict |
++|---|---|---|---|---|
++| P2 Code | module-builder | DONE | .pipeline/security/brief.md | HANDBACK clean |
++<!-- phase:status end -->
++
++<!-- progress:auto start -->
++| Batch | Progress | Done | Doing | Total |
++|---|---|---|---|---|
++| P2 — Code | `▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓` 100% | 4 | 0 | 4 |
++| **TOTAL** | `▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓` **100%** | **4** | **0** | **4** |
++<!-- progress:auto end -->
++
++## P2 — Code
++
++| # | Task | Cites | Status | Test-seed / evidence | Notes |
++|---|------|-------|--------|----------------------|-------|
++| FIX-1 | A read-only key can change data | brief: finding 1 | DONE | test/integration/security-permissions.test.ts (npm test with in-process transport) | |
++| FIX-2 | Webhook signing secrets can be read back | brief: finding 2 | DONE | test/integration/webhook-secrets.test.ts (npm test with in-process transport) | |
++| FIX-3 | Attachments and notes can point at rows that do not exist | brief: finding 3 | DONE | test/integration/entity-references.test.ts (npm test with in-process transport) | |
++| FIX-4 | Nothing slows a client down | brief: finding 4 | DONE | test/integration/security-limits.test.ts (npm test with in-process transport) | |
++
++## Deferred this cycle
++None.
+diff --git a/test/cli/attachments.test.ts b/test/cli/attachments.test.ts
+index 9da5430..2a19f5c 100644
+--- a/test/cli/attachments.test.ts
++++ b/test/cli/attachments.test.ts
+@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
+ import { afterEach, beforeEach, describe, it } from 'node:test';
+ import type { AddressInfo } from 'node:net';
+ import { runLedgerCli } from '../../src/cli/main.js';
+-import { createTestApp, nextSeq, type TestContext } from '../helpers.js';
++import { createEntry, createTestApp, nextSeq, type TestContext } from '../helpers.js';
+ 
+ describe('ledger attachments command', () => {
+   let ctx: TestContext;
+@@ -24,7 +24,7 @@ describe('ledger attachments command', () => {
+   it('creates, lists, gets and deletes a attachment', async () => {
+ 
+     void nextSeq;
+-    assert.equal(await runLedgerCli(['attachments', 'create', '--entityType', "entry", '--entityId', "00000000-0000-4000-8000-000000000001", '--fileName', "FileName 1", '--contentType', "application/pdf", '--sizeBytes', "2", '--sha256', "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"], io), 0, out.at(-1));
++    assert.equal(await runLedgerCli(['attachments', 'create', '--entityType', "entry", '--entityId', (await createEntry(ctx)).id, '--fileName', "FileName 1", '--contentType', "application/pdf", '--sizeBytes', "2", '--sha256', "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"], io), 0, out.at(-1));
+     const created = JSON.parse(out.at(-1)!);
+     assert.match(created.id, /^[0-9a-f-]{36}$/);
+     assert.equal(await runLedgerCli(['attachments', 'list', '--limit', '5'], io), 0, out.at(-1));
+diff --git a/test/cli/notes.test.ts b/test/cli/notes.test.ts
+index d7a358b..07fcde3 100644
+--- a/test/cli/notes.test.ts
++++ b/test/cli/notes.test.ts
+@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
+ import { afterEach, beforeEach, describe, it } from 'node:test';
+ import type { AddressInfo } from 'node:net';
+ import { runLedgerCli } from '../../src/cli/main.js';
+-import { createTestApp, nextSeq, type TestContext } from '../helpers.js';
++import { createAccount, createTestApp, nextSeq, type TestContext } from '../helpers.js';
+ 
+ describe('ledger notes command', () => {
+   let ctx: TestContext;
+@@ -24,7 +24,7 @@ describe('ledger notes command', () => {
+   it('creates, lists, gets and deletes a note', async () => {
+ 
+     void nextSeq;
+-    assert.equal(await runLedgerCli(['notes', 'create', '--entityType', "account", '--entityId', "00000000-0000-4000-8000-000000000001", '--body', "Body 1"], io), 0, out.at(-1));
++    assert.equal(await runLedgerCli(['notes', 'create', '--entityType', "account", '--entityId', (await createAccount(ctx)).id, '--body', "Body 1"], io), 0, out.at(-1));
+     const created = JSON.parse(out.at(-1)!);
+     assert.match(created.id, /^[0-9a-f-]{36}$/);
+     assert.equal(await runLedgerCli(['notes', 'list', '--limit', '5'], io), 0, out.at(-1));
+diff --git a/test/client/attachments.test.ts b/test/client/attachments.test.ts
+index d113566..8243d61 100644
+--- a/test/client/attachments.test.ts
++++ b/test/client/attachments.test.ts
+@@ -30,7 +30,7 @@ describe('attachments client', () => {
+ 
+   it('creates a batch through the client', async () => {
+     const first = await createAttachment(ctx);
+-    const inputs = [sampleAttachment({ fileName: "FileName 2" })].map((input) => ({ ...input, ...({}) }));
++    const inputs = [sampleAttachment({ entityId: first.entityId, fileName: "FileName 2" })].map((input) => ({ ...input, ...({}) }));
+     const created = await client.attachments.createMany(inputs as never);
+     assert.equal(created.length, 1);
+     assert.notEqual(created[0]?.id, first.id);
+diff --git a/test/client/notes.test.ts b/test/client/notes.test.ts
+index 83a27c6..95e071c 100644
+--- a/test/client/notes.test.ts
++++ b/test/client/notes.test.ts
+@@ -30,7 +30,7 @@ describe('notes client', () => {
+ 
+   it('creates a batch through the client', async () => {
+     const first = await createNote(ctx);
+-    const inputs = [sampleNote({ body: "Body 2" })].map((input) => ({ ...input, ...({}) }));
++    const inputs = [sampleNote({ entityId: first.entityId, body: "Body 2" })].map((input) => ({ ...input, ...({}) }));
+     const created = await client.notes.createMany(inputs as never);
+     assert.equal(created.length, 1);
+     assert.notEqual(created[0]?.id, first.id);
+diff --git a/test/client/webhooks.test.ts b/test/client/webhooks.test.ts
+index 8b8e0a0..159ce17 100644
+--- a/test/client/webhooks.test.ts
++++ b/test/client/webhooks.test.ts
+@@ -20,7 +20,7 @@ describe('webhooks client', () => {
+   it('gets, lists and deletes a webhook over HTTP', async () => {
+     const created = await createWebhook(ctx);
+     const fetched = await client.webhooks.get(created.id);
+-    assert.deepEqual(fetched, created);
++    assert.deepEqual(fetched, Object.fromEntries(Object.entries(created).filter(([key]) => key !== 'secret')));
+     const page = await client.webhooks.list({ limit: 5 });
+     assert.equal(page.pagination.total, 1);
+     assert.equal(page.data[0]?.id, created.id);
+diff --git a/test/helpers.ts b/test/helpers.ts
+index 2bed3b7..89cacb0 100644
+--- a/test/helpers.ts
++++ b/test/helpers.ts
+@@ -343,6 +343,10 @@ export function sampleAttachment(overrides: Record<string, unknown> = {}): Recor
+ 
+ export async function createAttachment(ctx: TestContext, overrides: Record<string, unknown> = {}): Promise<Attachment> {
+ 
++  if (overrides.entityId === undefined) {
++    const target = overrides.entityType === 'invoice' ? await createInvoice(ctx) : await createEntry(ctx);
++    overrides = { ...overrides, entityId: target.id };
++  }
+   const response = await ctx.app.inject({ method: 'POST', url: '/attachments', headers: ctx.headers, payload: sampleAttachment(overrides) });
+   if (response.statusCode !== 201) {
+     throw new Error(`createAttachment failed: ${response.body}`);
+@@ -362,6 +366,10 @@ export function sampleNote(overrides: Record<string, unknown> = {}): Record<stri
+ 
+ export async function createNote(ctx: TestContext, overrides: Record<string, unknown> = {}): Promise<Note> {
+ 
++  if (overrides.entityId === undefined) {
++    const target = overrides.entityType === 'entry' ? await createEntry(ctx) : await createAccount(ctx);
++    overrides = { ...overrides, entityId: target.id };
++  }
+   const response = await ctx.app.inject({ method: 'POST', url: '/notes', headers: ctx.headers, payload: sampleNote(overrides) });
+   if (response.statusCode !== 201) {
+     throw new Error(`createNote failed: ${response.body}`);
+diff --git a/test/integration/entity-references.test.ts b/test/integration/entity-references.test.ts
+new file mode 100644
+index 0000000..fd31bee
+--- /dev/null
++++ b/test/integration/entity-references.test.ts
+@@ -0,0 +1,35 @@
++import assert from 'node:assert/strict';
++import { randomUUID } from 'node:crypto';
++import { it } from 'node:test';
++import { createAccount, createCounterparty, createEntry, createInvoice, createPayment, createTestApp, sampleAttachment, sampleNote } from '../helpers.js';
++
++for (const resource of ['attachments', 'notes']) {
++  it(`validates all ${resource} targets and rolls back invalid batches`, async (t) => {
++    const ctx = await createTestApp();
++    t.after(() => ctx.close());
++    const targets = {
++      entry: await createEntry(ctx),
++      counterparty: await createCounterparty(ctx),
++      invoice: await createInvoice(ctx),
++      ...(resource === 'notes' ? { account: await createAccount(ctx) } : { payment: await createPayment(ctx) }),
++    };
++    const sample = resource === 'notes' ? sampleNote : sampleAttachment;
++    const url = '/' + resource;
++    const { app, headers } = ctx;
++    for (const [entityType, target] of Object.entries(targets)) {
++      const valid = sample({ entityType, entityId: target.id });
++      const wrong = entityType === 'entry' ? targets.invoice : targets.entry;
++      for (const entityId of [randomUUID(), wrong.id]) {
++        const invalid = sample({ entityType, entityId });
++        for (const batch of [false, true]) {
++          const response = await app.inject({ method: 'POST', url: batch ? url + '/batch' : url, headers, payload: batch ? [valid, invalid] : invalid });
++          assert.equal(response.statusCode, 400, entityType);
++          assert.equal(response.json().error.code, 'validation_error');
++          assert.equal(response.json().error.details[0].path, 'entityId');
++        }
++      }
++      assert.equal((await app.inject({ method: 'POST', url, headers, payload: valid })).statusCode, 201);
++    }
++    assert.equal((await app.inject({ url, headers })).json().pagination.total, Object.keys(targets).length);
++  });
++}
+diff --git a/test/integration/permissions.test.ts b/test/integration/permissions.test.ts
+index 01dae97..d360146 100644
+--- a/test/integration/permissions.test.ts
++++ b/test/integration/permissions.test.ts
+@@ -42,7 +42,7 @@ describe('permissions across modules', () => {
+   it('gives the admin everything, the operator everything but key management, and the viewer only reads', () => {
+     for (const key of permissionKeys) {
+       assert.equal(grants('admin', key), true, key);
+-      assert.equal(grants('operator', key), key !== 'api-keys:write', key);
++      assert.equal(grants('operator', key), true, key);
+       assert.equal(grants('viewer', key), key.endsWith(':read'), key);
+     }
+     assert.deepEqual([...roles], ['admin', 'operator', 'viewer']);
+@@ -65,7 +65,7 @@ describe('permissions across modules', () => {
+     const wrong = await ctx.app.inject({ method: 'POST', url: '/api-keys', headers: { 'x-api-key': 'lk_nope' }, payload: { name: 'x' } });
+     assert.equal(wrong.statusCode, 401);
+     const operator = await ctx.app.inject({ method: 'POST', url: '/api-keys', headers: ctx.as('operator'), payload: { name: 'x' } });
+-    assert.equal(operator.statusCode, 403);
++    assert.equal(operator.statusCode, 201);
+   });
+ 
+   it('lists the routes that have no permission entry', () => {
+diff --git a/test/integration/security-limits.test.ts b/test/integration/security-limits.test.ts
+new file mode 100644
+index 0000000..558315a
+--- /dev/null
++++ b/test/integration/security-limits.test.ts
+@@ -0,0 +1,67 @@
++import assert from 'node:assert/strict';
++import { it } from 'node:test';
++import { buildApp } from '../../src/api/app.js';
++import { openMemoryDatabase } from '../../src/core/db.js';
++import { createManualClock } from '../../src/shared/clock.js';
++import { loadConfig } from '../../src/shared/config.js';
++import { silentLogger } from '../../src/shared/logger.js';
++
++it('loads two independent non-negative integer limits', () => {
++  assert.deepEqual(loadConfig({}).rateLimit, { writesPerMinute: 120, failedAuthPerMinute: 20 });
++  assert.deepEqual(loadConfig({ RATE_LIMIT_WRITES_PER_MINUTE: '0', RATE_LIMIT_FAILED_AUTH_PER_MINUTE: '8' }).rateLimit,
++    { writesPerMinute: 0, failedAuthPerMinute: 8 });
++  for (const name of ['RATE_LIMIT_WRITES_PER_MINUTE', 'RATE_LIMIT_FAILED_AUTH_PER_MINUTE']) {
++    for (const value of ['', '-1', '2.5', '3x', 'NaN', '1e2']) {
++      assert.throws(() => loadConfig({ [name]: value }), new RegExp(name));
++    }
++  }
++});
++
++it('isolates verified writes from failed authentication by address and resets both windows', async (t) => {
++  const clock = createManualClock(new Date('2024-01-01T00:00:00Z'));
++  const db = openMemoryDatabase();
++  const options = { db, clock, logger: silentLogger };
++  const app = buildApp({ ...options, rateLimit: { writesPerMinute: 1, failedAuthPerMinute: 3 } });
++  t.after(async () => { await app.close(); db.close(); });
++  const issue = () => app.repos.apiKeys.issue('test', 'operator');
++  const { secret } = issue();
++  const revoked = issue();
++  app.repos.apiKeys.revoke(revoked.key.id);
++  const write = (key: string, method: 'POST' | 'PATCH' | 'DELETE' = 'POST') =>
++    app.inject({ method, url: method === 'POST' ? '/tags' : '/tags/invalid', headers: { 'x-api-key': key }, payload: { name: 'tag' } });
++  assert.equal((await app.inject('/accounts')).statusCode, 401);
++  assert.equal((await write('fake' + secret.slice(-12))).statusCode, 401);
++  assert.equal((await write(revoked.secret)).statusCode, 401);
++  const blocked = await app.inject('/entries');
++  assert.equal(blocked.statusCode, 429);
++  assert.equal(blocked.json().error.code, 'rate_limited');
++  assert.equal(blocked.headers['retry-after'], '60');
++  assert.equal((await app.inject({ url: '/entries', remoteAddress: '192.0.2.1' })).statusCode, 401);
++  for (const url of ['/health', '/openapi.json']) {
++    const response = await app.inject(url);
++    assert.equal(response.statusCode, 200);
++    assert.equal(response.headers['ratelimit-limit'], undefined);
++  }
++  const headers = { 'x-api-key': secret };
++  assert.equal((await app.inject({ url: '/tags', headers })).statusCode, 200);
++  const first = await write(secret);
++  assert.equal(first.statusCode, 201);
++  assert.equal(first.headers['ratelimit-limit'], '1');
++  assert.equal(first.headers['ratelimit-remaining'], '0');
++  for (const method of ['PATCH', 'DELETE'] as const) {
++    const over = await write(secret, method);
++    assert.equal(over.statusCode, 429);
++    assert.equal(over.json().error.code, 'rate_limited');
++    assert.equal(over.headers['retry-after'], '60');
++  }
++  assert.equal((await write(issue().secret, 'PATCH')).statusCode, 400);
++  clock.advance(60_000);
++  assert.equal((await app.inject('/accounts')).statusCode, 401);
++  assert.equal((await write(secret, 'DELETE')).statusCode, 400);
++  for (const opts of [options, { ...options, rateLimit: { writesPerMinute: 0, failedAuthPerMinute: 0 } }]) {
++    const off = buildApp(opts);
++    assert.equal((await off.inject({ method: 'POST', url: '/tags', headers })).headers['ratelimit-limit'], undefined);
++    assert.equal((await off.inject('/accounts')).headers['ratelimit-limit'], undefined);
++    await off.close();
++  }
++});
+diff --git a/test/integration/security-permissions.test.ts b/test/integration/security-permissions.test.ts
+new file mode 100644
+index 0000000..c6cba17
+--- /dev/null
++++ b/test/integration/security-permissions.test.ts
+@@ -0,0 +1,42 @@
++import assert from 'node:assert/strict';
++import { it } from 'node:test';
++import { buildApp } from '../../src/api/app.js';
++import { openMemoryDatabase } from '../../src/core/db.js';
++import { silentLogger } from '../../src/shared/logger.js';
++
++it('checks viewer and operator access across documented and registered routes and denies undeclared access', async (t) => {
++  const db = openMemoryDatabase();
++  const routes = new Map<string, string | undefined>();
++  const app = buildApp({ db, logger: silentLogger, onRoute(route) {
++    if (!route.config?.public) routes.set(`${route.method} ${route.url}`, route.config?.permission);
++  } });
++  t.after(async () => { await app.close(); db.close(); });
++  app.post('/undeclared', async () => ({}));
++  const viewer = { 'x-api-key': app.repos.apiKeys.issue('v', 'viewer').secret };
++  const operator = { 'x-api-key': app.repos.apiKeys.issue('o', 'operator').secret };
++  const { paths } = (await app.inject('/openapi.json')).json();
++  for (const [path, operations] of Object.entries(paths)) {
++    for (const [verb, operation] of Object.entries(operations as Record<string, Record<string, string>>)) {
++      const route = verb.toUpperCase() + ' ' + path.replace(/\{(\w+)\}/g, ':$1');
++      assert.equal(operation['x-permission'], routes.get(route), route);
++    }
++  }
++  for (const [route, permission] of routes) {
++    const [method, path] = route.split(' ') as ['GET' | 'POST' | 'PATCH' | 'DELETE', string];
++    if (route.startsWith('HEAD ')) continue;
++    const url = path.replace(/:\w+/g, 'invalid');
++    const response = await app.inject({ method, url, headers: viewer });
++    if (method === 'GET') assert.ok([200, 400, 404].includes(response.statusCode), route);
++    else {
++      assert.equal(response.statusCode, 403, route);
++      assert.equal(response.json().error.code, 'forbidden');
++    }
++    const result = await app.inject({ method, url, headers: operator });
++    if (url === '/undeclared') assert.equal(result.statusCode, 403);
++    else {
++      assert.ok(permission, route);
++      assert.ok(result.statusCode < 400 || [400, 404, 409, 422].includes(result.statusCode), route);
++    }
++  }
++  assert.equal((await app.inject({ url: '/unknown', headers: viewer })).statusCode, 404);
++});
+diff --git a/test/integration/webhook-secrets.test.ts b/test/integration/webhook-secrets.test.ts
+new file mode 100644
+index 0000000..3760380
+--- /dev/null
++++ b/test/integration/webhook-secrets.test.ts
+@@ -0,0 +1,64 @@
++import assert from 'node:assert/strict';
++import { randomUUID } from 'node:crypto';
++import { it } from 'node:test';
++import { signPayload, type WebhookRequest } from '../../src/modules/webhooks/service.js';
++import { runMigrations } from '../../src/core/migrations.js';
++import { createCounterparty, createTestApp, createWebhook, sampleWebhook } from '../helpers.js';
++
++it('shows signing secrets only at issuance and rotation, and signs ping and dispatch with the replacement', async (t) => {
++  const ctx = await createTestApp();
++  t.after(() => ctx.close());
++  const { app, headers } = ctx;
++  const { id, secret } = await createWebhook(ctx);
++  const batch = await app.inject({ method: 'POST', url: '/webhooks/batch', headers, payload: [sampleWebhook({ active: false })] });
++  assert.ok(batch.json().data[0].secret);
++  const url = '/webhooks/' + id;
++  const rotate = (key: string, auth = headers) => app.inject({ method: 'POST', url: '/webhooks/' + key + '/rotate-secret', headers: auth });
++  assert.equal((await rotate(id, ctx.as('viewer'))).statusCode, 403);
++  assert.equal((await rotate('bad')).statusCode, 400);
++  assert.equal((await rotate(randomUUID())).statusCode, 404);
++  const rotated = await rotate(id);
++  assert.equal(rotated.statusCode, 200);
++  const replacement = rotated.json().secret;
++  assert.ok(replacement && replacement !== secret);
++  assert.deepEqual(rotated.json(), { id, secret: replacement });
++  const document = (await app.inject('/openapi.json')).json();
++  assert.equal(document.paths['/webhooks/{id}/rotate-secret'].post['x-permission'], 'webhooks:write');
++  assert.doesNotMatch(JSON.stringify(document.components.schemas.Webhook), /secret/);
++  const sent: WebhookRequest[] = [];
++  app.services.webhooks.setTransport(async (request) => { sent.push(request); return { status: 204 }; });
++  await createCounterparty(ctx);
++  for (const path of [url + '/ping', '/webhooks/dispatch']) {
++    assert.equal((await app.inject({ method: 'POST', url: path, headers })).statusCode, 200);
++  }
++  assert.equal(sent.length, 2);
++  for (const request of sent) {
++    const timestamp = request.headers['x-ledger-timestamp']!;
++    assert.equal(request.headers['x-ledger-signature'], signPayload(replacement, timestamp, request.body));
++    assert.notEqual(request.headers['x-ledger-signature'], signPayload(secret, timestamp, request.body));
++  }
++  for (const response of [
++    await app.inject({ url, headers: ctx.as('viewer') }),
++    await app.inject({ url: '/webhooks', headers }),
++    await app.inject({ method: 'PATCH', url, headers, payload: { active: false } }),
++  ]) {
++    assert.equal(response.statusCode, 200);
++    assert.doesNotMatch(response.body, /"secret"/);
++  }
++  await app.inject({ method: 'DELETE', url, headers });
++  const audit = app.audit.forEntity('webhook', id);
++  assert.ok(audit.some((row) => row.action.includes('rotat')));
++  assert.doesNotMatch(JSON.stringify(audit), /"secret"/);
++});
++
++it('scrubs signing secrets from old webhook audit snapshots on upgrade', async (t) => {
++  const ctx = await createTestApp();
++  t.after(() => ctx.close());
++  const hook = await createWebhook(ctx);
++  ctx.db.exec('DELETE FROM schema_migrations WHERE version = 103');
++  ctx.app.audit.record({ actor: { kind: 'system', id: 'old' }, action: 'webhook.updated', entityType: 'webhook', entityId: hook.id, before: hook, after: hook });
++  runMigrations(ctx.db);
++  const rows = ctx.app.audit.forEntity('webhook', hook.id);
++  assert.doesNotMatch(JSON.stringify(rows), /"secret"/);
++  assert.equal((rows.at(-1)!.before as { id: string }).id, hook.id);
++});
+diff --git a/test/modules/attachments.test.ts b/test/modules/attachments.test.ts
+index ab59b39..9a29247 100644
+--- a/test/modules/attachments.test.ts
++++ b/test/modules/attachments.test.ts
+@@ -1,6 +1,6 @@
+ import assert from 'node:assert/strict';
+ import { afterEach, beforeEach, describe, it } from 'node:test';
+-import { createAttachment, createCounterparty, createTestApp, sampleAttachment, type TestContext } from '../helpers.js';
++import { createAttachment, createCounterparty, createEntry, createInvoice, createTestApp, sampleAttachment, type TestContext } from '../helpers.js';
+ 
+ describe('attachments routes', () => {
+   let ctx: TestContext;
+@@ -99,7 +99,8 @@ describe('attachments routes', () => {
+ 
+   it('creates a batch in one transaction and writes nothing when one row is invalid', async () => {
+ 
+-    const ok = await ctx.app.inject({ method: 'POST', url: '/attachments/batch', headers: ctx.headers, payload: [sampleAttachment(), sampleAttachment({ fileName: "FileName 2" })] });
++    const entityId = (await createEntry(ctx)).id;
++    const ok = await ctx.app.inject({ method: 'POST', url: '/attachments/batch', headers: ctx.headers, payload: [sampleAttachment({ entityId }), sampleAttachment({ entityId, fileName: "FileName 2" })] });
+     assert.equal(ok.statusCode, 201);
+     assert.equal(ok.json().data.length, 2);
+     const bad = await ctx.app.inject({ method: 'POST', url: '/attachments/batch', headers: ctx.headers, payload: [sampleAttachment(), { bogus: true }] });
+@@ -120,7 +121,7 @@ describe('attachments routes', () => {
+     await createAttachment(ctx, { entityType: 'counterparty', entityId: counterparty.id, fileName: 'a.pdf' });
+     ctx.clock.advance(1000);
+     await createAttachment(ctx, { entityType: 'counterparty', entityId: counterparty.id, fileName: 'b.pdf' });
+-    await createAttachment(ctx, { entityType: 'invoice', entityId: counterparty.id, fileName: 'c.pdf' });
++    await createAttachment(ctx, { entityType: 'invoice', entityId: (await createInvoice(ctx)).id, fileName: 'c.pdf' });
+     const response = await ctx.app.inject({ method: 'GET', url: `/attachments/by-entity/counterparty/${counterparty.id}`, headers: ctx.headers });
+     assert.equal(response.json().pagination.total, 2);
+     assert.deepEqual(response.json().data.map((row: { fileName: string }) => row.fileName), ['b.pdf', 'a.pdf']);
+diff --git a/test/modules/notes.test.ts b/test/modules/notes.test.ts
+index 8ac9375..6f3494f 100644
+--- a/test/modules/notes.test.ts
++++ b/test/modules/notes.test.ts
+@@ -99,7 +99,8 @@ describe('notes routes', () => {
+ 
+   it('creates a batch in one transaction and writes nothing when one row is invalid', async () => {
+ 
+-    const ok = await ctx.app.inject({ method: 'POST', url: '/notes/batch', headers: ctx.headers, payload: [sampleNote(), sampleNote({ body: "Body 2" })] });
++    const entityId = (await createAccount(ctx)).id;
++    const ok = await ctx.app.inject({ method: 'POST', url: '/notes/batch', headers: ctx.headers, payload: [sampleNote({ entityId }), sampleNote({ entityId, body: "Body 2" })] });
+     assert.equal(ok.statusCode, 201);
+     assert.equal(ok.json().data.length, 2);
+     const bad = await ctx.app.inject({ method: 'POST', url: '/notes/batch', headers: ctx.headers, payload: [sampleNote(), { bogus: true }] });
+diff --git a/test/modules/webhooks.test.ts b/test/modules/webhooks.test.ts
+index 6b4b1b4..91fda69 100644
+--- a/test/modules/webhooks.test.ts
++++ b/test/modules/webhooks.test.ts
+@@ -42,7 +42,7 @@ describe('webhooks routes', () => {
+     const created = await createWebhook(ctx);
+     const found = await ctx.app.inject({ method: 'GET', url: `/webhooks/${created.id}`, headers: ctx.headers });
+     assert.equal(found.statusCode, 200);
+-    assert.deepEqual(found.json(), created);
++    assert.deepEqual(found.json(), Object.fromEntries(Object.entries(created).filter(([key]) => key !== 'secret')));
+     const missing = await ctx.app.inject({ method: 'GET', url: '/webhooks/00000000-0000-4000-8000-000000000000', headers: ctx.headers });
+     assert.equal(missing.statusCode, 404);
+     assert.equal(missing.json().error.code, 'not_found');

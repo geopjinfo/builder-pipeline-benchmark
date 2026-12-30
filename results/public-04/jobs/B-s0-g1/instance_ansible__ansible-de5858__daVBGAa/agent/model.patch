@@ -1,0 +1,255 @@
+diff --git a/changelogs/fragments/galaxy-collection-response-cache.yml b/changelogs/fragments/galaxy-collection-response-cache.yml
+new file mode 100644
+index 0000000000..d7b295d611
+--- /dev/null
++++ b/changelogs/fragments/galaxy-collection-response-cache.yml
+@@ -0,0 +1,2 @@
++minor_changes:
++- ansible-galaxy - add a Galaxy server response cache (``GALAXY_CACHE_DIR``) for collection install and download, with ``--no-cache`` and ``--clear-response-cache`` options.
+diff --git a/lib/ansible/cli/galaxy.py b/lib/ansible/cli/galaxy.py
+index 51f1aa54dd..3a5b6af783 100644
+--- a/lib/ansible/cli/galaxy.py
++++ b/lib/ansible/cli/galaxy.py
+@@ -200,6 +200,13 @@ class GalaxyCLI(CLI):
+         self.add_info_options(role_parser, parents=[common, roles_path, offline])
+         self.add_install_options(role_parser, parents=[common, force, roles_path])
+ 
++    def add_cache_options(self, parser):
++        """ Adds the response cache options used by collection install and download """
++        parser.add_argument('--clear-response-cache', dest='clear_response_cache', action='store_true',
++                            default=False, help='Clear the existing server response cache.')
++        parser.add_argument('--no-cache', dest='no_cache', action='store_true', default=False,
++                            help='Do not use the server response cache.')
++
+     def add_download_options(self, parser, parents=None):
+         download_parser = parser.add_parser('download', parents=parents,
+                                             help='Download collections and their dependencies as a tarball for an '
+@@ -208,6 +215,8 @@ class GalaxyCLI(CLI):
+ 
+         download_parser.add_argument('args', help='Collection(s)', metavar='collection', nargs='*')
+ 
++        self.add_cache_options(download_parser)
++
+         download_parser.add_argument('-n', '--no-deps', dest='no_deps', action='store_true', default=False,
+                                      help="Don't download collection(s) listed as dependencies.")
+ 
+@@ -347,6 +356,8 @@ class GalaxyCLI(CLI):
+                                            help='Install {0}(s) from file(s), URL(s) or Ansible '
+                                                 'Galaxy'.format(galaxy_type))
+         install_parser.set_defaults(func=self.execute_install)
++        if galaxy_type == 'collection':
++            self.add_cache_options(install_parser)
+ 
+         install_parser.add_argument('args', metavar='{0}_name'.format(galaxy_type), nargs='*', **args_kwargs)
+         install_parser.add_argument('-i', '--ignore-errors', dest='ignore_errors', action='store_true', default=False,
+@@ -473,9 +484,14 @@ class GalaxyCLI(CLI):
+                         server_options['token'] = GalaxyToken(token=token_val)
+ 
+             server_options['validate_certs'] = validate_certs
++            server_options['clear_response_cache'] = clear_response_cache
++            server_options['no_cache'] = no_cache
+ 
+             config_servers.append(GalaxyAPI(self.galaxy, server_key, **server_options))
+ 
++        clear_response_cache = context.CLIARGS.get('clear_response_cache', False)
++        no_cache = context.CLIARGS.get('no_cache', True)
++
+         cmd_server = context.CLIARGS['api_server']
+         cmd_token = GalaxyToken(token=context.CLIARGS['api_key'])
+         if cmd_server:
+@@ -486,14 +502,18 @@ class GalaxyCLI(CLI):
+                 self.api_servers.append(config_server)
+             else:
+                 self.api_servers.append(GalaxyAPI(self.galaxy, 'cmd_arg', cmd_server, token=cmd_token,
+-                                                  validate_certs=validate_certs))
++                                                  validate_certs=validate_certs,
++                                                  clear_response_cache=clear_response_cache,
++                                                  no_cache=no_cache))
+         else:
+             self.api_servers = config_servers
+ 
+         # Default to C.GALAXY_SERVER if no servers were defined
+         if len(self.api_servers) == 0:
+             self.api_servers.append(GalaxyAPI(self.galaxy, 'default', C.GALAXY_SERVER, token=cmd_token,
+-                                              validate_certs=validate_certs))
++                                              validate_certs=validate_certs,
++                                              clear_response_cache=clear_response_cache,
++                                              no_cache=no_cache))
+ 
+         context.CLIARGS['func']()
+ 
+diff --git a/lib/ansible/config/base.yml b/lib/ansible/config/base.yml
+index e9706876e8..fe896f715e 100644
+--- a/lib/ansible/config/base.yml
++++ b/lib/ansible/config/base.yml
+@@ -1492,6 +1492,19 @@ GALAXY_TOKEN_PATH:
+   - {key: token_path, section: galaxy}
+   type: path
+   version_added: "2.9"
++GALAXY_CACHE_DIR:
++  default: ~/.ansible/galaxy_cache
++  description:
++  - The directory that stores cached responses from a Galaxy server.
++  - This is only used by the ``ansible-galaxy collection install`` and ``download`` commands.
++  - Cache files inside this dir will be ignored if they are world writable.
++  env:
++  - name: ANSIBLE_GALAXY_CACHE_DIR
++  ini:
++  - section: galaxy
++    key: cache_dir
++  type: path
++  version_added: '2.11'
+ GALAXY_DISPLAY_PROGRESS:
+   default: ~
+   description:
+diff --git a/lib/ansible/galaxy/api.py b/lib/ansible/galaxy/api.py
+index 7f6ed9e50f..4b5a91c9f0 100644
+--- a/lib/ansible/galaxy/api.py
++++ b/lib/ansible/galaxy/api.py
+@@ -5,9 +5,11 @@
+ from __future__ import (absolute_import, division, print_function)
+ __metaclass__ = type
+ 
++import errno
+ import hashlib
+ import json
+ import os
++import stat
+ import tarfile
+ import uuid
+ import time
+@@ -21,6 +23,7 @@ from ansible.module_utils.six.moves.urllib.parse import quote as urlquote, urlen
+ from ansible.module_utils._text import to_bytes, to_native, to_text
+ from ansible.module_utils.urls import open_url, prepare_multipart
+ from ansible.utils.display import Display
++from ansible.utils.path import makedirs_safe
+ from ansible.utils.hashing import secure_hash_s
+ 
+ try:
+@@ -32,6 +35,20 @@ except ImportError:
+ display = Display()
+ 
+ 
++def get_cache_id(url):
++    """ Gets the cache ID for the given URL: '<hostname>:<port>' without credentials, port empty if invalid """
++    url_info = urlparse(url)
++
++    port = None
++    try:
++        port = url_info.port
++    except ValueError:
++        pass  # While the URL is probably invalid, let the caller figure that out when using it
++
++    # Cannot use netloc because it could contain credentials if the server specified had them in there.
++    return '%s:%s' % (url_info.hostname, port or '')
++
++
+ def g_connect(versions):
+     """
+     Wrapper to lazily initialize connection info to Galaxy and verify the API versions required are available on the
+@@ -170,7 +187,7 @@ class GalaxyAPI:
+     """ This class is meant to be used as a API client for an Ansible Galaxy server """
+ 
+     def __init__(self, galaxy, name, url, username=None, password=None, token=None, validate_certs=True,
+-                 available_api_versions=None):
++                 available_api_versions=None, clear_response_cache=False, no_cache=True):
+         self.galaxy = galaxy
+         self.name = name
+         self.username = username
+@@ -179,9 +196,54 @@ class GalaxyAPI:
+         self.api_server = url
+         self.validate_certs = validate_certs
+         self._available_api_versions = available_api_versions or {}
++        self._cache = None
++
++        b_cache_dir = to_bytes(C.config.get_config_value('GALAXY_CACHE_DIR'), errors='surrogate_or_strict')
++        cache_file = os.path.join(b_cache_dir, b'api.json')
++
++        if clear_response_cache:
++            try:
++                os.remove(cache_file)
++            except OSError as e:
++                if e.errno != errno.ENOENT:
++                    raise
++
++        if not no_cache:
++            makedirs_safe(b_cache_dir, mode=0o700)
++            self._prepare_cache(cache_file)
+ 
+         display.debug('Validate TLS certificates for %s: %s' % (self.api_server, self.validate_certs))
+ 
++    def _prepare_cache(self, cache_file):
++        """ Creates or validates the api.json cache store and loads it into self._cache """
++        cache_path = to_text(cache_file, errors='surrogate_or_strict')
++
++        if not os.path.exists(cache_file):
++            # Create with 0o600 and a version-only body
++            fd = os.open(cache_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
++            with os.fdopen(fd, 'wb') as fd_out:
++                fd_out.write(to_bytes(json.dumps({'version': 1}), errors='surrogate_or_strict'))
++
++        if os.stat(cache_file).st_mode & stat.S_IWOTH:
++            display.warning('Galaxy cache has world writable access (%s), ignoring it as a cache source.' % cache_path)
++            return
++
++        with open(cache_file, mode='rb') as fd:
++            json_val = to_text(fd.read(), errors='surrogate_or_strict')
++
++        try:
++            cache = json.loads(json_val)
++        except ValueError:
++            cache = None
++
++        if not isinstance(cache, dict) or cache.get('version', None) != 1:
++            cache = {'version': 1}
++            # Rewrite in place, preserving the existing permissions
++            with open(cache_file, mode='wb') as fd:
++                fd.write(to_bytes(json.dumps(cache), errors='surrogate_or_strict'))
++
++        self._cache = cache
++
+     @property
+     @g_connect(['v1', 'v2', 'v3'])
+     def available_api_versions(self):
+diff --git a/test/units/galaxy/test_api.py b/test/units/galaxy/test_api.py
+index f333a64b57..42796dabcd 100644
+--- a/test/units/galaxy/test_api.py
++++ b/test/units/galaxy/test_api.py
+@@ -17,6 +17,7 @@ import time
+ from io import BytesIO, StringIO
+ from units.compat.mock import MagicMock
+ 
++from ansible import constants as C
+ from ansible import context
+ from ansible.errors import AnsibleError
+ from ansible.galaxy import api as galaxy_api
+@@ -910,3 +911,29 @@ def test_get_role_versions_pagination(monkeypatch, responses):
+     assert mock_open.mock_calls[0][1][0] == 'https://galaxy.com/api/v1/roles/432/versions/?page_size=50'
+     if len(responses) == 2:
+         assert mock_open.mock_calls[1][1][0] == 'https://galaxy.com/api/v1/roles/432/versions/?page=2&page_size=50'
++
++
++def test_get_cache_id():
++    assert galaxy_api.get_cache_id('https://user:pw@galaxy.example.com:8443/api/') == 'galaxy.example.com:8443'
++    assert galaxy_api.get_cache_id('https://galaxy.example.com/api/') == 'galaxy.example.com:'
++
++
++def test_cache_create_and_world_writable(tmp_path, monkeypatch):
++    cache_dir = str(tmp_path / 'cache')
++    monkeypatch.setattr(C.config, 'get_config_value', lambda *a, **k: cache_dir)
++    obj = GalaxyAPI(None, "test", "https://galaxy.ansible.com/api/")
++    assert obj._cache is None
++    assert not os.path.exists(cache_dir)
++
++    obj = GalaxyAPI(None, "test", "https://galaxy.ansible.com/api/", no_cache=False)
++    path = os.path.join(cache_dir, 'api.json')
++    assert open(path).read() == '{"version": 1}'
++    assert obj._cache == {'version': 1}
++    assert os.stat(path).st_mode & 0o777 == 0o600
++
++    os.chmod(path, 0o666)
++    obj = GalaxyAPI(None, "test", "https://galaxy.ansible.com/api/", no_cache=False)
++    assert obj._cache is None
++
++    GalaxyAPI(None, "test", "https://galaxy.ansible.com/api/", clear_response_cache=True)
++    assert not os.path.exists(path)

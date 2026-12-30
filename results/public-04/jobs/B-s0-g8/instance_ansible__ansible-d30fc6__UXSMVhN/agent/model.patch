@@ -1,0 +1,209 @@
+diff --git a/changelogs/fragments/galaxy-build-preserve-symlinks.yml b/changelogs/fragments/galaxy-build-preserve-symlinks.yml
+new file mode 100644
+index 0000000000..68e2f17652
+--- /dev/null
++++ b/changelogs/fragments/galaxy-build-preserve-symlinks.yml
+@@ -0,0 +1,2 @@
++minor_changes:
++- ansible-galaxy collection build - preserve symlinks that point inside the collection instead of copying their targets.
+diff --git a/lib/ansible/galaxy/collection.py b/lib/ansible/galaxy/collection.py
+index 32250ee1da..1591c74af6 100644
+--- a/lib/ansible/galaxy/collection.py
++++ b/lib/ansible/galaxy/collection.py
+@@ -904,6 +904,15 @@ def _get_galaxy_yml(b_galaxy_yml_path):
+     return galaxy_yml
+ 
+ 
++def _is_child_path(path, parent_path):
++    """Return True if path is parent_path itself or lies beneath it."""
++    b_path = to_bytes(path, errors='surrogate_or_strict')
++    b_parent = to_bytes(parent_path, errors='surrogate_or_strict')
++    b_path = os.path.normpath(b_path)
++    b_parent = os.path.normpath(b_parent)
++    return b_path == b_parent or b_path.startswith(os.path.join(b_parent, b''))
++
++
+ def _build_files_manifest(b_collection_path, namespace, name, ignore_patterns):
+     # We always ignore .pyc and .retry files as well as some well known version control directories. The ignore
+     # patterns can be extended by the build_ignore key in galaxy.yml
+@@ -955,7 +964,7 @@ def _build_files_manifest(b_collection_path, namespace, name, ignore_patterns):
+                 if os.path.islink(b_abs_path):
+                     b_link_target = os.path.realpath(b_abs_path)
+ 
+-                    if not b_link_target.startswith(b_top_level_dir):
++                    if not _is_child_path(b_link_target, b_top_level_dir):
+                         display.warning("Skipping '%s' as it is a symbolic link to a directory outside the collection"
+                                         % to_text(b_abs_path))
+                         continue
+@@ -966,7 +975,8 @@ def _build_files_manifest(b_collection_path, namespace, name, ignore_patterns):
+ 
+                 manifest['files'].append(manifest_entry)
+ 
+-                _walk(b_abs_path, b_top_level_dir)
++                if not os.path.islink(b_abs_path):
++                    _walk(b_abs_path, b_top_level_dir)
+             else:
+                 if any(fnmatch.fnmatch(b_rel_path, b_pattern) for b_pattern in b_ignore_patterns):
+                     display.vvv("Skipping '%s' for collection build" % to_text(b_abs_path))
+@@ -1052,7 +1062,18 @@ def _build_collection_tar(b_collection_path, b_tar_path, collection_manifest, fi
+                     tarinfo.uname = tarinfo.gname = ''
+                     return tarinfo
+ 
+-                tar_file.add(os.path.realpath(b_src_path), arcname=filename, recursive=False, filter=reset_stat)
++                b_real_path = os.path.realpath(b_src_path)
++                if os.path.islink(b_src_path) and _is_child_path(b_real_path, os.path.realpath(b_collection_path)):
++                    # Internal symlink: preserve it, relative to the directory containing the link.
++                    b_link_target = os.path.relpath(b_real_path, os.path.realpath(os.path.dirname(b_src_path)))
++                    tar_info = tarfile.TarInfo(filename)
++                    tar_info.type = tarfile.SYMTYPE
++                    tar_info.linkname = to_native(b_link_target, errors='surrogate_or_strict')
++                    tar_info.mtime = time.time()
++                    tar_info.mode = 0o0777
++                    tar_file.addfile(tarinfo=tar_info)
++                else:
++                    tar_file.add(b_real_path, arcname=filename, recursive=False, filter=reset_stat)
+ 
+         shutil.copy(b_tar_filepath, b_tar_path)
+         collection_name = "%s.%s" % (collection_manifest['collection_info']['namespace'],
+@@ -1361,7 +1382,7 @@ def _download_file(url, b_path, expected_hash, validate_certs, headers=None):
+ 
+ 
+ def _extract_tar_file(tar, filename, b_dest, b_temp_path, expected_hash=None):
+-    with _get_tar_file_member(tar, filename) as tar_obj:
++    with _get_tar_file_member(tar, filename) as (dummy, tar_obj):
+         with tempfile.NamedTemporaryFile(dir=b_temp_path, delete=False) as tmpfile_obj:
+             actual_hash = _consume_file(tar_obj, tmpfile_obj)
+ 
+@@ -1400,14 +1421,20 @@ def _get_tar_file_member(tar, filename):
+             to_native(tar.name),
+             n_filename))
+ 
+-    return _tarfile_extract(tar, member)
++    return _tar_member_and_stream(tar, member)
++
++
++@contextmanager
++def _tar_member_and_stream(tar, member):
++    with _tarfile_extract(tar, member) as tar_obj:
++        yield member, tar_obj
+ 
+ 
+ def _get_json_from_tar_file(b_path, filename):
+     file_contents = ''
+ 
+     with tarfile.open(b_path, mode='r') as collection_tar:
+-        with _get_tar_file_member(collection_tar, filename) as tar_obj:
++        with _get_tar_file_member(collection_tar, filename) as (dummy, tar_obj):
+             bufsize = 65536
+             data = tar_obj.read(bufsize)
+             while data:
+@@ -1419,7 +1446,7 @@ def _get_json_from_tar_file(b_path, filename):
+ 
+ def _get_tar_file_hash(b_path, filename):
+     with tarfile.open(b_path, mode='r') as collection_tar:
+-        with _get_tar_file_member(collection_tar, filename) as tar_obj:
++        with _get_tar_file_member(collection_tar, filename) as (dummy, tar_obj):
+             return _consume_file(tar_obj)
+ 
+ 
+diff --git a/test/units/galaxy/test_collection.py b/test/units/galaxy/test_collection.py
+index 19ebe37290..84c1b6b89a 100644
+--- a/test/units/galaxy/test_collection.py
++++ b/test/units/galaxy/test_collection.py
+@@ -507,14 +507,9 @@ def test_build_copy_symlink_target_inside_collection(collection_input):
+     actual = collection._build_files_manifest(to_bytes(input_dir), 'namespace', 'collection', [])
+ 
+     linked_entries = [e for e in actual['files'] if e['name'].startswith('playbooks/roles/linked')]
+-    assert len(linked_entries) == 3
++    assert len(linked_entries) == 1
+     assert linked_entries[0]['name'] == 'playbooks/roles/linked'
+     assert linked_entries[0]['ftype'] == 'dir'
+-    assert linked_entries[1]['name'] == 'playbooks/roles/linked/tasks'
+-    assert linked_entries[1]['ftype'] == 'dir'
+-    assert linked_entries[2]['name'] == 'playbooks/roles/linked/tasks/main.yml'
+-    assert linked_entries[2]['ftype'] == 'file'
+-    assert linked_entries[2]['chksum_sha256'] == '9c97a1633c51796999284c62236b8d5462903664640079b80c37bf50080fcbc3'
+ 
+ 
+ def test_build_with_symlink_inside_collection(collection_input):
+@@ -542,29 +537,15 @@ def test_build_with_symlink_inside_collection(collection_input):
+     with tarfile.open(output_artifact, mode='r') as actual:
+         members = actual.getmembers()
+ 
+-        linked_members = [m for m in members if m.path.startswith('playbooks/roles/linked/tasks')]
+-        assert len(linked_members) == 2
+-        assert linked_members[0].name == 'playbooks/roles/linked/tasks'
+-        assert linked_members[0].isdir()
+-
+-        assert linked_members[1].name == 'playbooks/roles/linked/tasks/main.yml'
+-        assert linked_members[1].isreg()
+-
+-        linked_task = actual.extractfile(linked_members[1].name)
+-        actual_task = secure_hash_s(linked_task.read())
+-        linked_task.close()
+-
+-        assert actual_task == 'f4dcc52576b6c2cd8ac2832c52493881c4e54226'
++        linked_members = [m for m in members if m.path == 'playbooks/roles/linked']
++        assert len(linked_members) == 1
++        assert linked_members[0].issym()
++        assert linked_members[0].linkname == '../../roles/linked'
+ 
+         linked_file = [m for m in members if m.path == 'docs/README.md']
+         assert len(linked_file) == 1
+-        assert linked_file[0].isreg()
+-
+-        linked_file_obj = actual.extractfile(linked_file[0].name)
+-        actual_file = secure_hash_s(linked_file_obj.read())
+-        linked_file_obj.close()
+-
+-        assert actual_file == '63444bfc766154e1bc7557ef6280de20d03fcd81'
++        assert linked_file[0].issym()
++        assert linked_file[0].linkname == '../README.md'
+ 
+ 
+ def test_publish_no_wait(galaxy_server, collection_artifact, monkeypatch):
+@@ -957,10 +938,43 @@ def test_get_tar_file_member(tmp_tarfile):
+ 
+     temp_dir, tfile, filename, checksum = tmp_tarfile
+ 
+-    with collection._get_tar_file_member(tfile, filename) as tar_file_obj:
++    with collection._get_tar_file_member(tfile, filename) as (tar_file_member, tar_file_obj):
++        assert isinstance(tar_file_member, tarfile.TarInfo)
+         assert isinstance(tar_file_obj, tarfile.ExFileObject)
+ 
+ 
++def test_is_child_path():
++    assert collection._is_child_path('/a/b', '/a/b')
++    assert collection._is_child_path('/a/b/c', '/a/b')
++    assert not collection._is_child_path('/a/bc', '/a/b')
++    assert not collection._is_child_path('/a', '/a/b')
++
++
++def test_build_tar_preserves_internal_symlinks(tmp_path):
++    root = tmp_path / 'col'
++    (root / 'real').mkdir(parents=True)
++    (root / 'real' / 'f.txt').write_text('x')
++    (root / 'dlink').symlink_to('real')
++    (root / 'flink').symlink_to('real/f.txt')
++    outside = tmp_path / 'out.txt'
++    outside.write_text('outside')
++    (root / 'ext').symlink_to(outside)
++    b_root = to_bytes(str(root))
++
++    manifest = collection._build_files_manifest(b_root, 'ns', 'col', [])
++    names = [f['name'] for f in manifest['files']]
++    assert 'dlink' in names and 'dlink/f.txt' not in names
++
++    tar_path = to_bytes(str(tmp_path / 'out.tar.gz'))
++    cm = {'file_manifest_file': {}, 'collection_info': {'namespace': 'ns', 'name': 'col'}}
++    collection._build_collection_tar(b_root, tar_path, cm, manifest)
++    with tarfile.open(tar_path) as t:
++        assert t.getmember('dlink').type == tarfile.SYMTYPE
++        assert t.getmember('dlink').linkname == 'real'
++        assert t.getmember('flink').linkname == 'real/f.txt'
++        assert t.getmember('ext').type == tarfile.REGTYPE
++
++
+ def test_get_nonexistent_tar_file_member(tmp_tarfile):
+     temp_dir, tfile, filename, checksum = tmp_tarfile
+ 

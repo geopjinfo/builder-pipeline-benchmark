@@ -1,0 +1,1021 @@
+diff --git a/docs/CONVENTIONS.md b/docs/CONVENTIONS.md
+index 2f4bab0..0c9c043 100644
+--- a/docs/CONVENTIONS.md
++++ b/docs/CONVENTIONS.md
+@@ -69,9 +69,18 @@ A missing or unknown key is 401 before any permission check. The 401 body never
+ 
+ ## 6. Reads and query budgets
+ 
+-- A list route runs at most two SQL statements per request: one count and one page. Relations are not expanded.
++- A list route runs at most two SQL statements beyond API key authentication, one count and one page. Relations are not expanded.
+ - A detail route runs one statement for the entity and at most one per declared relation.
+-- `queryCounter(db)` counts statements per connection; tests of the budget reset it before the request.
++- `queryCounter(db)` counts every statement on the connection, including report queries, job SQL and transaction
++  boundaries. Reset it before measuring a request.
++- Every HTTP and CLI report in every format uses at most three report statements. The count stays constant as
++  rows grow. Send each set of values, such as all budget windows, in one statement.
++- A due run adds at most six statements per due rule, independent of occurrence count. Insert all occurrences,
++  advance the rule and record one `recurring-rule.materialized` audit row in a single transaction per rule.
++  Its `after` contains `created` and the ordered `occurrences` and matching `entryIds`.
++- Filter invoices, payments, statements and reconciliations by status, events by name and audit rows by actor
++  using indexes. These reads and invoice aging must show index searches or covering index scans in
++  `EXPLAIN QUERY PLAN`, with no plain scans of ledger tables. Add indexes in a new migration.
+ - The rate limiter (`src/api/plugins/rate-limit.ts`) is optional and counts writes per key in aligned windows. When it
+   refuses, the answer is `rate_limited` (429) with `retry-after` and the `ratelimit-*` headers.
+ 
+diff --git a/src/api/plugins/auth.ts b/src/api/plugins/auth.ts
+index 2567b7e..bd108a6 100644
+--- a/src/api/plugins/auth.ts
++++ b/src/api/plugins/auth.ts
+@@ -1,6 +1,6 @@
+ import type { FastifyInstance, FastifyRequest } from 'fastify';
+ import { ForbiddenError, UnauthorizedError } from '../../shared/errors.js';
+-import { grants, type PermissionKey } from '../../core/permissions.js';
++import { grants, roles, type PermissionKey } from '../../core/permissions.js';
+ import type { Actor } from '../../core/audit.js';
+ import type { ApiKey, ApiKeyRepository } from '../../modules/api-keys/repository.js';
+ 
+@@ -67,9 +67,15 @@ export function registerAuth(app: FastifyInstance, options: AuthOptions): void {
+       request.actor = { kind: 'system', id: 'anonymous' };
+       return;
+     }
+-    const key = authenticate(options.apiKeys, readHeader(request));
+-    authorize(key, request.routeOptions.config.permission);
+-    options.apiKeys.touch(key.id);
++    const secret = readHeader(request);
++    const { permission } = request.routeOptions.config;
++    // Only record use before authorization when every role has the permission.
++    const touched = secret && permission && roles.every((role) => grants(role, permission))
++      ? options.apiKeys.touchBySecret(secret)
++      : undefined;
++    const key = touched ?? authenticate(options.apiKeys, secret);
++    authorize(key, permission);
++    if (!touched) options.apiKeys.touch(key.id);
+     request.apiKey = key;
+     request.actor = { kind: 'api-key', id: key.id };
+   });
+diff --git a/src/core/db.ts b/src/core/db.ts
+index 0092aaf..908e5cd 100644
+--- a/src/core/db.ts
++++ b/src/core/db.ts
+@@ -52,9 +52,9 @@ export function queryCounter(db: Database): QueryCounter {
+ 
+ function configure(db: Database, readonly: boolean): void {
+   if (!readonly) {
+-    db.exec('PRAGMA journal_mode = WAL');
+-    db.exec('PRAGMA foreign_keys = ON');
+-    db.exec('PRAGMA busy_timeout = 5000');
++    execute(db, 'PRAGMA journal_mode = WAL');
++    execute(db, 'PRAGMA foreign_keys = ON');
++    execute(db, 'PRAGMA busy_timeout = 5000');
+   }
+ }
+ 
+@@ -70,7 +70,7 @@ export function openDatabase(options: OpenDatabaseOptions = {}): Database {
+ 
+ export function openMemoryDatabase(): Database {
+   const db = new DatabaseSync(':memory:');
+-  db.exec('PRAGMA foreign_keys = ON');
++  execute(db, 'PRAGMA foreign_keys = ON');
+   return db;
+ }
+ 
+@@ -90,6 +90,16 @@ export function execute(db: Database, sql: string, params: unknown[] = []): { ch
+   return { changes: Number(result.changes) };
+ }
+ 
++/** SQLite identifies the end of each statement, including triggers with internal semicolons. */
++export function executeScript(db: Database, sql: string): void {
++  while (sql.trim()) {
++    const statement = db.prepare(sql);
++    queryCounter(db).record(statement.sourceSQL);
++    statement.run();
++    sql = sql.slice(statement.sourceSQL.length);
++  }
++}
++
+ export function inTransaction(db: Database): boolean {
+   return db.isTransaction;
+ }
+@@ -102,13 +112,13 @@ export function transaction<T>(db: Database, fn: () => T): T {
+   if (db.isTransaction) {
+     return fn();
+   }
+-  db.exec('BEGIN IMMEDIATE');
++  execute(db, 'BEGIN IMMEDIATE');
+   try {
+     const result = fn();
+-    db.exec('COMMIT');
++    execute(db, 'COMMIT');
+     return result;
+   } catch (error) {
+-    db.exec('ROLLBACK');
++    execute(db, 'ROLLBACK');
+     throw error;
+   }
+ }
+diff --git a/src/core/migrations.ts b/src/core/migrations.ts
+index 5b940c7..2556007 100644
+--- a/src/core/migrations.ts
++++ b/src/core/migrations.ts
+@@ -1,4 +1,4 @@
+-import { execute, queryAll, transaction, type Database } from './db.js';
++import { execute, executeScript, queryAll, transaction, type Database } from './db.js';
+ import { auditMigration } from './audit.js';
+ import { eventsMigration } from './events.js';
+ import { idempotencyMigration } from './idempotency.js';
+@@ -10,17 +10,30 @@ export interface Migration {
+   up: string;
+ }
+ 
++const filteredReadIndexes: Migration = {
++  version: 103,
++  name: 'index_filtered_reads',
++  up: `
++    CREATE INDEX invoices_status_due_idx ON invoices (status, due_on, number);
++    CREATE INDEX payments_status_idx ON payments (status, paid_on DESC, created_at DESC);
++    CREATE INDEX statements_status_idx ON statements (status, period_start DESC, created_at DESC);
++    CREATE INDEX reconciliations_status_idx ON reconciliations (status, as_of DESC, created_at DESC);
++    CREATE INDEX domain_events_name_idx ON domain_events (name, occurred_at);
++    CREATE INDEX audit_log_actor_idx ON audit_log (actor_id, recorded_at);
++  `,
++};
++
+ /**
+  * Every migration the service knows, in version order. Module migrations carry versions 1 to 99 (one per module,
+  * see src/modules/index.ts); core tables start at 100. A migration is never edited once it has shipped: a schema
+  * change is a new version (CONVENTIONS.md §3).
+  */
+-export const migrations: Migration[] = [...moduleMigrations, auditMigration, eventsMigration, idempotencyMigration].sort(
++export const migrations: Migration[] = [...moduleMigrations, auditMigration, eventsMigration, idempotencyMigration, filteredReadIndexes].sort(
+   (a, b) => a.version - b.version,
+ );
+ 
+ function ensureMigrationsTable(db: Database): void {
+-  db.exec(`
++  executeScript(db, `
+     CREATE TABLE IF NOT EXISTS schema_migrations (
+       version INTEGER PRIMARY KEY,
+       name TEXT NOT NULL,
+@@ -46,7 +59,7 @@ export function runMigrations(db: Database, list: Migration[] = migrations): num
+       continue;
+     }
+     transaction(db, () => {
+-      db.exec(migration.up);
++      executeScript(db, migration.up);
+       execute(db, 'INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)', [
+         migration.version,
+         migration.name,
+diff --git a/src/jobs/store/sqlite.ts b/src/jobs/store/sqlite.ts
+index d736c7e..740dd41 100644
+--- a/src/jobs/store/sqlite.ts
++++ b/src/jobs/store/sqlite.ts
+@@ -1,4 +1,4 @@
+-import type { DatabaseSync } from 'node:sqlite';
++import { execute, executeScript, queryAll, queryOne, type Database } from '../../core/db.js';
+ import {
+   emptyStatusCounts,
+   type Job,
+@@ -79,104 +79,85 @@ export interface SqliteJobStoreOptions {
+ 
+ export class SqliteJobStore implements JobStore {
+   constructor(
+-    private readonly db: DatabaseSync,
++    private readonly db: Database,
+     options: SqliteJobStoreOptions = {},
+   ) {
+     if (options.ensureSchema ?? true) {
+-      this.db.exec(jobsTableSql);
++      executeScript(this.db, jobsTableSql);
+     }
+   }
+ 
+   async insert(job: Job): Promise<Job> {
+-    this.db
+-      .prepare(`INSERT INTO jobs (${columns}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+-      .run(
+-        job.id,
+-        job.type,
+-        JSON.stringify(job.payload),
+-        job.status,
+-        job.attempts,
+-        job.maxAttempts,
+-        job.timeoutMs,
+-        job.runAt,
+-        job.idempotencyKey,
+-        job.lastError,
+-        job.createdAt,
+-        job.updatedAt,
+-        job.finishedAt,
+-      );
++    execute(this.db, `INSERT INTO jobs (${columns}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, [
++      job.id,
++      job.type,
++      JSON.stringify(job.payload),
++      job.status,
++      job.attempts,
++      job.maxAttempts,
++      job.timeoutMs,
++      job.runAt,
++      job.idempotencyKey,
++      job.lastError,
++      job.createdAt,
++      job.updatedAt,
++      job.finishedAt,
++    ]);
+     return { ...job };
+   }
+ 
+   async get(id: string): Promise<Job | undefined> {
+-    const row = this.db.prepare(`SELECT ${columns} FROM jobs WHERE id = ?`).get(id) as JobRow | undefined;
++    const row = queryOne<JobRow>(this.db, `SELECT ${columns} FROM jobs WHERE id = ?`, [id]);
+     return row ? toJob(row) : undefined;
+   }
+ 
+   async findByIdempotencyKey(type: string, key: string): Promise<Job | undefined> {
+-    const row = this.db
+-      .prepare(`SELECT ${columns} FROM jobs WHERE type = ? AND idempotency_key = ?`)
+-      .get(type, key) as JobRow | undefined;
++    const row = queryOne<JobRow>(this.db, `SELECT ${columns} FROM jobs WHERE type = ? AND idempotency_key = ?`, [type, key]);
+     return row ? toJob(row) : undefined;
+   }
+ 
+   async claimNext(now: string): Promise<Job | undefined> {
+-    const row = this.db
+-      .prepare(
+-        `UPDATE jobs SET status = 'running', updated_at = ?
++    const row = queryOne<JobRow>(this.db, `UPDATE jobs SET status = 'running', updated_at = ?
+          WHERE id = (
+            SELECT id FROM jobs WHERE status = 'pending' AND run_at <= ?
+            ORDER BY run_at, created_at LIMIT 1
+          )
+-         RETURNING ${columns}`,
+-      )
+-      .get(now, now) as JobRow | undefined;
++         RETURNING ${columns}`, [now, now]);
+     return row ? toJob(row) : undefined;
+   }
+ 
+   async nextRunAt(): Promise<string | undefined> {
+-    const row = this.db.prepare(`SELECT MIN(run_at) AS run_at FROM jobs WHERE status = 'pending'`).get() as
+-      | { run_at: string | null }
+-      | undefined;
++    const row = queryOne<{ run_at: string | null }>(this.db, `SELECT MIN(run_at) AS run_at FROM jobs WHERE status = 'pending'`);
+     return row?.run_at ?? undefined;
+   }
+ 
+   async update(job: Job): Promise<Job> {
+-    const result = this.db
+-      .prepare(
+-        `UPDATE jobs SET payload = ?, status = ?, attempts = ?, max_attempts = ?, timeout_ms = ?, run_at = ?,
+-         last_error = ?, updated_at = ?, finished_at = ? WHERE id = ?`,
+-      )
+-      .run(
+-        JSON.stringify(job.payload),
+-        job.status,
+-        job.attempts,
+-        job.maxAttempts,
+-        job.timeoutMs,
+-        job.runAt,
+-        job.lastError,
+-        job.updatedAt,
+-        job.finishedAt,
+-        job.id,
+-      );
+-    if (Number(result.changes) === 0) {
++    const result = execute(this.db, `UPDATE jobs SET payload = ?, status = ?, attempts = ?, max_attempts = ?, timeout_ms = ?, run_at = ?,
++         last_error = ?, updated_at = ?, finished_at = ? WHERE id = ?`, [
++      JSON.stringify(job.payload),
++      job.status,
++      job.attempts,
++      job.maxAttempts,
++      job.timeoutMs,
++      job.runAt,
++      job.lastError,
++      job.updatedAt,
++      job.finishedAt,
++      job.id,
++    ]);
++    if (result.changes === 0) {
+       throw new Error(`Job ${job.id} does not exist`);
+     }
+     return { ...job };
+   }
+ 
+   async listByStatus(status: JobStatus, limit = 100): Promise<Job[]> {
+-    const rows = this.db
+-      .prepare(`SELECT ${columns} FROM jobs WHERE status = ? ORDER BY created_at LIMIT ?`)
+-      .all(status, limit) as unknown as JobRow[];
++    const rows = queryAll<JobRow>(this.db, `SELECT ${columns} FROM jobs WHERE status = ? ORDER BY created_at LIMIT ?`, [status, limit]);
+     return rows.map(toJob);
+   }
+ 
+   async countByStatus(): Promise<StatusCounts> {
+-    const rows = this.db.prepare('SELECT status, COUNT(*) AS count FROM jobs GROUP BY status').all() as Array<{
+-      status: JobStatus;
+-      count: number;
+-    }>;
++    const rows = queryAll<{ status: JobStatus; count: number }>(this.db, 'SELECT status, COUNT(*) AS count FROM jobs GROUP BY status');
+     const counts = emptyStatusCounts();
+     for (const row of rows) {
+       counts[row.status] = Number(row.count);
+@@ -185,6 +166,6 @@ export class SqliteJobStore implements JobStore {
+   }
+ 
+   async clear(): Promise<void> {
+-    this.db.exec('DELETE FROM jobs');
++    execute(this.db, 'DELETE FROM jobs');
+   }
+ }
+diff --git a/src/modules/api-keys/repository.ts b/src/modules/api-keys/repository.ts
+index b02654c..d95c903 100644
+--- a/src/modules/api-keys/repository.ts
++++ b/src/modules/api-keys/repository.ts
+@@ -81,6 +81,15 @@ export class ApiKeyRepository {
+     return row ? toApiKey(row) : undefined;
+   }
+ 
++  touchBySecret(secret: string): ApiKey | undefined {
++    const row = queryOne<ApiKeyRow>(
++      this.db,
++      `UPDATE api_keys SET last_used_at = ? WHERE key_hash = ? AND revoked_at IS NULL RETURNING ${columns}`,
++      [this.clock.now().toISOString(), hashApiKey(secret)],
++    );
++    return row ? toApiKey(row) : undefined;
++  }
++
+   findById(id: string): ApiKey | undefined {
+     const row = queryOne<ApiKeyRow>(this.db, `SELECT ${columns} FROM api_keys WHERE id = ?`, [id]);
+     return row ? toApiKey(row) : undefined;
+diff --git a/src/modules/entries/repository.ts b/src/modules/entries/repository.ts
+index 46464f1..5500ab3 100644
+--- a/src/modules/entries/repository.ts
++++ b/src/modules/entries/repository.ts
+@@ -86,6 +86,18 @@ export class EntryRepository {
+     private readonly clock: Clock = systemClock,
+   ) {}
+ 
++  createOccurrences(input: Omit<CreateEntryInput, 'occurredAt'>, occurrences: string[]): string[] {
++    const now = this.clock.now().toISOString();
++    const entries = occurrences.map((occurredAt) => ({ id: randomUUID(), occurredAt }));
++    execute(this.db,
++      `INSERT INTO entries (${columns})
++       SELECT value ->> 'id', ?, ?, ?, ?, value ->> 'occurredAt', ?, ?, ?
++       FROM json_each(?) ORDER BY key`,
++      [input.accountId, input.amountCents, input.category, input.memo ?? null, input.counterpartyId ?? null, now, now, JSON.stringify(entries)],
++    );
++    return entries.map((entry) => entry.id);
++  }
++
+   create(input: CreateEntryInput): Entry {
+     const now = this.clock.now().toISOString();
+     const entry: Entry = {
+diff --git a/src/modules/recurring-rules/repository.ts b/src/modules/recurring-rules/repository.ts
+index 169e2fd..a119ae2 100644
+--- a/src/modules/recurring-rules/repository.ts
++++ b/src/modules/recurring-rules/repository.ts
+@@ -200,14 +200,12 @@ export class RecurringRuleRepository {
+     return queryAll<RecurringRuleRow>(this.db, `SELECT ${columns} FROM recurring_rules WHERE active = 1 AND next_run_on <= ? ORDER BY next_run_on, created_at`, [asOf]).map(toRecurringRule);
+   }
+ 
+-  advance(id: string, nextRunOn: string, lastRunOn: string): RecurringRule | undefined {
+-    const existing = this.findById(id);
+-    if (!existing) {
+-      return undefined;
+-    }
+-    const next: RecurringRule = { ...existing, nextRunOn, lastRunOn, runCount: existing.runCount + 1, updatedAt: this.clock.now().toISOString() };
+-    execute(this.db, 'UPDATE recurring_rules SET next_run_on = ?, last_run_on = ?, run_count = ?, updated_at = ? WHERE id = ?', [nextRunOn, lastRunOn, next.runCount, next.updatedAt, id]);
+-    return next;
++  advance(id: string, nextRunOn: string, lastRunOn: string, created = 1): RecurringRule | undefined {
++    const row = queryOne<RecurringRuleRow>(this.db,
++      `UPDATE recurring_rules SET next_run_on = ?, last_run_on = ?, run_count = run_count + ?, updated_at = ?
++       WHERE id = ? RETURNING ${columns}`,
++      [nextRunOn, lastRunOn, created, this.clock.now().toISOString(), id],
++    );
++    return row ? toRecurringRule(row) : undefined;
+   }
+-
+ }
+diff --git a/src/modules/recurring-rules/service.ts b/src/modules/recurring-rules/service.ts
+index d2f8ad1..0282eb4 100644
+--- a/src/modules/recurring-rules/service.ts
++++ b/src/modules/recurring-rules/service.ts
+@@ -120,29 +120,28 @@ export class RecurringRuleService {
+    * Creates one entry per occurrence from nextRunOn up to and including asOf, then moves nextRunOn past asOf.
+    */
+   materialize(id: string, asOf: string, actor: Actor, requestId: string | null): MaterializeResult {
+-    let rule = this.get(id);
+-    let created = 0;
+-    while (rule.active && rule.nextRunOn <= asOf) {
+-      const current = rule;
+-      rule = transaction(this.deps.db, () => {
+-        const entry = this.deps.repos.entries.create({
+-          accountId: current.accountId,
+-          amountCents: current.amountCents,
+-          category: current.category,
+-          memo: current.memo,
+-          occurredAt: current.nextRunOn,
+-          counterpartyId: current.counterpartyId,
+-        });
+-        const advanced = this.deps.repos.recurringRules.advance(current.id, nextOccurrence(current.nextRunOn, current.cadence), current.nextRunOn);
++    return transaction(this.deps.db, () => {
++      const rule = this.get(id);
++      let nextRunOn = rule.nextRunOn;
++      const occurrences: string[] = [];
++      while (rule.active && nextRunOn <= asOf) {
++        occurrences.push(nextRunOn);
++        nextRunOn = nextOccurrence(nextRunOn, rule.cadence);
++      }
++      const created = occurrences.length;
++      if (created > 0) {
++        const entryIds = this.deps.repos.entries.createOccurrences(rule, occurrences);
++        const advanced = this.deps.repos.recurringRules.advance(id, nextRunOn, occurrences[created - 1]!, created);
+         if (!advanced) {
+-          throw new NotFoundError('RecurringRule', current.id);
++          throw new NotFoundError('RecurringRule', id);
+         }
+-        this.deps.audit.record({ actor, action: 'recurring-rule.materialized', entityType: 'recurring-rule', entityId: current.id, after: { entryId: entry.id, occurredAt: current.nextRunOn }, requestId });
+-        return advanced;
+-      });
+-      created += 1;
+-    }
+-    return { ruleId: id, created, nextRunOn: rule.nextRunOn };
++        this.deps.audit.record({
++          actor, action: 'recurring-rule.materialized', entityType: 'recurring-rule', entityId: id,
++          after: { created, occurrences, entryIds }, requestId,
++        });
++      }
++      return { ruleId: id, created, nextRunOn };
++    });
+   }
+ 
+   /** Runs every due rule. The job and the run-due route both call this. */
+diff --git a/src/report/finance-queries.ts b/src/report/finance-queries.ts
+index ffcc2d8..98b9ea9 100644
+--- a/src/report/finance-queries.ts
++++ b/src/report/finance-queries.ts
+@@ -1,4 +1,4 @@
+-import type { DatabaseSync } from 'node:sqlite';
++import { queryAll, queryOne, type Database } from '../core/db.js';
+ 
+ /** Reports over the finance modules: invoice aging, budget against actual, cash flow and counterparty balances. */
+ 
+@@ -77,17 +77,16 @@ export function agingBucket(daysOverdue: number): AgingBucket['bucket'] {
+ const bucketOrder: AgingBucket['bucket'][] = ['current', '1-30', '31-60', '61-90', '90+'];
+ 
+ /** Issued invoices with what is still owed, bucketed by days past due at `asOf`. */
+-export function invoiceAging(db: DatabaseSync, asOf: string): AgingReportData {
+-  const rows = db
+-    .prepare(
+-      `SELECT i.id, i.number, i.currency, i.due_on, i.total_cents, c.name AS counterparty,
+-              COALESCE((SELECT SUM(p.amount_cents) FROM payments p WHERE p.invoice_id = i.id AND p.status = 'settled'), 0) AS paid
+-       FROM invoices i
+-       JOIN counterparties c ON c.id = i.counterparty_id
+-       WHERE i.status = 'issued'
+-       ORDER BY i.due_on, i.number`,
+-    )
+-    .all() as Array<{ id: string; number: string; currency: string; due_on: string; total_cents: number; counterparty: string; paid: number }>;
++export function invoiceAging(db: Database, asOf: string): AgingReportData {
++  const rows = queryAll<{ id: string; number: string; currency: string; due_on: string; total_cents: number; counterparty: string; paid: number }>(
++    db,
++    `SELECT i.id, i.number, i.currency, i.due_on, i.total_cents, c.name AS counterparty,
++            COALESCE((SELECT SUM(p.amount_cents) FROM payments p WHERE p.invoice_id = i.id AND p.status = 'settled'), 0) AS paid
++     FROM invoices i
++     JOIN counterparties c ON c.id = i.counterparty_id
++     WHERE i.status = 'issued'
++     ORDER BY i.due_on, i.number`,
++  );
+ 
+   const aging: AgingRow[] = rows.map((row) => {
+     const daysOverdue = daysBetween(row.due_on, asOf);
+@@ -141,38 +140,44 @@ export function budgetWindow(startsOn: string, period: string, asOf: string): {
+ }
+ 
+ /** Every budget with the spend of its category inside the period window that contains `asOf`. */
+-export function budgetVsActual(db: DatabaseSync, asOf: string): BudgetActualRow[] {
+-  const budgets = db
+-    .prepare(
+-      `SELECT b.id, b.period, b.currency, b.amount_cents, b.starts_on, b.ends_on, c.name AS category
+-       FROM budgets b JOIN categories c ON c.id = b.category_id
+-       ORDER BY c.name, b.starts_on`,
+-    )
+-    .all() as Array<{ id: string; period: string; currency: string; amount_cents: number; starts_on: string; ends_on: string | null; category: string }>;
+-  const spent = db.prepare('SELECT COALESCE(-SUM(amount_cents), 0) AS spent FROM entries WHERE category = ? AND amount_cents < 0 AND occurred_at >= ? AND occurred_at <= ?');
+-  return budgets
+-    .filter((b) => b.ends_on === null || b.ends_on >= asOf)
+-    .map((b) => {
+-      const window = budgetWindow(b.starts_on, b.period, asOf);
+-      const row = spent.get(b.category, window.from, window.to) as { spent: number };
+-      const spentCents = Number(row.spent);
+-      return {
+-        budgetId: b.id,
+-        category: b.category,
+-        period: b.period,
+-        currency: b.currency,
+-        windowFrom: window.from,
+-        windowTo: window.to,
+-        amountCents: Number(b.amount_cents),
+-        spentCents,
+-        remainingCents: Number(b.amount_cents) - spentCents,
+-        ratio: Number(b.amount_cents) === 0 ? 0 : Math.round((spentCents / Number(b.amount_cents)) * 10000) / 10000,
+-      };
+-    });
++export function budgetVsActual(db: Database, asOf: string): BudgetActualRow[] {
++  const budgets = queryAll<{ id: string; period: string; currency: string; amount_cents: number; starts_on: string; ends_on: string | null; category: string }>(
++    db,
++    `SELECT b.id, b.period, b.currency, b.amount_cents, b.starts_on, b.ends_on, c.name AS category
++     FROM budgets b JOIN categories c ON c.id = b.category_id
++     ORDER BY c.name, b.starts_on`,
++  );
++  const active = budgets.filter((b) => b.ends_on === null || b.ends_on >= asOf);
++  const windows = active.map((b) => ({ category: b.category, ...budgetWindow(b.starts_on, b.period, asOf) }));
++  const totals = queryAll<{ spent: number }>(
++    db,
++    `SELECT COALESCE(-SUM(e.amount_cents), 0) AS spent
++     FROM json_each(?) w
++     LEFT JOIN entries e ON e.category = w.value ->> 'category' AND e.amount_cents < 0
++       AND e.occurred_at BETWEEN w.value ->> 'from' AND w.value ->> 'to'
++     GROUP BY w.key ORDER BY w.key`,
++    [JSON.stringify(windows)],
++  );
++  return active.map((b, index) => {
++    const window = windows[index]!;
++    const spentCents = Number(totals[index]!.spent);
++    return {
++      budgetId: b.id,
++      category: b.category,
++      period: b.period,
++      currency: b.currency,
++      windowFrom: window.from,
++      windowTo: window.to,
++      amountCents: Number(b.amount_cents),
++      spentCents,
++      remainingCents: Number(b.amount_cents) - spentCents,
++      ratio: Number(b.amount_cents) === 0 ? 0 : Math.round((spentCents / Number(b.amount_cents)) * 10000) / 10000,
++    };
++  });
+ }
+ 
+ /** Cash flow per month across all accounts. Transfers are shown apart and excluded from inflow and outflow. */
+-export function cashflow(db: DatabaseSync, range: { from?: string; to?: string } = {}): CashflowRow[] {
++export function cashflow(db: Database, range: { from?: string; to?: string } = {}): CashflowRow[] {
+   const conditions: string[] = [];
+   const params: unknown[] = [];
+   if (range.from) {
+@@ -185,20 +190,20 @@ export function cashflow(db: DatabaseSync, range: { from?: string; to?: string }
+   }
+   const where = conditions.length > 0 ? ` WHERE ${conditions.join(' AND ')}` : '';
+   const opening = range.from
+-    ? Number((db.prepare('SELECT COALESCE(SUM(amount_cents), 0) AS total FROM entries WHERE occurred_at < ?').get(`${range.from}-01`) as { total: number }).total)
++    ? Number(queryOne<{ total: number }>(db, 'SELECT COALESCE(SUM(amount_cents), 0) AS total FROM entries WHERE occurred_at < ?', [`${range.from}-01`])!.total)
+     : 0;
+-  const rows = db
+-    .prepare(
+-      `SELECT substr(occurred_at, 1, 7) AS month,
+-              COALESCE(SUM(CASE WHEN category <> 'transfer' AND amount_cents > 0 THEN amount_cents ELSE 0 END), 0) AS inflow,
+-              COALESCE(SUM(CASE WHEN category <> 'transfer' AND amount_cents < 0 THEN -amount_cents ELSE 0 END), 0) AS outflow,
+-              COALESCE(SUM(CASE WHEN category = 'transfer' THEN ABS(amount_cents) ELSE 0 END), 0) / 2 AS transfers,
+-              COALESCE(SUM(amount_cents), 0) AS net
+-       FROM entries${where}
+-       GROUP BY month
+-       ORDER BY month`,
+-    )
+-    .all(...(params as never[])) as Array<{ month: string; inflow: number; outflow: number; transfers: number; net: number }>;
++  const rows = queryAll<{ month: string; inflow: number; outflow: number; transfers: number; net: number }>(
++    db,
++    `SELECT substr(occurred_at, 1, 7) AS month,
++            COALESCE(SUM(CASE WHEN category <> 'transfer' AND amount_cents > 0 THEN amount_cents ELSE 0 END), 0) AS inflow,
++            COALESCE(SUM(CASE WHEN category <> 'transfer' AND amount_cents < 0 THEN -amount_cents ELSE 0 END), 0) AS outflow,
++            COALESCE(SUM(CASE WHEN category = 'transfer' THEN ABS(amount_cents) ELSE 0 END), 0) / 2 AS transfers,
++            COALESCE(SUM(amount_cents), 0) AS net
++     FROM entries${where}
++     GROUP BY month
++     ORDER BY month`,
++    params,
++  );
+   let closing = opening;
+   return rows.map((row) => {
+     closing += Number(row.net);
+@@ -207,19 +212,19 @@ export function cashflow(db: DatabaseSync, range: { from?: string; to?: string }
+ }
+ 
+ /** Per counterparty: invoiced, paid, outstanding and the number of entries that name it. */
+-export function counterpartyBalances(db: DatabaseSync, limit: number): CounterpartyBalanceRow[] {
+-  const rows = db
+-    .prepare(
+-      `SELECT c.id, c.name, c.kind,
+-              COALESCE((SELECT SUM(i.total_cents) FROM invoices i WHERE i.counterparty_id = c.id AND i.status IN ('issued', 'paid')), 0) AS invoiced,
+-              COALESCE((SELECT SUM(p.amount_cents) FROM payments p JOIN invoices i ON i.id = p.invoice_id WHERE i.counterparty_id = c.id AND p.status = 'settled'), 0) AS paid,
+-              (SELECT COUNT(*) FROM invoices i WHERE i.counterparty_id = c.id AND i.status = 'issued') AS open_invoices,
+-              (SELECT COUNT(*) FROM entries e WHERE e.counterparty_id = c.id) AS entry_count
+-       FROM counterparties c
+-       ORDER BY (invoiced - paid) DESC, c.name
+-       LIMIT ?`,
+-    )
+-    .all(limit) as Array<{ id: string; name: string; kind: string; invoiced: number; paid: number; open_invoices: number; entry_count: number }>;
++export function counterpartyBalances(db: Database, limit: number): CounterpartyBalanceRow[] {
++  const rows = queryAll<{ id: string; name: string; kind: string; invoiced: number; paid: number; open_invoices: number; entry_count: number }>(
++    db,
++    `SELECT c.id, c.name, c.kind,
++            COALESCE((SELECT SUM(i.total_cents) FROM invoices i WHERE i.counterparty_id = c.id AND i.status IN ('issued', 'paid')), 0) AS invoiced,
++            COALESCE((SELECT SUM(p.amount_cents) FROM payments p JOIN invoices i ON i.id = p.invoice_id WHERE i.counterparty_id = c.id AND p.status = 'settled'), 0) AS paid,
++            (SELECT COUNT(*) FROM invoices i WHERE i.counterparty_id = c.id AND i.status = 'issued') AS open_invoices,
++            (SELECT COUNT(*) FROM entries e WHERE e.counterparty_id = c.id) AS entry_count
++     FROM counterparties c
++     ORDER BY (invoiced - paid) DESC, c.name
++     LIMIT ?`,
++    [limit],
++  );
+   return rows.map((row) => ({
+     counterpartyId: row.id,
+     name: row.name,
+diff --git a/src/report/queries.ts b/src/report/queries.ts
+index d2c33a4..0e4307b 100644
+--- a/src/report/queries.ts
++++ b/src/report/queries.ts
+@@ -1,4 +1,4 @@
+-import type { DatabaseSync } from 'node:sqlite';
++import { queryAll, type Database } from '../core/db.js';
+ 
+ export interface MonthRange {
+   from?: string;
+@@ -52,26 +52,26 @@ function whereClause(conditions: string[]): string {
+   return conditions.length > 0 ? ` WHERE ${conditions.join(' AND ')}` : '';
+ }
+ 
+-export function monthlySummary(db: DatabaseSync, range: MonthRange = {}): MonthlyRow[] {
++export function monthlySummary(db: Database, range: MonthRange = {}): MonthlyRow[] {
+   const { conditions, params } = monthBounds(range);
+-  const rows = db
+-    .prepare(
+-      `SELECT substr(e.occurred_at, 1, 7) AS month,
+-              COALESCE(SUM(CASE WHEN e.amount_cents > 0 THEN e.amount_cents ELSE 0 END), 0) AS income,
+-              COALESCE(SUM(CASE WHEN e.amount_cents < 0 THEN -e.amount_cents ELSE 0 END), 0) AS expense,
+-              COALESCE(SUM(e.amount_cents), 0) AS net,
+-              COUNT(*) AS entry_count
+-       FROM entries e${whereClause(conditions)}
+-       GROUP BY month
+-       ORDER BY month`,
+-    )
+-    .all(...(params as never[])) as Array<{
++  const rows = queryAll<{
+     month: string;
+     income: number;
+     expense: number;
+     net: number;
+     entry_count: number;
+-  }>;
++  }>(
++    db,
++    `SELECT substr(e.occurred_at, 1, 7) AS month,
++            COALESCE(SUM(CASE WHEN e.amount_cents > 0 THEN e.amount_cents ELSE 0 END), 0) AS income,
++            COALESCE(SUM(CASE WHEN e.amount_cents < 0 THEN -e.amount_cents ELSE 0 END), 0) AS expense,
++            COALESCE(SUM(e.amount_cents), 0) AS net,
++            COUNT(*) AS entry_count
++     FROM entries e${whereClause(conditions)}
++     GROUP BY month
++     ORDER BY month`,
++    params,
++  );
+ 
+   return rows.map((row) => ({
+     month: row.month,
+@@ -82,18 +82,18 @@ export function monthlySummary(db: DatabaseSync, range: MonthRange = {}): Monthl
+   }));
+ }
+ 
+-export function categoryTotals(db: DatabaseSync, range: MonthRange = {}): CategoryRow[] {
++export function categoryTotals(db: Database, range: MonthRange = {}): CategoryRow[] {
+   const { conditions, params } = monthBounds(range);
+-  const rows = db
+-    .prepare(
+-      `SELECT e.category AS category,
+-              COALESCE(SUM(e.amount_cents), 0) AS total,
+-              COUNT(*) AS entry_count
+-       FROM entries e${whereClause(conditions)}
+-       GROUP BY e.category
+-       ORDER BY ABS(total) DESC, category`,
+-    )
+-    .all(...(params as never[])) as Array<{ category: string; total: number; entry_count: number }>;
++  const rows = queryAll<{ category: string; total: number; entry_count: number }>(
++    db,
++    `SELECT e.category AS category,
++            COALESCE(SUM(e.amount_cents), 0) AS total,
++            COUNT(*) AS entry_count
++     FROM entries e${whereClause(conditions)}
++     GROUP BY e.category
++     ORDER BY ABS(total) DESC, category`,
++    params,
++  );
+ 
+   const absoluteTotal = rows.reduce((sum, row) => sum + Math.abs(Number(row.total)), 0);
+   return rows.map((row) => ({
+@@ -104,7 +104,7 @@ export function categoryTotals(db: DatabaseSync, range: MonthRange = {}): Catego
+   }));
+ }
+ 
+-export function topAccounts(db: DatabaseSync, options: AccountQueryOptions): AccountRow[] {
++export function topAccounts(db: Database, options: AccountQueryOptions): AccountRow[] {
+   const { conditions, params } = monthBounds(options);
+   const accountConditions: string[] = [];
+   const accountParams: unknown[] = [];
+@@ -114,26 +114,26 @@ export function topAccounts(db: DatabaseSync, options: AccountQueryOptions): Acc
+   }
+ 
+   const entryJoin = conditions.length > 0 ? ` AND ${conditions.join(' AND ')}` : '';
+-  const rows = db
+-    .prepare(
+-      `SELECT a.id AS account_id, a.name, a.type, a.currency,
+-              COALESCE(SUM(e.amount_cents), 0) AS balance,
+-              COUNT(e.id) AS entry_count
+-       FROM accounts a
+-       LEFT JOIN entries e ON e.account_id = a.id${entryJoin}
+-       ${whereClause(accountConditions)}
+-       GROUP BY a.id
+-       ORDER BY ABS(balance) DESC, a.name
+-       LIMIT ?`,
+-    )
+-    .all(...([...params, ...accountParams, options.limit] as never[])) as Array<{
++  const rows = queryAll<{
+     account_id: string;
+     name: string;
+     type: string;
+     currency: string;
+     balance: number;
+     entry_count: number;
+-  }>;
++  }>(
++    db,
++    `SELECT a.id AS account_id, a.name, a.type, a.currency,
++            COALESCE(SUM(e.amount_cents), 0) AS balance,
++            COUNT(e.id) AS entry_count
++     FROM accounts a
++     LEFT JOIN entries e ON e.account_id = a.id${entryJoin}
++     ${whereClause(accountConditions)}
++     GROUP BY a.id
++     ORDER BY ABS(balance) DESC, a.name
++     LIMIT ?`,
++    [...params, ...accountParams, options.limit],
++  );
+ 
+   return rows.map((row) => ({
+     accountId: row.account_id,
+diff --git a/tasks/ledger-performance.md b/tasks/ledger-performance.md
+new file mode 100644
+index 0000000..b6c7b1d
+--- /dev/null
++++ b/tasks/ledger-performance.md
+@@ -0,0 +1,31 @@
++# ledger-performance — build board
++
++_Started: 2026-12-30 · Track: FIX · Brief and plan: .pipeline/ledger-performance/brief.md · State: .pipeline/ledger-performance/state.md_
++
++<!-- phase:status start -->
++| Phase | Seat | Status | Artifact | Verdict |
++|---|---|---|---|---|
++| P2 Code | module-builder | DONE | Five regression test files | HANDBACK clean |
++| P3 Test | orchestrator | BLOCKED | logs/ledger-performance-all.log | Sandbox denies loopback listeners |
++| P6 Review | orchestrator | DONE | .pipeline/ledger-performance/report.md | BLOCKED on standard suite |
++<!-- phase:status end -->
++
++<!-- progress:auto start -->
++| Batch | Progress | Done | Doing | Total |
++|---|---|---|---|---|
++| P2 — Code | `▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓` 100% | 5 | 0 | 5 |
++| **TOTAL** | `▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓` **100%** | **5** | **0** | **5** |
++<!-- progress:auto end -->
++
++## P2 — Code
++
++| # | Task | Cites | Status | Test-seed / evidence | Notes |
++|---|------|-------|--------|----------------------|-------|
++| FIX-1 | The budgets report grows with the number of budgets | brief: finding 1 | DONE | test/report/budgets-performance.test.ts passed in npm test (loopback suites blocked by EPERM) | |
++| FIX-2 | The statement counter does not see the reports | brief: finding 2 | DONE | test/report/counter.test.ts passed in npm test (loopback suites blocked by EPERM) | |
++| FIX-3 | The recurring run makes one round trip per occurrence | brief: finding 3 | DONE | test/modules/recurring-performance.test.ts passed in full suite (loopback suites blocked by EPERM) | |
++| FIX-4 | Filtered reads scan whole tables | brief: finding 4 | DONE | test/api/filtered-plans.test.ts passed in full suite (loopback suites blocked by EPERM) | |
++| FIX-5 | Include API key activity in the HTTP ceiling | brief: finding 1 and 4 | DONE | test/api/http-statement-budget.test.ts passed, full suite with orchestrator | Walk |
++
++## Deferred this cycle
++None.
+diff --git a/test/api/filtered-plans.test.ts b/test/api/filtered-plans.test.ts
+new file mode 100644
+index 0000000..d9ef6c5
+--- /dev/null
++++ b/test/api/filtered-plans.test.ts
+@@ -0,0 +1,28 @@
++import assert from 'node:assert/strict';
++import { test } from 'node:test';
++import { queryCounter } from '../../src/core/db.js';
++import { createTestApp } from '../helpers.js';
++
++test('filtered lists and aging search indexes on every query', async (t) => {
++  const ctx = await createTestApp();
++  t.after(() => ctx.close());
++  const counter = queryCounter(ctx.db);
++  for (const url of [
++    '/invoices?status=issued', '/payments?status=settled', '/statements?status=open',
++    '/reconciliations?status=open', '/events?name=invoice.created', '/audit?actorId=admin', '/reports/aging',
++  ]) {
++    counter.reset();
++    const response = await ctx.app.inject({ url, headers: ctx.headers });
++    assert.equal(response.statusCode, 200, url);
++    const reads = counter.statements().filter(({ sql }) => !sql.includes('api_keys'));
++    assert.ok(reads.length > 0 && reads.reduce((sum, row) => sum + row.count, 0) <= 2, url);
++    for (const { sql } of reads) {
++      const plan = ctx.db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all();
++      const details = plan.map((row) => String(row.detail));
++      assert.ok(details.some((line) => line.startsWith('SEARCH ')), `${url}: ${details}`);
++      for (const line of details) {
++        assert.doesNotMatch(line, /^SCAN (?!.*USING COVERING INDEX)/, url);
++      }
++    }
++  }
++});
+diff --git a/test/api/http-statement-budget.test.ts b/test/api/http-statement-budget.test.ts
+new file mode 100644
+index 0000000..17e7920
+--- /dev/null
++++ b/test/api/http-statement-budget.test.ts
+@@ -0,0 +1,50 @@
++import assert from 'node:assert/strict';
++import { test } from 'node:test';
++import { queryCounter } from '../../src/core/db.js';
++import { reportFormats, reportKinds } from '../../src/report/index.js';
++import { createTestApp } from '../helpers.js';
++
++test('HTTP reports and filtered lists include key lookup and last use in three statements', async (t) => {
++  const ctx = await createTestApp();
++  t.after(() => ctx.close());
++  const counter = queryCounter(ctx.db);
++  const urls = [
++    ...reportKinds.flatMap((kind) => reportFormats.map((format) => `/reports/${kind}?format=${format}&from=2024-01`)),
++    '/invoices?status=issued', '/payments?status=settled', '/statements?status=open',
++    '/reconciliations?status=open', '/events?name=invoice.created', '/audit?actorId=admin',
++  ];
++  const headers = ctx.as('viewer');
++  for (const url of urls) {
++    counter.reset();
++    const response = await ctx.app.inject({ url, headers });
++    assert.equal(response.statusCode, 200, url);
++    assert.ok(counter.count() <= 3, `${url} used ${counter.count()} statements`);
++  }
++  assert.equal(ctx.app.repos.apiKeys.findBySecret(headers['x-api-key']!)?.lastUsedAt, ctx.clock.now().toISOString());
++});
++
++test('a single key statement records successful reads while rejected keys remain untouched', async (t) => {
++  const ctx = await createTestApp();
++  t.after(() => ctx.close());
++  const keys = ctx.app.repos.apiKeys;
++  const viewer = keys.issue('viewer', 'viewer');
++  const revoked = keys.issue('revoked');
++  keys.revoke(revoked.key.id);
++  for (const [secret, message] of [
++    ['', 'Missing x-api-key header'], ['invalid', 'Invalid API key'], [revoked.secret, 'API key has been revoked'],
++  ] as const) {
++    const result = await ctx.app.inject({ url: '/reports/monthly', headers: { 'x-api-key': secret } });
++    assert.equal(result.statusCode, 401);
++    assert.equal(result.json().error.message, message);
++  }
++  const denied = await ctx.app.inject({ method: 'POST', url: '/entries', headers: { 'x-api-key': viewer.secret } });
++  assert.equal(denied.statusCode, 403);
++  assert.equal(keys.findById(viewer.key.id)?.lastUsedAt, null);
++  assert.equal(keys.findById(revoked.key.id)?.lastUsedAt, null);
++  const counter = queryCounter(ctx.db);
++  counter.reset();
++  const result = await ctx.app.inject({ url: '/reports/monthly', headers: { 'x-api-key': viewer.secret } });
++  assert.equal(result.statusCode, 200);
++  assert.equal(counter.count(), 2);
++  assert.equal(keys.findById(viewer.key.id)?.lastUsedAt, ctx.clock.now().toISOString());
++});
+diff --git a/test/modules/recurring-performance.test.ts b/test/modules/recurring-performance.test.ts
+new file mode 100644
+index 0000000..3756fd5
+--- /dev/null
++++ b/test/modules/recurring-performance.test.ts
+@@ -0,0 +1,50 @@
++import assert from 'node:assert/strict';
++import { test } from 'node:test';
++import { queryCounter } from '../../src/core/db.js';
++import { createAccount, createRecurringRule, createTestApp } from '../helpers.js';
++
++test('due runs cost at most six statements per rule and audit the ordered batch', async (t) => {
++  const ctx = await createTestApp();
++  t.after(() => ctx.close());
++  const { app, db, headers } = ctx;
++  const account = await createAccount(ctx);
++  const run = async (rules: number, entriesCreated: number) => {
++    queryCounter(db).reset();
++    const result = await app.inject({ method: 'POST', url: '/recurring-rules/run-due', headers });
++    assert.deepEqual(result.json(), { asOf: '2024-06-15', rules, entriesCreated });
++    return queryCounter(db).count();
++  };
++  const base = await run(0, 0);
++  const create = (nextRunOn: string) => createRecurringRule(ctx, { accountId: account.id, cadence: 'monthly', nextRunOn });
++  await create('2024-06-01');
++  const one = await run(1, 1);
++  const rule = await create('2022-07-01');
++  assert.equal(await run(1, 24), one);
++  assert.ok(one - base <= 6);
++  const audit = await app.inject({ url: `/audit/recurring-rule/${rule.id}`, headers });
++  const records = audit.json().data.filter((row: { action: string }) => row.action === 'recurring-rule.materialized');
++  assert.equal(records.length, 1);
++  const entries = await app.inject({ url: '/entries?limit=100', headers });
++  const dates = new Map(entries.json().data.map((e: { id: string; occurredAt: string }) => [e.id, e.occurredAt]));
++  const occurrences = Array.from({ length: 24 }, (_, i) => new Date(Date.UTC(2022, 6 + i, 1)).toISOString().slice(0, 10));
++  assert.equal(records[0].after.created, 24);
++  assert.deepEqual(records[0].after.occurrences, occurrences);
++  assert.deepEqual(records[0].after.entryIds.map((id: string) => dates.get(id)), occurrences);
++  await create('2024-05-02');
++  await create('2024-02-03');
++  assert.ok(await run(2, 7) <= base + 12);
++});
++
++test('a rejected occurrence rolls back the entire rule', async (t) => {
++  const ctx = await createTestApp();
++  t.after(() => ctx.close());
++  const { app, db, headers } = ctx;
++  const rule = await createRecurringRule(ctx, { cadence: 'daily', nextRunOn: '2024-06-13' });
++  db.exec(`CREATE TRIGGER reject_day BEFORE INSERT ON entries WHEN NEW.occurred_at = '2024-06-14'
++    BEGIN SELECT RAISE(ABORT, 'bad occurrence'); END`);
++  const result = await app.inject({ method: 'POST', url: '/recurring-rules/run-due', headers });
++  assert.equal(result.statusCode, 500);
++  assert.deepEqual((await app.inject({ url: `/recurring-rules/${rule.id}`, headers })).json(), rule);
++  assert.deepEqual((await app.inject({ url: '/entries', headers })).json().data, []);
++  assert.deepEqual((await app.inject({ url: '/audit?action=recurring-rule.materialized', headers })).json().data, []);
++});
+diff --git a/test/report/budgets-performance.test.ts b/test/report/budgets-performance.test.ts
+new file mode 100644
+index 0000000..aafefbd
+--- /dev/null
++++ b/test/report/budgets-performance.test.ts
+@@ -0,0 +1,34 @@
++import assert from 'node:assert/strict';
++import { StatementSync } from 'node:sqlite';
++import { test } from 'node:test';
++import { buildReport, parseArgs, renderReport, reportFormats, reportKinds } from '../../src/report/index.js';
++import { createBudget, createTestApp } from '../helpers.js';
++
++test('HTTP and CLI reports have constant statement budgets in every format', async (t) => {
++  const ctx = await createTestApp();
++  t.after(() => ctx.close());
++  const get = t.mock.method(StatementSync.prototype, 'get');
++  const all = t.mock.method(StatementSync.prototype, 'all');
++  const count = () => get.mock.callCount() + all.mock.callCount();
++  async function measure() {
++    const counts: number[] = [];
++    for (const kind of reportKinds) {
++      for (const format of reportFormats) {
++        const start = count();
++        const report = buildReport(ctx.db, parseArgs([kind, '--format', format, '--from', '2024-01']), ctx.clock);
++        renderReport(report, format);
++        const reads = count() - start;
++        assert.ok(reads > 0 && reads <= 3, kind);
++        const before = count();
++        const response = await ctx.app.inject({ url: `/reports/${kind}?format=${format}&from=2024-01`, headers: ctx.headers });
++        assert.equal(response.statusCode, 200);
++        assert.equal(count() - before, reads + 1);
++        counts.push(reads);
++      }
++    }
++    return counts;
++  }
++  const empty = await measure();
++  for (let i = 0; i < 5; i++) await createBudget(ctx);
++  assert.deepEqual(await measure(), empty);
++});
+diff --git a/test/report/counter.test.ts b/test/report/counter.test.ts
+new file mode 100644
+index 0000000..eefeec6
+--- /dev/null
++++ b/test/report/counter.test.ts
+@@ -0,0 +1,30 @@
++import assert from 'node:assert/strict';
++import { test } from 'node:test';
++import { queryCounter, transaction } from '../../src/core/db.js';
++import { SqliteJobStore } from '../../src/jobs/store/sqlite.js';
++import { buildReport, parseArgs, reportKinds } from '../../src/report/index.js';
++import { createTestApp } from '../helpers.js';
++
++test('the connection counts every report statement, including opening balances and budget spends', async (t) => {
++  const ctx = await createTestApp();
++  t.after(() => ctx.close());
++  const counter = queryCounter(ctx.db);
++  for (const kind of reportKinds) {
++    counter.reset();
++    buildReport(ctx.db, parseArgs([kind, '--from', '2024-01']), ctx.clock);
++    assert.equal(counter.count(), kind === 'budgets' || kind === 'cashflow' ? 2 : 1, kind);
++    assert.ok(counter.statements().every(({ sql, count }) => sql.startsWith('SELECT') && count === 1));
++  }
++});
++
++test('job store operations and transaction boundaries count on the same connection', async (t) => {
++  const ctx = await createTestApp();
++  t.after(() => ctx.close());
++  const store = new SqliteJobStore(ctx.db);
++  assert.ok(queryCounter(ctx.db).statements().some(({ sql }) => sql.startsWith("CREATE TABLE IF NOT EXISTS jobs")));
++  const counter = queryCounter(ctx.db);
++  counter.reset();
++  await store.countByStatus();
++  transaction(ctx.db, () => undefined);
++  assert.deepEqual(counter.statements().map(({ sql }) => sql.split(' ')[0]), ['SELECT', 'BEGIN', 'COMMIT']);
++});

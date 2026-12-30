@@ -1,0 +1,412 @@
+diff --git a/src/Lifecycle.ts b/src/Lifecycle.ts
+index b1f12232a5..e099d37877 100644
+--- a/src/Lifecycle.ts
++++ b/src/Lifecycle.ts
+@@ -858,6 +858,7 @@ export async function onLoggedOut(): Promise<void> {
+     // Ensure that we dispatch a view change **before** stopping the client,
+     // that React components unmount first. This avoids React soft crashes
+     // that can occur when components try to use a null client.
++    SdkContextClass.instance.onLoggedOut();
+     dis.fire(Action.OnLoggedOut, true);
+     stopMatrixClient();
+     await clearStorage({ deleteEverything: true });
+diff --git a/src/contexts/SDKContext.ts b/src/contexts/SDKContext.ts
+index 3254e69aab..95e8aa6e54 100644
+--- a/src/contexts/SDKContext.ts
++++ b/src/contexts/SDKContext.ts
+@@ -27,6 +27,7 @@ import { RoomNotificationStateStore } from "../stores/notifications/RoomNotifica
+ import RightPanelStore from "../stores/right-panel/RightPanelStore";
+ import { RoomViewStore } from "../stores/RoomViewStore";
+ import SpaceStore, { SpaceStoreClass } from "../stores/spaces/SpaceStore";
++import { UserProfilesStore } from "../stores/UserProfilesStore";
+ import TypingStore from "../stores/TypingStore";
+ import { WidgetLayoutStore } from "../stores/widgets/WidgetLayoutStore";
+ import { WidgetPermissionStore } from "../stores/widgets/WidgetPermissionStore";
+@@ -75,6 +76,7 @@ export class SdkContextClass {
+     protected _VoiceBroadcastPreRecordingStore?: VoiceBroadcastPreRecordingStore;
+     protected _VoiceBroadcastPlaybacksStore?: VoiceBroadcastPlaybacksStore;
+     protected _AccountPasswordStore?: AccountPasswordStore;
++    protected _UserProfilesStore?: UserProfilesStore;
+ 
+     /**
+      * Automatically construct stores which need to be created eagerly so they can register with
+@@ -185,4 +187,18 @@ export class SdkContextClass {
+         }
+         return this._AccountPasswordStore;
+     }
++
++    public get userProfilesStore(): UserProfilesStore {
++        if (!this.client) {
++            throw new Error("Unable to create UserProfilesStore without a client");
++        }
++        if (!this._UserProfilesStore) {
++            this._UserProfilesStore = new UserProfilesStore(this.client);
++        }
++        return this._UserProfilesStore;
++    }
++
++    public onLoggedOut(): void {
++        this._UserProfilesStore = undefined;
++    }
+ }
+diff --git a/src/hooks/usePermalinkMember.ts b/src/hooks/usePermalinkMember.ts
+index 56b3402a25..c48cbe4e8b 100644
+--- a/src/hooks/usePermalinkMember.ts
++++ b/src/hooks/usePermalinkMember.ts
+@@ -15,11 +15,11 @@ limitations under the License.
+ */
+ 
+ import { logger } from "matrix-js-sdk/src/logger";
+-import { MatrixEvent, Room, RoomMember } from "matrix-js-sdk/src/matrix";
++import { IMatrixProfile, MatrixEvent, Room, RoomMember } from "matrix-js-sdk/src/matrix";
+ import { useEffect, useState } from "react";
+ 
+ import { PillType } from "../components/views/elements/Pill";
+-import { MatrixClientPeg } from "../MatrixClientPeg";
++import { SdkContextClass } from "../contexts/SDKContext";
+ import { PermalinkParts } from "../utils/permalinks/PermalinkConstructor";
+ 
+ /**
+@@ -81,23 +81,34 @@ export const usePermalinkMember = (
+         }
+ 
+         const doProfileLookup = (userId: string): void => {
+-            MatrixClientPeg.get()
+-                .getProfileInfo(userId)
++            const store = SdkContextClass.instance.userProfilesStore;
++            const toMember = (resp: IMatrixProfile): RoomMember => {
++                const newMember = new RoomMember("", userId);
++                newMember.name = resp.displayname || userId;
++                newMember.rawDisplayName = resp.displayname || userId;
++                newMember.getMxcAvatarUrl();
++                newMember.events.member = {
++                    getContent: () => {
++                        return { avatar_url: resp.avatar_url };
++                    },
++                    getDirectionalContent: function () {
++                        // eslint-disable-next-line
++                        return this.getContent();
++                    },
++                } as MatrixEvent;
++                return newMember;
++            };
++
++            const cached = store.getOnlyKnownProfile(userId);
++            if (cached) {
++                setMember(toMember(cached));
++                return;
++            }
++
++            store
++                .fetchOnlyKnownProfile(userId)
+                 .then((resp) => {
+-                    const newMember = new RoomMember("", userId);
+-                    newMember.name = resp.displayname || userId;
+-                    newMember.rawDisplayName = resp.displayname || userId;
+-                    newMember.getMxcAvatarUrl();
+-                    newMember.events.member = {
+-                        getContent: () => {
+-                            return { avatar_url: resp.avatar_url };
+-                        },
+-                        getDirectionalContent: function () {
+-                            // eslint-disable-next-line
+-                            return this.getContent();
+-                        },
+-                    } as MatrixEvent;
+-                    setMember(newMember);
++                    if (resp) setMember(toMember(resp));
+                 })
+                 .catch((err) => {
+                     logger.error("Could not retrieve profile data for " + userId + ":", err);
+diff --git a/src/stores/UserProfilesStore.ts b/src/stores/UserProfilesStore.ts
+new file mode 100644
+index 0000000000..b0a48eb43d
+--- /dev/null
++++ b/src/stores/UserProfilesStore.ts
+@@ -0,0 +1,84 @@
++/*
++Copyright 2023 The Matrix.org Foundation C.I.C.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++import { logger } from "matrix-js-sdk/src/logger";
++import { IMatrixProfile, MatrixClient, MatrixEvent, RoomMember, RoomMemberEvent } from "matrix-js-sdk/src/matrix";
++
++import { LruCache } from "../utils/LruCache";
++
++const cacheSize = 500;
++
++/**
++ * Caches user profiles; entries are invalidated when a membership event shows changed values.
++ * A null value means the profile does not exist or could not be fetched.
++ */
++export class UserProfilesStore {
++    private profiles = new LruCache<string, IMatrixProfile | null>(cacheSize);
++    private knownProfiles = new LruCache<string, IMatrixProfile | null>(cacheSize);
++
++    public constructor(private client: MatrixClient) {
++        client.on(RoomMemberEvent.Membership, this.onRoomMembershipEvent);
++    }
++
++    /** Synchronously get a profile from cache. undefined if not cached. */
++    public getProfile(userId: string): IMatrixProfile | null | undefined {
++        return this.profiles.get(userId);
++    }
++
++    /** Synchronously get a profile of a known user from cache. undefined if not cached. */
++    public getOnlyKnownProfile(userId: string): IMatrixProfile | null | undefined {
++        return this.knownProfiles.get(userId);
++    }
++
++    /** Fetch a profile from the API and cache it. */
++    public async fetchProfile(userId: string): Promise<IMatrixProfile | null> {
++        const profile = await this.fetch(userId);
++        this.profiles.set(userId, profile);
++        return profile;
++    }
++
++    /** Fetch the profile of a known user; undefined if the user shares no room with us. */
++    public async fetchOnlyKnownProfile(userId: string): Promise<IMatrixProfile | null | undefined> {
++        if (!this.isUserKnown(userId)) return undefined;
++        const profile = await this.fetch(userId);
++        this.knownProfiles.set(userId, profile);
++        return profile;
++    }
++
++    /** Whether the user is a member of at least one of our rooms. */
++    public isUserKnown(userId: string): boolean {
++        return this.client.getRooms().some((room) => !!room.getMember(userId));
++    }
++
++    private async fetch(userId: string): Promise<IMatrixProfile | null> {
++        try {
++            return (await this.client.getProfileInfo(userId)) ?? null;
++        } catch (e) {
++            logger.warn(`Error retrieving profile for userId ${userId}`, e);
++            return null;
++        }
++    }
++
++    private onRoomMembershipEvent = (_event: MatrixEvent, member: RoomMember): void => {
++        for (const cache of [this.profiles, this.knownProfiles]) {
++            const profile = cache.get(member.userId);
++            if (!profile) continue;
++            if (profile.displayname !== member.rawDisplayName || profile.avatar_url !== member.getMxcAvatarUrl()) {
++                cache.delete(member.userId);
++            }
++        }
++    };
++}
+diff --git a/src/utils/LruCache.ts b/src/utils/LruCache.ts
+new file mode 100644
+index 0000000000..8b40a4c3fd
+--- /dev/null
++++ b/src/utils/LruCache.ts
+@@ -0,0 +1,130 @@
++/*
++Copyright 2023 The Matrix.org Foundation C.I.C.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++import { logger } from "matrix-js-sdk/src/logger";
++
++interface CacheItem<K, V> {
++    key: K;
++    value: V;
++    // towards the least recently used end
++    less: CacheItem<K, V> | null;
++    // towards the most recently used end
++    more: CacheItem<K, V> | null;
++}
++
++/**
++ * Least Recently Used cache.
++ * Drops the least recently used items when over capacity.
++ * Implemented via a key lookup map and a doubly linked recency list.
++ */
++export class LruCache<K, V> {
++    private map: Map<K, CacheItem<K, V>>;
++    private lru: CacheItem<K, V> | null = null;
++    private mru: CacheItem<K, V> | null = null;
++
++    public constructor(private capacity: number) {
++        if (this.capacity < 1) {
++            throw new Error("Cache capacity must be at least 1");
++        }
++        this.map = new Map();
++    }
++
++    /** Whether the cache has the key. Marks the item as most recently used. */
++    public has(key: K): boolean {
++        return this.getItem(key) !== undefined;
++    }
++
++    /** Returns an item and marks it as most recently used. */
++    public get(key: K): V | undefined {
++        return this.getItem(key)?.value;
++    }
++
++    /** Adds an item; it becomes the most recently used. */
++    public set(key: K, value: V): void {
++        try {
++            const existing = this.getItem(key);
++            if (existing) {
++                existing.value = value;
++                return;
++            }
++            const item: CacheItem<K, V> = { key, value, less: null, more: null };
++            this.map.set(key, item);
++            this.pushMru(item);
++            if (this.map.size > this.capacity && this.lru) {
++                const evicted = this.lru;
++                this.unlink(evicted);
++                this.map.delete(evicted.key);
++            }
++        } catch (e) {
++            logger.warn("LruCache error", e);
++            this.clear();
++        }
++    }
++
++    public delete(key: K): void {
++        const item = this.map.get(key);
++        if (!item) return;
++        this.unlink(item);
++        this.map.delete(key);
++    }
++
++    public clear(): void {
++        this.map = new Map();
++        this.lru = null;
++        this.mru = null;
++    }
++
++    /** Values in Map insertion order. */
++    public values(): IterableIterator<V> {
++        const it = this.map.values();
++        return {
++            [Symbol.iterator]() {
++                return this;
++            },
++            next(): IteratorResult<V> {
++                const r = it.next();
++                return r.done ? { done: true, value: undefined } : { done: false, value: r.value.value };
++            },
++        };
++    }
++
++    private getItem(key: K): CacheItem<K, V> | undefined {
++        const item = this.map.get(key);
++        if (!item) return undefined;
++        if (item !== this.mru) {
++            this.unlink(item);
++            this.pushMru(item);
++        }
++        return item;
++    }
++
++    private unlink(item: CacheItem<K, V>): void {
++        if (item.less) item.less.more = item.more;
++        else this.lru = item.more;
++        if (item.more) item.more.less = item.less;
++        else this.mru = item.less;
++        item.less = null;
++        item.more = null;
++    }
++
++    private pushMru(item: CacheItem<K, V>): void {
++        item.less = this.mru;
++        item.more = null;
++        if (this.mru) this.mru.more = item;
++        this.mru = item;
++        if (!this.lru) this.lru = item;
++    }
++}
+diff --git a/test/components/views/elements/Pill-test.tsx b/test/components/views/elements/Pill-test.tsx
+index b81d969531..bab3f05544 100644
+--- a/test/components/views/elements/Pill-test.tsx
++++ b/test/components/views/elements/Pill-test.tsx
+@@ -18,7 +18,7 @@ import React from "react";
+ import { act, render, RenderResult, screen } from "@testing-library/react";
+ import userEvent from "@testing-library/user-event";
+ import { mocked, Mocked } from "jest-mock";
+-import { MatrixClient, MatrixEvent, Room } from "matrix-js-sdk/src/matrix";
++import { MatrixClient, MatrixEvent, Room, RoomMember } from "matrix-js-sdk/src/matrix";
+ 
+ import dis from "../../../../src/dispatcher/dispatcher";
+ import { Pill, PillProps, PillType } from "../../../../src/components/views/elements/Pill";
+@@ -30,6 +30,7 @@ import {
+     mkRoomMemberJoinEvent,
+     stubClient,
+ } from "../../../test-utils";
++import { SdkContextClass } from "../../../../src/contexts/SDKContext";
+ import DMRoomMap from "../../../../src/utils/DMRoomMap";
+ import { Action } from "../../../../src/dispatcher/actions";
+ import { ButtonEvent } from "../../../../src/components/views/elements/AccessibleButton";
+@@ -72,6 +73,8 @@ describe("<Pill>", () => {
+ 
+     beforeEach(() => {
+         client = mocked(stubClient());
++        SdkContextClass.instance.client = client;
++        SdkContextClass.instance.onLoggedOut();
+         DMRoomMap.makeShared();
+         room1 = new Room(room1Id, client, user1Id);
+         room1.name = "Room 1";
+@@ -205,6 +208,8 @@ describe("<Pill>", () => {
+     });
+ 
+     it("should render the expected pill for a user not in the room", async () => {
++        // user2 shares another room with us, so is a known user
++        jest.spyOn(space1, "getMember").mockImplementation((id) => (id === user2Id ? new RoomMember("", id) : null));
+         renderPill({
+             room: room1,
+             url: permalinkPrefix + user2Id,
+diff --git a/test/utils/LruCache-test.ts b/test/utils/LruCache-test.ts
+new file mode 100644
+index 0000000000..94f469ae48
+--- /dev/null
++++ b/test/utils/LruCache-test.ts
+@@ -0,0 +1,21 @@
++import { LruCache } from "../../src/utils/LruCache";
++
++describe("LruCache", () => {
++    it("rejects capacity below 1", () => {
++        expect(() => new LruCache(0)).toThrow("Cache capacity must be at least 1");
++    });
++
++    it("evicts least recently used and keeps insertion order", () => {
++        const c = new LruCache<string, number>(2);
++        c.set("a", 1);
++        c.set("b", 2);
++        c.get("a");
++        c.set("c", 3);
++        expect(c.has("b")).toBe(false);
++        expect([...c.values()]).toEqual([1, 3]);
++    });
++
++    it("deleting a missing key does not throw", () => {
++        expect(() => new LruCache(1).delete("x")).not.toThrow();
++    });
++});

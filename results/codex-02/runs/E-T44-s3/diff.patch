@@ -1,0 +1,1066 @@
+diff --git a/README.md b/README.md
+index 472eb39..7a25911 100644
+--- a/README.md
++++ b/README.md
+@@ -61,6 +61,7 @@ Extra routes worth knowing:
+ 
+ | Method | Path | Description |
+ |---|---|---|
++| `GET` | `/metrics` | Public Prometheus request counts and latency histograms by route template |
+ | `GET` | `/accounts/:id/balance` | Sum of the account's entries |
+ | `GET` | `/accounts/:id/transfers` | Transfers in or out of the account |
+ | `GET` | `/budgets/:id/usage?asOf=` | Spend against the budget in the period that contains the date |
+@@ -85,10 +86,21 @@ Amounts are integers in cents; positive values are inflows and negative values a
+ Errors always have the shape:
+ 
+ ```json
+-{ "error": { "code": "validation_error", "message": "Invalid entry", "details": [] } }
++{ "error": { "code": "validation_error", "message": "Invalid entry", "details": [], "requestId": "trace-42" } }
+ ```
+ 
+-Every response carries an `x-request-id` header.
++Every response carries an `x-request-id` header. On errors it matches `error.requestId`. The client sends a fresh
++UUID unless you supply the header. The server accepts 1–128 letters, digits, dots, underscores, colons or hyphens.
++Use `ClientError.requestId` or the CLI's `error.requestId` to find the info-level `request completed` line.
++Its `key=value` fields are `requestId`, `method`, `route`, `statusCode`, `durationMs` and `actorId` (the API key ID
++or `anonymous`). The log records the route template or the raw URL when no route matches. Public metrics group
++all unmatched URLs under `route="unmatched"`.
++
++Use `GET /audit?requestId=trace-42` and `GET /events?requestId=trace-42` to find matching rows. Scheduled work uses
++the job ID and keeps the job actor. HTTP runs use the caller's request ID. Events retain their original ID when
++republished. Webhooks send that request ID in `x-request-id`, the signed body's `requestId` and the delivery record,
++including failed attempts. A ping uses its own request ID. Match `x-ledger-delivery` to the delivery record's `id`.
++For legacy events without a stored request ID, deliveries use the event ID as the request ID.
+ 
+ ## Command-line tools
+ 
+diff --git a/handoffs/2026-12-30-tracing-handoff.md b/handoffs/2026-12-30-tracing-handoff.md
+new file mode 100644
+index 0000000..6c5e1a4
+--- /dev/null
++++ b/handoffs/2026-12-30-tracing-handoff.md
+@@ -0,0 +1,46 @@
++# tracing — handoff pack
++
++**From:** `1f8a364` · v0.1.0 · base `HEAD` · generated 2026-12-30 by `node scripts/handoff-pack.mjs`
++
++## §A progress
++
++RESPONSE REQUIRED: none needed
++
++- Uncommitted changes on `1f8a364`, version v0.1.0, reviewer verdict **CHANGES-REQUIRED**.
++- Board rows: 6 DONE · 0 DEFERRED · 0 DROPPED · 0 still open.
++- Tiers (last result per gate from the run log): Typecheck passed. Standard test run passed 41 of 75 files. All 75 passed with in-process HTTP.
++- Behavioural QA: QA: skipped under profile §14 because no suite is configured.
++
++## §B tracker flips
++
++RESPONSE REQUIRED: non-blocking
++
++No tracker flips — tracker: not configured
++
++## §C decisions
++
++RESPONSE REQUIRED: non-blocking
++
++- No decision id cited on the board.
++- In-session rulings to record: none.
++- `NEEDS-RULING` items: none.
++
++## §D registry
++
++RESPONSE REQUIRED: none needed
++
++- No registry row changed against the base.
++
++## §E docs
++
++RESPONSE REQUIRED: non-blocking
++
++- Interface / contract change: Request IDs link errors, logs, audit, events, clients and signed deliveries. Public metrics group by template.
++- Decision records warranted: none.
++
++## §F merge conditions
++
++RESPONSE REQUIRED: blocking
++
++- Merge conditions: Run npm test with loopback enabled and obtain reviewer-requested acceptance of the §14 skip.
++- Tag: no tag.
+diff --git a/src/api/app.ts b/src/api/app.ts
+index c63b08f..973beec 100644
+--- a/src/api/app.ts
++++ b/src/api/app.ts
+@@ -4,6 +4,7 @@ import { runMigrations } from '../core/migrations.js';
+ import { AuditLog } from '../core/audit.js';
+ import { EventOutbox } from '../core/events.js';
+ import { IdempotencyStore } from '../core/idempotency.js';
++import { registerMetrics } from './plugins/metrics.js';
+ import { registerAuth } from './plugins/auth.js';
+ import { registerErrorHandler } from './plugins/error-handler.js';
+ import { generateRequestId, registerRequestId } from './plugins/request-id.js';
+@@ -84,15 +85,17 @@ export function buildApp(options: BuildAppOptions): LedgerApp {
+   registerAuth(app, { apiKeys: repos.apiKeys });
+ 
+   app.addHook('onResponse', async (request, reply) => {
+-    logger.debug('request completed', {
++    logger.info('request completed', {
+       requestId: request.id,
+       method: request.method,
+-      url: request.url,
++      route: request.routeOptions.url ?? request.url,
+       statusCode: reply.statusCode,
+       durationMs: Math.round(reply.elapsedTime),
++      actorId: request.apiKey?.id ?? 'anonymous',
+     });
+   });
+ 
++  registerMetrics(app);
+   registerHealthRoutes(app, { db: options.db, clock, version });
+   registerOpenApiRoute(app, { version });
+   registerAuditRoutes(app, { audit });
+diff --git a/src/api/plugins/auth.ts b/src/api/plugins/auth.ts
+index 2567b7e..63fa220 100644
+--- a/src/api/plugins/auth.ts
++++ b/src/api/plugins/auth.ts
+@@ -63,14 +63,17 @@ export function registerAuth(app: FastifyInstance, options: AuthOptions): void {
+   app.decorateRequest('actor', null as unknown as Actor);
+ 
+   app.addHook('onRequest', async (request) => {
+-    if (request.routeOptions.config.public) {
++    if (request.routeOptions.config.public || !request.routeOptions.url) {
++      const secret = readHeader(request);
++      const key = secret && options.apiKeys.findBySecret(secret);
++      if (key && key.revokedAt === null) request.apiKey = key;
+       request.actor = { kind: 'system', id: 'anonymous' };
+       return;
+     }
+     const key = authenticate(options.apiKeys, readHeader(request));
++    request.apiKey = key;
+     authorize(key, request.routeOptions.config.permission);
+     options.apiKeys.touch(key.id);
+-    request.apiKey = key;
+     request.actor = { kind: 'api-key', id: key.id };
+   });
+ }
+diff --git a/src/api/plugins/error-handler.ts b/src/api/plugins/error-handler.ts
+index bfcddfa..b873d4c 100644
+--- a/src/api/plugins/error-handler.ts
++++ b/src/api/plugins/error-handler.ts
+@@ -48,12 +48,13 @@ export function registerErrorHandler(app: FastifyInstance, logger: Logger): void
+       });
+     }
+     const body: ErrorBody = appError.toBody();
++    body.error.requestId = request.id;
+     return reply.status(appError.statusCode).send(body);
+   });
+ 
+   app.setNotFoundHandler((request, reply) => {
+     const body: ErrorBody = {
+-      error: { code: 'not_found', message: `Route ${request.method} ${request.url} not found` },
++      error: { requestId: request.id, code: 'not_found', message: `Route ${request.method} ${request.url} not found` },
+     };
+     return reply.status(404).send(body);
+   });
+diff --git a/src/api/plugins/metrics.ts b/src/api/plugins/metrics.ts
+index 465c03c..c165284 100644
+--- a/src/api/plugins/metrics.ts
++++ b/src/api/plugins/metrics.ts
+@@ -72,9 +72,14 @@ export class RequestMetrics {
+   }
+ }
+ 
++const registered = new WeakMap<FastifyInstance, RequestMetrics>();
++
+ export function registerMetrics(app: FastifyInstance, metrics: RequestMetrics = new RequestMetrics()): RequestMetrics {
++  const existing = registered.get(app);
++  if (existing) return existing;
++  registered.set(app, metrics);
+   app.addHook('onResponse', async (request, reply) => {
+-    const route = request.routeOptions.url ?? request.url;
++    const route = request.routeOptions.url ?? 'unmatched';
+     if (route === '/metrics') {
+       return;
+     }
+diff --git a/src/api/routes/audit.ts b/src/api/routes/audit.ts
+index a608f89..f8730eb 100644
+--- a/src/api/routes/audit.ts
++++ b/src/api/routes/audit.ts
+@@ -9,6 +9,7 @@ export interface AuditRouteOptions {
+ 
+ const listAuditQuerySchema = pageQuerySchema
+   .extend({
++    requestId: z.string().min(1).max(128).optional(),
+     action: z.string().trim().min(1).max(100).optional(),
+     actorId: z.string().trim().min(1).max(100).optional(),
+   })
+@@ -22,12 +23,13 @@ const entityParamsSchema = z.object({
+ export function registerAuditRoutes(app: FastifyInstance, options: AuditRouteOptions): void {
+   app.get('/audit', { config: { permission: 'audit:read' } }, async (request) => {
+     const query = parseWith(listAuditQuerySchema, request.query, 'query');
+-    const filter: { action?: string; actorId?: string; limit: number; offset: number } = {
++    const filter: { action?: string; actorId?: string; requestId?: string; limit: number; offset: number } = {
+       limit: query.limit,
+       offset: query.offset,
+     };
+     if (query.action) filter.action = query.action;
+     if (query.actorId) filter.actorId = query.actorId;
++    if (query.requestId) filter.requestId = query.requestId;
+     return toListResponse(options.audit.list(filter), query);
+   });
+ 
+diff --git a/src/api/routes/events.ts b/src/api/routes/events.ts
+index 3316594..4e2f5c2 100644
+--- a/src/api/routes/events.ts
++++ b/src/api/routes/events.ts
+@@ -10,6 +10,7 @@ export interface EventRouteOptions {
+ 
+ const listEventsQuerySchema = pageQuerySchema
+   .extend({
++    requestId: z.string().min(1).max(128).optional(),
+     name: z.string().trim().min(1).max(100).optional(),
+     unpublished: z.enum(['true', 'false']).transform((value) => value === 'true').optional(),
+   })
+@@ -22,7 +23,9 @@ const idParamsSchema = z.object({ id: z.string().trim().min(1).max(100) });
+ export function registerEventRoutes(app: FastifyInstance, options: EventRouteOptions): void {
+   app.get('/events', { config: { permission: 'events:read' } }, async (request) => {
+     const query = parseWith(listEventsQuerySchema, request.query, 'query');
+-    let rows = query.name ? options.events.byName(query.name) : query.unpublished ? options.events.unpublished(1000) : options.events.recent(1000);
++    let rows = query.requestId ? options.events.byRequestId(query.requestId)
++      : query.name ? options.events.byName(query.name) : query.unpublished ? options.events.unpublished(1000) : options.events.recent(1000);
++    if (query.requestId && query.name) rows = rows.filter((row) => row.name === query.name);
+     if (query.unpublished === true) rows = rows.filter((row) => row.publishedAt === null);
+     if (query.unpublished === false) rows = rows.filter((row) => row.publishedAt !== null);
+     const page = rows.slice(query.offset, query.offset + query.limit);
+diff --git a/src/cli/main.ts b/src/cli/main.ts
+index e0c1cbc..1f07b99 100644
+--- a/src/cli/main.ts
++++ b/src/cli/main.ts
+@@ -56,7 +56,7 @@ export async function runLedgerCli(argv: string[], io: CliIo): Promise<number> {
+       return 2;
+     }
+     if (error instanceof ClientError) {
+-      io.stderr(JSON.stringify({ error: { status: error.status, code: error.code, message: error.message, details: error.details } }, null, 2) + '\n');
++      io.stderr(JSON.stringify({ error: { status: error.status, code: error.code, message: error.message, details: error.details, requestId: error.requestId } }, null, 2) + '\n');
+       return error.status === 0 ? 3 : 1;
+     }
+     throw error;
+diff --git a/src/client/http.ts b/src/client/http.ts
+index 6b293c3..ee14391 100644
+--- a/src/client/http.ts
++++ b/src/client/http.ts
+@@ -1,3 +1,4 @@
++import { randomUUID } from 'node:crypto';
+ import type { ErrorBody, ErrorCode } from '../shared/errors.js';
+ 
+ export interface HttpClientOptions {
+@@ -22,6 +23,7 @@ export class ClientError extends Error {
+     readonly code: ErrorCode | 'network_error' | 'unknown',
+     message: string,
+     readonly details?: unknown,
++    readonly requestId?: string,
+   ) {
+     super(message);
+     this.name = 'ClientError';
+@@ -55,6 +57,9 @@ export class HttpClient {
+       }
+     }
+     const headers: Record<string, string> = { accept: 'application/json', ...options.headers };
++    const supplied = Object.keys(headers).find(key => key.toLowerCase() === 'x-request-id');
++    const requestId = supplied ? headers[supplied]! : randomUUID();
++    if (!supplied) headers['x-request-id'] = requestId;
+     if (this.apiKey) {
+       headers['x-api-key'] = this.apiKey;
+     }
+@@ -71,15 +76,24 @@ export class HttpClient {
+       }
+       response = await this.fetchImpl(url, init);
+     } catch (error) {
+-      throw new ClientError(0, 'network_error', error instanceof Error ? error.message : String(error));
++      throw new ClientError(0, 'network_error', error instanceof Error ? error.message : String(error), undefined, requestId);
+     } finally {
+       clearTimeout(timer);
+     }
+-    const text = await response.text();
+-    const parsed: unknown = text.length > 0 && (response.headers.get('content-type') ?? '').includes('json') ? JSON.parse(text) : text;
++    const responseId = response.headers.get('x-request-id');
++    let parsed: unknown;
++    try {
++      const text = await response.text();
++      parsed = text.length > 0 && (response.headers.get('content-type') ?? '').includes('json') ? JSON.parse(text) : text;
++    } catch (error) {
++      if (response.ok) {
++        throw new ClientError(0, 'network_error', error instanceof Error ? error.message : String(error), undefined, responseId ?? requestId);
++      }
++      // An unreadable error body still has an HTTP status and a trace.
++    }
+     if (!response.ok) {
+       const error = (parsed as Partial<ErrorBody>)?.error;
+-      throw new ClientError(response.status, error?.code ?? 'unknown', error?.message ?? `HTTP ${response.status}`, error?.details);
++      throw new ClientError(response.status, error?.code ?? 'unknown', error?.message ?? `HTTP ${response.status}`, error?.details, responseId ?? error?.requestId ?? requestId);
+     }
+     return { status: response.status, headers: response.headers, body: parsed as T };
+   }
+diff --git a/src/core/audit.ts b/src/core/audit.ts
+index c4fc762..a0fbd54 100644
+--- a/src/core/audit.ts
++++ b/src/core/audit.ts
+@@ -108,7 +108,7 @@ export class AuditLog {
+     ).map(toRow);
+   }
+ 
+-  list(filter: { action?: string; actorId?: string; limit: number; offset: number }): { items: AuditRow[]; total: number } {
++  list(filter: { action?: string; actorId?: string; requestId?: string; limit: number; offset: number }): { items: AuditRow[]; total: number } {
+     const where: string[] = [];
+     const params: unknown[] = [];
+     if (filter.action) {
+@@ -119,6 +119,10 @@ export class AuditLog {
+       where.push('actor_id = ?');
+       params.push(filter.actorId);
+     }
++    if (filter.requestId) {
++      where.push('request_id = ?');
++      params.push(filter.requestId);
++    }
+     const clause = where.length > 0 ? ` WHERE ${where.join(' AND ')}` : '';
+     const total = queryOne<{ count: number }>(this.db, `SELECT COUNT(*) AS count FROM audit_log${clause}`, params);
+     const items = queryAll<DbRow>(
+diff --git a/src/core/events.ts b/src/core/events.ts
+index 6ca9aa6..1f5145c 100644
+--- a/src/core/events.ts
++++ b/src/core/events.ts
+@@ -16,6 +16,7 @@ export interface DomainEvent {
+   payload: unknown;
+   occurredAt: string;
+   publishedAt: string | null;
++  requestId: string | null;
+ }
+ 
+ interface EventRow {
+@@ -26,9 +27,10 @@ interface EventRow {
+   payload_json: string;
+   occurred_at: string;
+   published_at: string | null;
++  request_id: string | null;
+ }
+ 
+-const columns = 'id, name, entity_type, entity_id, payload_json, occurred_at, published_at';
++const columns = 'id, name, entity_type, entity_id, payload_json, occurred_at, published_at, request_id';
+ 
+ function toEvent(row: EventRow): DomainEvent {
+   return {
+@@ -39,6 +41,7 @@ function toEvent(row: EventRow): DomainEvent {
+     payload: JSON.parse(row.payload_json),
+     occurredAt: row.occurred_at,
+     publishedAt: row.published_at,
++    requestId: row.request_id,
+   };
+ }
+ 
+@@ -48,7 +51,7 @@ export class EventOutbox {
+     private readonly clock: Clock = systemClock,
+   ) {}
+ 
+-  publish(name: string, entityType: string, entityId: string, payload: unknown): DomainEvent {
++  publish(name: string, entityType: string, entityId: string, payload: unknown, requestId: string | null = null): DomainEvent {
+     const event: DomainEvent = {
+       id: randomUUID(),
+       name,
+@@ -57,14 +60,16 @@ export class EventOutbox {
+       payload,
+       occurredAt: this.clock.now().toISOString(),
+       publishedAt: null,
++      requestId,
+     };
+-    execute(this.db, `INSERT INTO domain_events (${columns}) VALUES (?, ?, ?, ?, ?, ?, NULL)`, [
++    execute(this.db, `INSERT INTO domain_events (${columns}) VALUES (?, ?, ?, ?, ?, ?, NULL, ?)`, [
+       event.id,
+       event.name,
+       event.entityType,
+       event.entityId,
+       JSON.stringify(event.payload),
+       event.occurredAt,
++      event.requestId,
+     ]);
+     return event;
+   }
+@@ -92,6 +97,10 @@ export class EventOutbox {
+     ).map(toEvent);
+   }
+ 
++  byRequestId(requestId: string): DomainEvent[] {
++    return queryAll<EventRow>(this.db, `SELECT ${columns} FROM domain_events WHERE request_id = ? ORDER BY occurred_at DESC, id`, [requestId]).map(toEvent);
++  }
++
+   byName(name: string): DomainEvent[] {
+     return queryAll<EventRow>(this.db, `SELECT ${columns} FROM domain_events WHERE name = ? ORDER BY occurred_at, rowid`, [
+       name,
+diff --git a/src/core/migrations.ts b/src/core/migrations.ts
+index 5b940c7..e6d7e92 100644
+--- a/src/core/migrations.ts
++++ b/src/core/migrations.ts
+@@ -15,7 +15,18 @@ export interface Migration {
+  * see src/modules/index.ts); core tables start at 100. A migration is never edited once it has shipped: a schema
+  * change is a new version (CONVENTIONS.md §3).
+  */
+-export const migrations: Migration[] = [...moduleMigrations, auditMigration, eventsMigration, idempotencyMigration].sort(
++const requestIdsMigration: Migration = {
++  version: 103,
++  name: 'trace_request_ids',
++  up: `
++    ALTER TABLE webhook_deliveries ADD COLUMN request_id TEXT;
++    ALTER TABLE domain_events ADD COLUMN request_id TEXT;
++    CREATE INDEX domain_events_request_idx ON domain_events (request_id);
++    CREATE INDEX audit_log_request_idx ON audit_log (request_id);
++  `,
++};
++
++export const migrations: Migration[] = [...moduleMigrations, auditMigration, eventsMigration, idempotencyMigration, requestIdsMigration].sort(
+   (a, b) => a.version - b.version,
+ );
+ 
+diff --git a/src/modules/accounts/service.ts b/src/modules/accounts/service.ts
+index 70a5d76..816c0c1 100644
+--- a/src/modules/accounts/service.ts
++++ b/src/modules/accounts/service.ts
+@@ -41,7 +41,7 @@ export class AccountService {
+     return transaction(this.deps.db, () => {
+       const created = this.deps.repos.accounts.create(input);
+       this.deps.audit.record({ actor, action: 'account.created', entityType: 'account', entityId: created.id, after: created, requestId });
+-      this.deps.events.publish('account.created', 'account', created.id, created);
++      this.deps.events.publish('account.created', 'account', created.id, created, requestId);
+       return created;
+     });
+   }
+@@ -72,7 +72,7 @@ export class AccountService {
+         throw new NotFoundError('Account', id);
+       }
+       this.deps.audit.record({ actor, action: 'account.updated', entityType: 'account', entityId: id, before: existing, after: updated, requestId });
+-      this.deps.events.publish('account.updated', 'account', id, updated);
++      this.deps.events.publish('account.updated', 'account', id, updated, requestId);
+       return updated;
+     });
+   }
+@@ -86,7 +86,7 @@ export class AccountService {
+     transaction(this.deps.db, () => {
+       this.deps.repos.accounts.delete(id);
+       this.deps.audit.record({ actor, action: 'account.deleted', entityType: 'account', entityId: id, before: existing, requestId });
+-      this.deps.events.publish('account.deleted', 'account', id, { id });
++      this.deps.events.publish('account.deleted', 'account', id, { id }, requestId);
+     });
+   }
+ 
+diff --git a/src/modules/counterparties/service.ts b/src/modules/counterparties/service.ts
+index eb68f9a..e460342 100644
+--- a/src/modules/counterparties/service.ts
++++ b/src/modules/counterparties/service.ts
+@@ -40,7 +40,7 @@ export class CounterpartyService {
+     this.assertNameAvailable(input.name);
+     return transaction(this.deps.db, () => {
+       const created = this.deps.repos.counterparties.create(input);
+-      this.deps.events.publish('counterparty.created', 'counterparty', created.id, created);
++      this.deps.events.publish('counterparty.created', 'counterparty', created.id, created, requestId);
+       return created;
+     });
+   }
+@@ -70,7 +70,7 @@ export class CounterpartyService {
+       if (!updated) {
+         throw new NotFoundError('Counterparty', id);
+       }
+-      this.deps.events.publish('counterparty.updated', 'counterparty', id, updated);
++      this.deps.events.publish('counterparty.updated', 'counterparty', id, updated, requestId);
+       return updated;
+     });
+   }
+@@ -83,7 +83,7 @@ export class CounterpartyService {
+     }
+     transaction(this.deps.db, () => {
+       this.deps.repos.counterparties.delete(id);
+-      this.deps.events.publish('counterparty.deleted', 'counterparty', id, { id });
++      this.deps.events.publish('counterparty.deleted', 'counterparty', id, { id }, requestId);
+     });
+   }
+ 
+diff --git a/src/modules/invoices/service.ts b/src/modules/invoices/service.ts
+index dfb04d3..cbe61bf 100644
+--- a/src/modules/invoices/service.ts
++++ b/src/modules/invoices/service.ts
+@@ -51,7 +51,7 @@ export class InvoiceService {
+     return transaction(this.deps.db, () => {
+       const created = this.deps.repos.invoices.create(input);
+       this.deps.audit.record({ actor, action: 'invoice.created', entityType: 'invoice', entityId: created.id, after: created, requestId });
+-      this.deps.events.publish('invoice.created', 'invoice', created.id, created);
++      this.deps.events.publish('invoice.created', 'invoice', created.id, created, requestId);
+       return created;
+     });
+   }
+@@ -82,7 +82,7 @@ export class InvoiceService {
+         throw new NotFoundError('Invoice', id);
+       }
+       this.deps.audit.record({ actor, action: 'invoice.updated', entityType: 'invoice', entityId: id, before: existing, after: updated, requestId });
+-      this.deps.events.publish('invoice.updated', 'invoice', id, updated);
++      this.deps.events.publish('invoice.updated', 'invoice', id, updated, requestId);
+       return updated;
+     });
+   }
+@@ -96,7 +96,7 @@ export class InvoiceService {
+     transaction(this.deps.db, () => {
+       this.deps.repos.invoices.delete(id);
+       this.deps.audit.record({ actor, action: 'invoice.deleted', entityType: 'invoice', entityId: id, before: existing, requestId });
+-      this.deps.events.publish('invoice.deleted', 'invoice', id, { id });
++      this.deps.events.publish('invoice.deleted', 'invoice', id, { id }, requestId);
+     });
+   }
+ 
+@@ -113,7 +113,7 @@ export class InvoiceService {
+         throw new NotFoundError('Invoice', id);
+       }
+       this.deps.audit.record({ actor, action: `invoice.${to}`, entityType: 'invoice', entityId: id, before: existing, after: updated, requestId });
+-      this.deps.events.publish(`invoice.${to}`, 'invoice', id, updated);
++      this.deps.events.publish(`invoice.${to}`, 'invoice', id, updated, requestId);
+       return updated;
+     });
+   }
+diff --git a/src/modules/payments/service.ts b/src/modules/payments/service.ts
+index 8a09868..864064c 100644
+--- a/src/modules/payments/service.ts
++++ b/src/modules/payments/service.ts
+@@ -61,7 +61,7 @@ export class PaymentService {
+     return transaction(this.deps.db, () => {
+       const created = this.deps.repos.payments.create(input);
+       this.deps.audit.record({ actor, action: 'payment.created', entityType: 'payment', entityId: created.id, after: created, requestId });
+-      this.deps.events.publish('payment.created', 'payment', created.id, created);
++      this.deps.events.publish('payment.created', 'payment', created.id, created, requestId);
+       return created;
+     });
+   }
+@@ -89,7 +89,7 @@ export class PaymentService {
+         throw new NotFoundError('Payment', id);
+       }
+       this.deps.audit.record({ actor, action: 'payment.updated', entityType: 'payment', entityId: id, before: existing, after: updated, requestId });
+-      this.deps.events.publish('payment.updated', 'payment', id, updated);
++      this.deps.events.publish('payment.updated', 'payment', id, updated, requestId);
+       return updated;
+     });
+   }
+@@ -100,7 +100,7 @@ export class PaymentService {
+     transaction(this.deps.db, () => {
+       this.deps.repos.payments.delete(id);
+       this.deps.audit.record({ actor, action: 'payment.deleted', entityType: 'payment', entityId: id, before: existing, requestId });
+-      this.deps.events.publish('payment.deleted', 'payment', id, { id });
++      this.deps.events.publish('payment.deleted', 'payment', id, { id }, requestId);
+     });
+   }
+ 
+@@ -117,7 +117,7 @@ export class PaymentService {
+         throw new NotFoundError('Payment', id);
+       }
+       this.deps.audit.record({ actor, action: `payment.${to}`, entityType: 'payment', entityId: id, before: existing, after: updated, requestId });
+-      this.deps.events.publish(`payment.${to}`, 'payment', id, updated);
++      this.deps.events.publish(`payment.${to}`, 'payment', id, updated, requestId);
+       return updated;
+     });
+   }
+@@ -180,7 +180,7 @@ export class PaymentService {
+         throw new NotFoundError('Payment', id);
+       }
+       this.deps.audit.record({ actor, action: 'payment.settled', entityType: 'payment', entityId: id, before: payment, after: settled, requestId });
+-      this.deps.events.publish('payment.settled', 'payment', id, settled);
++      this.deps.events.publish('payment.settled', 'payment', id, settled, requestId);
+       const paid = this.deps.repos.payments.sumForInvoice(invoice.id, 'settled');
+       if (paid >= invoice.totalCents) {
+         this.deps.repos.invoices.setStatus(invoice.id, 'paid', now);
+diff --git a/src/modules/reconciliations/service.ts b/src/modules/reconciliations/service.ts
+index e4a0626..ca8a0a2 100644
+--- a/src/modules/reconciliations/service.ts
++++ b/src/modules/reconciliations/service.ts
+@@ -41,7 +41,7 @@ export class ReconciliationService {
+     return transaction(this.deps.db, () => {
+       const created = this.deps.repos.reconciliations.create(input, this.deps.repos.reconciliations.actualBalance(input.accountId, input.asOf));
+       this.deps.audit.record({ actor, action: 'reconciliation.created', entityType: 'reconciliation', entityId: created.id, after: created, requestId });
+-      this.deps.events.publish('reconciliation.created', 'reconciliation', created.id, created);
++      this.deps.events.publish('reconciliation.created', 'reconciliation', created.id, created, requestId);
+       return created;
+     });
+   }
+@@ -71,7 +71,7 @@ export class ReconciliationService {
+         throw new NotFoundError('Reconciliation', id);
+       }
+       this.deps.audit.record({ actor, action: 'reconciliation.updated', entityType: 'reconciliation', entityId: id, before: existing, after: updated, requestId });
+-      this.deps.events.publish('reconciliation.updated', 'reconciliation', id, updated);
++      this.deps.events.publish('reconciliation.updated', 'reconciliation', id, updated, requestId);
+       return updated;
+     });
+   }
+@@ -82,7 +82,7 @@ export class ReconciliationService {
+     transaction(this.deps.db, () => {
+       this.deps.repos.reconciliations.delete(id);
+       this.deps.audit.record({ actor, action: 'reconciliation.deleted', entityType: 'reconciliation', entityId: id, before: existing, requestId });
+-      this.deps.events.publish('reconciliation.deleted', 'reconciliation', id, { id });
++      this.deps.events.publish('reconciliation.deleted', 'reconciliation', id, { id }, requestId);
+     });
+   }
+ 
+@@ -99,7 +99,7 @@ export class ReconciliationService {
+         throw new NotFoundError('Reconciliation', id);
+       }
+       this.deps.audit.record({ actor, action: `reconciliation.${to}`, entityType: 'reconciliation', entityId: id, before: existing, after: updated, requestId });
+-      this.deps.events.publish(`reconciliation.${to}`, 'reconciliation', id, updated);
++      this.deps.events.publish(`reconciliation.${to}`, 'reconciliation', id, updated, requestId);
+       return updated;
+     });
+   }
+diff --git a/src/modules/recurring-rules/jobs.ts b/src/modules/recurring-rules/jobs.ts
+index d8c8e66..8b877ad 100644
+--- a/src/modules/recurring-rules/jobs.ts
++++ b/src/modules/recurring-rules/jobs.ts
+@@ -8,9 +8,9 @@ export const materializeJobType = 'recurring.materialize';
+  * with the date as the idempotency key.
+  */
+ export function registerRecurringJobs(queue: JobQueue, context: JobContext): void {
+-  queue.register(materializeJobType, async (payload: { asOf?: string }) => {
++  queue.register(materializeJobType, async (payload: { asOf?: string }, { jobId }) => {
+     const asOf = payload.asOf ?? context.clock.now().toISOString().slice(0, 10);
+-    const result = context.services.recurringRules.runDue(asOf, { kind: 'job', id: materializeJobType }, null);
++    const result = context.services.recurringRules.runDue(asOf, { kind: 'job', id: materializeJobType }, jobId);
+     context.logger.info('recurring rules materialized', { asOf, rules: result.rules, entriesCreated: result.entriesCreated });
+     return result;
+   });
+diff --git a/src/modules/recurring-rules/service.ts b/src/modules/recurring-rules/service.ts
+index d2f8ad1..8587b72 100644
+--- a/src/modules/recurring-rules/service.ts
++++ b/src/modules/recurring-rules/service.ts
+@@ -53,7 +53,7 @@ export class RecurringRuleService {
+     return transaction(this.deps.db, () => {
+       const created = this.deps.repos.recurringRules.create(input);
+       this.deps.audit.record({ actor, action: 'recurring-rule.created', entityType: 'recurring-rule', entityId: created.id, after: created, requestId });
+-      this.deps.events.publish('recurring-rule.created', 'recurring-rule', created.id, created);
++      this.deps.events.publish('recurring-rule.created', 'recurring-rule', created.id, created, requestId);
+       return created;
+     });
+   }
+@@ -86,7 +86,7 @@ export class RecurringRuleService {
+         throw new NotFoundError('RecurringRule', id);
+       }
+       this.deps.audit.record({ actor, action: 'recurring-rule.updated', entityType: 'recurring-rule', entityId: id, before: existing, after: updated, requestId });
+-      this.deps.events.publish('recurring-rule.updated', 'recurring-rule', id, updated);
++      this.deps.events.publish('recurring-rule.updated', 'recurring-rule', id, updated, requestId);
+       return updated;
+     });
+   }
+@@ -97,7 +97,7 @@ export class RecurringRuleService {
+     transaction(this.deps.db, () => {
+       this.deps.repos.recurringRules.delete(id);
+       this.deps.audit.record({ actor, action: 'recurring-rule.deleted', entityType: 'recurring-rule', entityId: id, before: existing, requestId });
+-      this.deps.events.publish('recurring-rule.deleted', 'recurring-rule', id, { id });
++      this.deps.events.publish('recurring-rule.deleted', 'recurring-rule', id, { id }, requestId);
+     });
+   }
+ 
+@@ -138,6 +138,7 @@ export class RecurringRuleService {
+           throw new NotFoundError('RecurringRule', current.id);
+         }
+         this.deps.audit.record({ actor, action: 'recurring-rule.materialized', entityType: 'recurring-rule', entityId: current.id, after: { entryId: entry.id, occurredAt: current.nextRunOn }, requestId });
++        this.deps.events.publish('recurring-rule.materialized', 'recurring-rule', current.id, { entryId: entry.id, occurredAt: current.nextRunOn }, requestId);
+         return advanced;
+       });
+       created += 1;
+diff --git a/src/modules/transfers/service.ts b/src/modules/transfers/service.ts
+index fe444c6..865b90d 100644
+--- a/src/modules/transfers/service.ts
++++ b/src/modules/transfers/service.ts
+@@ -58,7 +58,7 @@ export class TransferService {
+     return transaction(this.deps.db, () => {
+       const created = this.deps.repos.transfers.create(input);
+       this.deps.audit.record({ actor, action: 'transfer.created', entityType: 'transfer', entityId: created.id, after: created, requestId });
+-      this.deps.events.publish('transfer.created', 'transfer', created.id, created);
++      this.deps.events.publish('transfer.created', 'transfer', created.id, created, requestId);
+       const debit = this.deps.repos.entries.create({ accountId: created.fromAccountId, amountCents: -created.amountCents, category: 'transfer', memo: created.memo, occurredAt: created.occurredAt });
+       const credit = this.deps.repos.entries.create({ accountId: created.toAccountId, amountCents: created.amountCents, category: 'transfer', memo: created.memo, occurredAt: created.occurredAt });
+       const linked = this.deps.repos.transfers.link(created.id, debit.id, credit.id);
+@@ -92,7 +92,7 @@ export class TransferService {
+         throw new NotFoundError('Transfer', id);
+       }
+       this.deps.audit.record({ actor, action: 'transfer.updated', entityType: 'transfer', entityId: id, before: existing, after: updated, requestId });
+-      this.deps.events.publish('transfer.updated', 'transfer', id, updated);
++      this.deps.events.publish('transfer.updated', 'transfer', id, updated, requestId);
+       return updated;
+     });
+   }
+@@ -103,7 +103,7 @@ export class TransferService {
+     transaction(this.deps.db, () => {
+       this.deps.repos.transfers.delete(id);
+       this.deps.audit.record({ actor, action: 'transfer.deleted', entityType: 'transfer', entityId: id, before: existing, requestId });
+-      this.deps.events.publish('transfer.deleted', 'transfer', id, { id });
++      this.deps.events.publish('transfer.deleted', 'transfer', id, { id }, requestId);
+     });
+   }
+ 
+diff --git a/src/modules/webhooks/jobs.ts b/src/modules/webhooks/jobs.ts
+index 4da05c6..8ba0fa5 100644
+--- a/src/modules/webhooks/jobs.ts
++++ b/src/modules/webhooks/jobs.ts
+@@ -5,8 +5,8 @@ export const dispatchJobType = 'webhooks.dispatch';
+ 
+ /** The dispatch job drains the outbox to the subscribed webhooks, up to `limit` events per run. */
+ export function registerWebhookJobs(queue: JobQueue, context: JobContext): void {
+-  queue.register(dispatchJobType, async (payload: { limit?: number }) => {
+-    const result = await context.services.webhooks.dispatchPending(payload.limit ?? 100, { kind: 'job', id: dispatchJobType }, null);
++  queue.register(dispatchJobType, async (payload: { limit?: number }, { jobId }) => {
++    const result = await context.services.webhooks.dispatchPending(payload.limit ?? 100, { kind: 'job', id: dispatchJobType }, jobId);
+     if (result.deliveries > 0) {
+       context.logger.info('webhooks dispatched', { ...result });
+     }
+diff --git a/src/modules/webhooks/repository.ts b/src/modules/webhooks/repository.ts
+index e31c156..e1e1e7e 100644
+--- a/src/modules/webhooks/repository.ts
++++ b/src/modules/webhooks/repository.ts
+@@ -8,6 +8,7 @@ export interface WebhookDelivery {
+   id: string;
+   webhookId: string;
+   eventId: string;
++  requestId: string | null;
+   eventName: string;
+   status: 'pending' | 'delivered' | 'failed';
+   attempts: number;
+@@ -21,6 +22,7 @@ interface WebhookDeliveryRow {
+   id: string;
+   webhook_id: string;
+   event_id: string;
++  request_id: string | null;
+   event_name: string;
+   status: WebhookDelivery['status'];
+   attempts: number;
+@@ -30,13 +32,14 @@ interface WebhookDeliveryRow {
+   delivered_at: string | null;
+ }
+ 
+-const deliveryColumns = 'id, webhook_id, event_id, event_name, status, attempts, response_status, last_error, created_at, delivered_at';
++const deliveryColumns = 'id, webhook_id, event_id, request_id, event_name, status, attempts, response_status, last_error, created_at, delivered_at';
+ 
+ function toDelivery(row: WebhookDeliveryRow): WebhookDelivery {
+   return {
+     id: row.id,
+     webhookId: row.webhook_id,
+     eventId: row.event_id,
++    requestId: row.request_id,
+     eventName: row.event_name,
+     status: row.status,
+     attempts: Number(row.attempts),
+@@ -208,9 +211,9 @@ export class WebhookRepository {
+     return queryAll<WebhookRow>(this.db, `SELECT ${columns} FROM webhooks WHERE active = 1 ORDER BY created_at, id`).map(toWebhook).filter((hook) => hook.events.includes(eventName));
+   }
+ 
+-  createDelivery(webhookId: string, eventId: string, eventName: string): WebhookDelivery {
+-    const delivery: WebhookDelivery = { id: randomUUID(), webhookId, eventId, eventName, status: 'pending', attempts: 0, responseStatus: null, lastError: null, createdAt: this.clock.now().toISOString(), deliveredAt: null };
+-    execute(this.db, `INSERT INTO webhook_deliveries (${deliveryColumns}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, [delivery.id, webhookId, eventId, eventName, 'pending', 0, null, null, delivery.createdAt, null]);
++  createDelivery(webhookId: string, eventId: string, eventName: string, requestId: string): WebhookDelivery {
++    const delivery: WebhookDelivery = { id: randomUUID(), webhookId, eventId, requestId, eventName, status: 'pending', attempts: 0, responseStatus: null, lastError: null, createdAt: this.clock.now().toISOString(), deliveredAt: null };
++    execute(this.db, `INSERT INTO webhook_deliveries (${deliveryColumns}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, [delivery.id, webhookId, eventId, requestId, eventName, 'pending', 0, null, null, delivery.createdAt, null]);
+     return delivery;
+   }
+ 
+diff --git a/src/modules/webhooks/routes.ts b/src/modules/webhooks/routes.ts
+index e0a4bcc..7fde827 100644
+--- a/src/modules/webhooks/routes.ts
++++ b/src/modules/webhooks/routes.ts
+@@ -53,7 +53,7 @@ export function registerWebhookRoutes(app: FastifyInstance, context: ModuleConte
+ 
+   app.post('/webhooks/:id/ping', { config: { permission: 'webhooks:write' } }, async (request) => {
+     const { id } = parseWith(idParamSchema, request.params, 'webhook id');
+-    return service.ping(id);
++    return service.ping(id, request.id);
+   });
+ 
+   app.get('/webhooks/:id/deliveries', { config: { permission: 'webhooks:read' } }, async (request) => {
+diff --git a/src/modules/webhooks/service.ts b/src/modules/webhooks/service.ts
+index 2e14e07..3388ad4 100644
+--- a/src/modules/webhooks/service.ts
++++ b/src/modules/webhooks/service.ts
+@@ -142,9 +142,9 @@ export class WebhookService {
+   }
+ 
+   /** Sends a synthetic `webhook.ping` event to one webhook. */
+-  async ping(id: string): Promise<WebhookDelivery> {
++  async ping(id: string, requestId: string): Promise<WebhookDelivery> {
+     const hook = this.get(id);
+-    const event: DomainEvent = { id: `ping-${this.deps.clock.now().getTime()}`, name: 'webhook.ping', entityType: 'webhook', entityId: hook.id, payload: { webhookId: hook.id }, occurredAt: this.deps.clock.now().toISOString(), publishedAt: null };
++    const event: DomainEvent = { requestId, id: `ping-${this.deps.clock.now().getTime()}`, name: 'webhook.ping', entityType: 'webhook', entityId: hook.id, payload: { webhookId: hook.id }, occurredAt: this.deps.clock.now().toISOString(), publishedAt: null };
+     return this.deliver(hook, event);
+   }
+ 
+@@ -154,11 +154,15 @@ export class WebhookService {
+   }
+ 
+   private async deliver(hook: Webhook, event: DomainEvent): Promise<WebhookDelivery> {
+-    const delivery = this.deps.repos.webhooks.createDelivery(hook.id, event.id, event.name);
++    // Events predating the trace migration only have their event id.
++    const requestId = event.requestId ?? event.id;
++    const delivery = this.deps.repos.webhooks.createDelivery(hook.id, event.id, event.name, requestId);
+     const timestamp = this.deps.clock.now().toISOString();
+-    const body = JSON.stringify({ id: event.id, name: event.name, entityType: event.entityType, entityId: event.entityId, payload: event.payload, occurredAt: event.occurredAt });
++    const body = JSON.stringify({ requestId, id: event.id, name: event.name, entityType: event.entityType, entityId: event.entityId, payload: event.payload, occurredAt: event.occurredAt });
+     const headers = {
+       'content-type': 'application/json',
++      'x-request-id': requestId,
++      'x-ledger-delivery': delivery.id,
+       'x-ledger-event': event.name,
+       'x-ledger-timestamp': timestamp,
+       'x-ledger-signature': signPayload(hook.secret, timestamp, body),
+diff --git a/src/shared/errors.ts b/src/shared/errors.ts
+index cc01fe8..e719a0e 100644
+--- a/src/shared/errors.ts
++++ b/src/shared/errors.ts
+@@ -32,6 +32,7 @@ export function isErrorCode(value: string): value is ErrorCode {
+ export interface ErrorBody {
+   error: {
+     code: ErrorCode;
++    requestId?: string;
+     message: string;
+     details?: unknown;
+   };
+diff --git a/tasks/tracing.md b/tasks/tracing.md
+new file mode 100644
+index 0000000..6e691b3
+--- /dev/null
++++ b/tasks/tracing.md
+@@ -0,0 +1,41 @@
++# tracing — build board
++
++_Started: 2026-12-30 · Track: FIX · Brief: Request correlation · Plan: .pipeline/tracing/brief.md · State: .pipeline/tracing/state.md_
++
++<!-- phase:status start -->
++| Phase | Seat | Status | Artifact | Verdict |
++|---|---|---|---|---|
++| P2 Code | module-builder | DONE | README.md | Handback clean |
++| P3 Tests | orchestrator | BLOCKED | logs/tracing-all.log | Loopback denied |
++| P6 Review | module-reviewer | BLOCKED | .pipeline/tracing/review-pass2.md | CHANGES-REQUIRED |
++| P6.5 Behavioural | orchestrator | SKIPPED | PIPELINE_PROFILE.md §14 | No behavioural suite configured |
++<!-- phase:status end -->
++
++<!-- progress:auto start -->
++| Batch | Progress | Done | Doing | Total |
++|---|---|---|---|---|
++| P2 — Code | `▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓` 100% | 6 | 0 | 6 |
++| **TOTAL** | `▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓` **100%** | **6** | **0** | **6** |
++<!-- progress:auto end -->
++
++## P2 — Code
++
++| # | Task | Cites | Status | Test-seed / evidence | Notes |
++|---|------|-------|--------|----------------------|-------|
++| FIX-1 | The server's log does not say what happened | brief: finding 1 | DONE | test/api/tracing.test.ts (npm test, network suites blocked by EPERM) | |
++| FIX-2 | The rows a request writes cannot be found from its id | brief: finding 2 | DONE | test/integration/trace-rows.test.ts (npm test, network suites blocked by EPERM) | |
++| FIX-3 | A webhook receiver cannot tell which request caused the call | brief: finding 3 | DONE | test/integration/trace-deliveries.test.ts (npm test, network suites blocked by EPERM) | |
++| FIX-4 | The client and the command line throw the trace away | brief: finding 4 | DONE | test/client/tracing.test.ts (npm test, network suites blocked by EPERM) | |
++| FIX-5 | Document logger field syntax | brief: finding 1 | DONE | test/api/tracing.test.ts (npm test delegated to orchestrator) | LITERAL-MISSING: key=value |
++| FIX-6 | Retain trace on unreadable or invalid error responses | brief: finding 4 | DONE | test/client/tracing.test.ts (npm test delegated to orchestrator) | Review pass 1 |
++
++## Deferred this cycle
++None.
++
++## Verification
++Phase 6.5 skipped under PIPELINE_PROFILE.md §14 because no behavioural suite is configured. Standard socket tests require a host that permits loopback listening.
++
++| Disposition | Item | Assumption |
++|---|---|---|
++| Needs a human | FIX-7 | Native socket verification remains open until npm test runs with loopback enabled. |
++| Needs a human | FIX-8 | The reviewer requires acceptance of the §14 skip. No waiver assumed. |
+diff --git a/test/api/tracing.test.ts b/test/api/tracing.test.ts
+new file mode 100644
+index 0000000..8488720
+--- /dev/null
++++ b/test/api/tracing.test.ts
+@@ -0,0 +1,55 @@
++import { test } from 'node:test';
++import assert from 'node:assert/strict';
++import { buildApp } from '../../src/api/app.js';
++import { openMemoryDatabase } from '../../src/core/db.js';
++import { createLogger, createMemorySink } from '../../src/shared/logger.js';
++
++test('each request logs once and errors and metrics identify the request and route', async t => {
++  const db = openMemoryDatabase();
++  const sink = createMemorySink();
++  const app = buildApp({ db, logger: createLogger('info', sink) });
++  t.after(async () => { await app.close(); db.close(); });
++  const key = app.repos.apiKeys.issue('reader', 'viewer');
++  const headers = { 'x-api-key': key.secret };
++  const denied = await app.inject({ method: 'DELETE', url: '/accounts/123', headers });
++  assert.equal(denied.statusCode, 403);
++  assert.equal(denied.json().error.requestId, denied.headers['x-request-id']);
++  const metrics = await app.inject('/metrics');
++  assert.match(metrics.body, /ledger_requests_total\{method="DELETE",route="\/accounts\/:id",status="4xx"\} 1/);
++  assert.equal(sink.lines.length, 2);
++  assert.match(sink.lines[0]!, /INFO +request completed .*route="\/accounts\/:id".*statusCode=403.*durationMs=\d+/);
++  assert.ok(sink.lines[0]!.includes(`actorId="${key.key.id}"`));
++  assert.match(sink.lines[1]!, /route="\/metrics".*actorId="anonymous"/);
++});
++
++test('refused, malformed, unmatched and public requests log their own trace and actor', async t => {
++  const db = openMemoryDatabase();
++  const sink = createMemorySink();
++  const app = buildApp({ db, logger: createLogger('info', sink) });
++  t.after(async () => { await app.close(); db.close(); });
++  const { key, secret } = app.repos.apiKeys.issue('writer', 'admin');
++  const headers = { 'x-api-key': secret };
++  const missing = '/unknown/123?value=private';
++  const cases = [
++    [await app.inject('/accounts'), 401, '/accounts', 'anonymous'],
++    [await app.inject({ method: 'POST', url: '/accounts', headers: { ...headers, 'content-type': 'application/json' }, payload: '{' }), 400, '/accounts', key.id],
++    [await app.inject(missing), 404, missing, 'anonymous'],
++    [await app.inject({ url: '/health', headers }), 200, '/health', key.id],
++  ] as const;
++  assert.equal(sink.lines.length, cases.length);
++  for (const [index, [reply, status, route, actor]] of cases.entries()) {
++    const id = reply.headers['x-request-id'];
++    assert.ok(id);
++    assert.equal(reply.statusCode, status);
++    if (status >= 400) assert.equal(reply.json().error.requestId, id);
++    const line = sink.lines[index]!;
++    assert.match(line, /INFO +request completed /);
++    assert.ok(line.includes(`requestId="${id}"`));
++    assert.ok(line.includes(`route="${route}"`));
++    assert.ok(line.includes(`actorId="${actor}"`));
++    assert.ok(line.includes(`statusCode=${status}`));
++  }
++  const metrics = await app.inject('/metrics');
++  assert.doesNotMatch(metrics.body, /unknown\/123|private/);
++  assert.match(metrics.body, /ledger_requests_total\{method="GET",route="unmatched",status="4xx"\} 1/);
++});
+diff --git a/test/client/tracing.test.ts b/test/client/tracing.test.ts
+new file mode 100644
+index 0000000..c14b801
+--- /dev/null
++++ b/test/client/tracing.test.ts
+@@ -0,0 +1,58 @@
++import assert from 'node:assert/strict';
++import { test } from 'node:test';
++import { HttpClient } from '../../src/client/http.js';
++import { runLedgerCli } from '../../src/cli/main.js';
++import { createTestApp } from '../helpers.js';
++
++test('client and CLI preserve caller and generated request ids on failed calls', async t => {
++  const ctx = await createTestApp();
++  t.after(() => ctx.close());
++  const ids: string[] = [];
++  const fetch: typeof globalThis.fetch = async (_, init) => {
++    const headers = Object.fromEntries(new Headers(init?.headers));
++    ids.push(headers['x-request-id']!);
++    const reply = await ctx.app.inject({ url: '/accounts', headers });
++    assert.equal(reply.headers['x-request-id'], headers['x-request-id']);
++    return Response.json(reply.json(), { status: reply.statusCode });
++  };
++  const client = new HttpClient({ baseUrl: 'http://localhost', fetch });
++  await assert.rejects(client.request('GET', '/accounts', { headers: { 'X-Request-Id': 'caller' } }), { name: 'ClientError', requestId: 'caller', status: 401 });
++  await assert.rejects(client.get('/accounts'), { name: 'ClientError', status: 401 });
++  let output = '';
++  assert.equal(await runLedgerCli(['accounts', 'list'], { env: {}, fetch, stdout: assert.fail, stderr: s => { output += s; } }), 1);
++  assert.equal(ids[0], 'caller');
++  for (const id of ids.slice(1)) assert.match(id, /^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/);
++  assert.notEqual(ids[1], ids[2]);
++  assert.equal(JSON.parse(output).error.requestId, ids[2]);
++});
++
++for (const failure of ['malformed JSON', 'unreadable stream']) {
++  test(`client and CLI keep the HTTP trace for ${failure}`, async () => {
++    let requestId: string | null = null;
++    const fetch: typeof globalThis.fetch = async (_, init) => {
++      requestId = new Headers(init?.headers).get('x-request-id');
++      const body = failure === 'malformed JSON' ? '{' : new ReadableStream({
++        start(controller) { controller.error(new Error('connection lost')); },
++      });
++      return new Response(body, { status: 502, headers: { 'content-type': 'application/json' } });
++    };
++    const client = new HttpClient({ baseUrl: 'http://localhost', fetch });
++    await assert.rejects(client.request('GET', '/accounts', { headers: { 'x-request-id': 'failed-read' } }),
++      { name: 'ClientError', status: 502, code: 'unknown', requestId: 'failed-read' });
++    let output = '';
++    assert.equal(await runLedgerCli(['accounts', 'list'], { env: {}, fetch, stdout: assert.fail, stderr: s => { output += s; } }), 1);
++    assert.ok(requestId);
++    assert.equal(JSON.parse(output).error.requestId, requestId);
++  });
++}
++
++test('a stream failure after successful headers is a traced network error', async () => {
++  const client = new HttpClient({
++    baseUrl: 'http://localhost',
++    fetch: async () => new Response(new ReadableStream({
++      start(controller) { controller.error(new Error('connection lost')); },
++    })),
++  });
++  await assert.rejects(client.request('GET', '/accounts', { headers: { 'x-request-id': 'partial' } }),
++    { name: 'ClientError', status: 0, code: 'network_error', requestId: 'partial' });
++});
+diff --git a/test/integration/trace-deliveries.test.ts b/test/integration/trace-deliveries.test.ts
+new file mode 100644
+index 0000000..9e537a7
+--- /dev/null
++++ b/test/integration/trace-deliveries.test.ts
+@@ -0,0 +1,31 @@
++import assert from 'node:assert/strict';
++import { test } from 'node:test';
++import { signPayload, type WebhookRequest } from '../../src/modules/webhooks/service.js';
++import { createTestApp, createWebhook, sampleAccount } from '../helpers.js';
++
++test('failed event delivery and ping sign their original trace and identify the delivery', async t => {
++  const ctx = await createTestApp();
++  t.after(() => ctx.close());
++  const { app, headers } = ctx;
++  const hook = await createWebhook(ctx, { events: ['account.created'] });
++  const sent: WebhookRequest[] = [];
++  app.services.webhooks.setTransport(async request => {
++    sent.push(request);
++    return { status: sent.length === 1 ? 503 : 200 };
++  });
++  const created = await app.inject({ method: 'POST', url: '/accounts', headers, payload: sampleAccount() });
++  await app.inject({ method: 'POST', url: '/webhooks/dispatch', headers });
++  const ping = await app.inject({ method: 'POST', url: `/webhooks/${hook.id}/ping`, headers });
++  const list = await app.inject({ url: `/webhooks/${hook.id}/deliveries`, headers });
++  assert.equal(sent.length, 2);
++  for (const [index, request] of sent.entries()) {
++    const id = (index ? ping : created).headers['x-request-id'];
++    assert.equal(request.headers['x-request-id'], id);
++    assert.equal(JSON.parse(request.body).requestId, id);
++    assert.equal(request.headers['x-ledger-signature'], signPayload(hook.secret, request.headers['x-ledger-timestamp']!, request.body));
++    const row = list.json().data.find((item: { id: string }) => item.id === request.headers['x-ledger-delivery']);
++    assert.equal(row.requestId, id);
++    assert.equal(row.status, index ? 'delivered' : 'failed');
++    if (index) assert.deepEqual(ping.json(), row);
++  }
++});
+diff --git a/test/integration/trace-rows.test.ts b/test/integration/trace-rows.test.ts
+new file mode 100644
+index 0000000..8ee78a8
+--- /dev/null
++++ b/test/integration/trace-rows.test.ts
+@@ -0,0 +1,31 @@
++import assert from 'node:assert/strict';
++import { test } from 'node:test';
++import { JobQueue } from '../../src/jobs/queue.js';
++import { registerJobHandlers } from '../../src/modules/index.js';
++import { silentLogger } from '../../src/shared/logger.js';
++import { createRecurringRule, createTestApp } from '../helpers.js';
++
++test('request and job ids select their own audit and outbox rows and survive republish', async t => {
++  const ctx = await createTestApp();
++  t.after(() => ctx.close());
++  const { app, headers, db, clock } = ctx;
++  const rule = await createRecurringRule(ctx, { nextRunOn: '2024-06-15' });
++  const queue = new JobQueue({ clock });
++  const { repos, services, audit, events, idempotency } = app;
++  registerJobHandlers(queue, { db, clock, logger: silentLogger, repos, services, audit, events, idempotency });
++  const { job } = await queue.enqueue('recurring.materialize', {});
++  await queue.drain();
++  const run = await app.inject({ method: 'POST', url: '/recurring-rules/run-due?asOf=2024-06-16', headers });
++  for (const requestId of [job.id, run.headers['x-request-id']]) {
++    for (const path of ['/events', '/audit']) {
++      const result = await app.inject({ url: `${path}?requestId=${requestId}`, headers });
++      assert.equal(result.statusCode, 200);
++      assert.equal(result.json().pagination.total, 1);
++      assert.equal(result.json().data[0].requestId, requestId);
++    }
++  }
++  const [event] = (await app.inject({ url: `/events/for/recurring-rule/${rule.id}`, headers })).json().data;
++  assert.ok(event.requestId);
++  const replay = await app.inject({ method: 'POST', url: `/events/${event.id}/republish`, headers });
++  assert.equal(replay.json().requestId, event.requestId);
++});
