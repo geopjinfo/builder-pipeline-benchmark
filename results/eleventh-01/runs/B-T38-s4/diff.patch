@@ -1,0 +1,1716 @@
+diff --git a/README.md b/README.md
+index 472eb39..a38a0ea 100644
+--- a/README.md
++++ b/README.md
+@@ -73,6 +73,32 @@ Extra routes worth knowing:
+ | `POST` | `/recurring-rules/:id/run`, `/recurring-rules/run-due` | Materialize entries now |
+ | `POST` | `/webhooks/dispatch`, `/webhooks/:id/ping` | Deliver pending events; send a test event |
+ | `GET` | `/webhooks/:id/deliveries` | Delivery log of one webhook |
++| `POST`, `DELETE` | `/tags/:id/entries/:entryId` | Attach or detach a tag; `GET /tags/:id/entries` lists the entry ids |
++| `GET` | `/attachments/by-entity/:entityType/:entityId` | The attachments of one entity |
++
++All of them are in `GET /openapi.json`, and each has a method on the typed client and a verb on the CLI, named after
++the last segment of the path:
++
++| Resource | Client method (CLI verb) |
++|---|---|
++| `accounts` | `balance(id)`, `transfers(id, page)` |
++| `tags` | `attach(tagId, entryId)`, `detach(tagId, entryId)`, `entries(tagId)` |
++| `budgets` | `usage(id, { asOf })` |
++| `invoices` | `balance(id)`, `overdue({ asOf })` |
++| `payments` | `settle(id)` |
++| `statements` | `lines(id)`, `csv(id)`, `refresh(id)` |
++| `exchangeRates` (`exchange-rates`) | `convert({ from, to, amountCents, asOf })` |
++| `reconciliations` | `refresh(id)` |
++| `recurringRules` (`recurring-rules`) | `run(id, { asOf })`, `runDue({ asOf })` (`run-due`) |
++| `webhooks` | `dispatch({ limit })`, `ping(id)`, `deliveries(id, page)` |
++| `attachments` | `byEntity(entityType, entityId, page)` (`by-entity`) |
++
++Ids come first, in path order. On the client, query parameters are one options object and page parameters are
++`{ limit, offset }`. On the CLI, ids are positional arguments and query parameters are flags named after the
++parameter (`--asOf`, `--limit`, `--offset`, `--from`, `--to`, `--amountCents`); a missing id or an unknown flag exits
++with code 2 before any request is sent. The three routes that answer `{ data }` without pagination (`statements.lines`,
++`invoices.overdue`, `tags.entries`) return the array inside `data`, `statements.csv` returns the CSV text (the CLI
++prints it unchanged), and `tags.detach` resolves with no value (the CLI prints `{ "ok": true }`).
+ | `GET` | `/tags/:id/entries`, `POST`/`DELETE /tags/:id/entries/:entryId` | Tag an entry |
+ | `GET` | `/attachments/by-entity/:entityType/:entityId` | Attachments of one entity |
+ | `GET` | `/audit`, `/audit/:entityType/:entityId` | Who changed what |
+diff --git a/docs/ARCHITECTURE.md b/docs/ARCHITECTURE.md
+index f871e16..2a3a8dc 100644
+--- a/docs/ARCHITECTURE.md
++++ b/docs/ARCHITECTURE.md
+@@ -76,5 +76,5 @@ load tests in `test/load/` start workers against one file.
+ 
+ `npm test` runs every `test/**/*.test.ts` with `node:test` through `tsx`. `createTestApp()` gives an in-memory
+ database, a manual clock fixed at 2024-06-15T12:00:00Z and an admin key; `ctx.as(role)` gives a key with another
+-role. Module tests use HTTP (`app.inject`) only. The OpenAPI test compares the route table with the document; the
++role. Module tests use HTTP (`app.inject`) only. The OpenAPI test compares the route table with the document, with no exceptions; the
+ permissions test lists routes without a permission entry.
+diff --git a/docs/CONVENTIONS.md b/docs/CONVENTIONS.md
+index 2f4bab0..663ad75 100644
+--- a/docs/CONVENTIONS.md
++++ b/docs/CONVENTIONS.md
+@@ -78,7 +78,12 @@ A missing or unknown key is 401 before any permission check. The 401 body never
+ ## 7. Documentation
+ 
+ - `GET /openapi.json` is built from the modules' `openapi.ts` fragments. Every route in the route table must appear
+-  in the document with the same method, path and `x-permission`; `test/api/openapi.test.ts` compares the two.
++  in the document with the same method, path and `x-permission`, and the document describes no route the server does
++  not register; `test/api/openapi.test.ts` compares the two and keeps no list of exceptions. A route without a
++  permission entry is documented without `x-permission`.
++- Every route also has a method on the typed client (`src/client/<key>.ts`) and a verb on the CLI
++  (`src/cli/commands/<key>.ts`), named after the last segment of the path (`run-due` on the CLI, `runDue` on the
++  client). Ids come first in path order; query parameters are an options object on the client and flags on the CLI.
+ - Each `README.md` route table, this document and the two catalogues are the public contract. Code wins when they
+   disagree, and the document is then fixed in the same change.
+ 
+diff --git a/src/api/openapi/common.ts b/src/api/openapi/common.ts
+index 6bb64d9..01fd10d 100644
+--- a/src/api/openapi/common.ts
++++ b/src/api/openapi/common.ts
+@@ -64,3 +64,14 @@ export function commonResponses(): Record<string, OpenApiResponse> {
+ export function operation(partial: Omit<OpenApiOperation, 'responses'> & { responses: Record<string, OpenApiResponse> }): OpenApiOperation {
+   return { ...partial, responses: { ...commonResponses(), ...partial.responses } };
+ }
++
++export const asOfParameter: OpenApiParameter = { name: 'asOf', in: 'query', schema: { type: 'string', format: 'date' } };
++
++export function pathParameter(name: string, schema: JsonSchema = { type: 'string', format: 'uuid' }): OpenApiParameter {
++  return { name, in: 'path', required: true, schema };
++}
++
++/** A `{ data: [...] }` body without pagination. */
++export function dataOf(name: string): JsonSchema {
++  return { type: 'object', required: ['data'], properties: { data: { type: 'array', items: ref(name) } } };
++}
+diff --git a/src/cli/command.ts b/src/cli/command.ts
+index 4b376c3..17fd82e 100644
+--- a/src/cli/command.ts
++++ b/src/cli/command.ts
+@@ -17,3 +17,21 @@ export function requireId(args: string[]): string {
+   }
+   return id;
+ }
++
++/** The positional arguments, in order; a missing one is a usage error naming it. */
++export function requireArgs(args: string[], ...names: string[]): string[] {
++  return names.map((name, index) => {
++    const value = args[index];
++    if (!value) {
++      throw new UsageError(`Missing <${name}> argument`);
++    }
++    return value;
++  });
++}
++
++export const pageFlags: FlagSpec[] = [
++  { name: 'limit', kind: 'integer' },
++  { name: 'offset', kind: 'integer' },
++];
++
++export const asOfFlags: FlagSpec[] = [{ name: 'asOf', kind: 'string', description: 'YYYY-MM-DD' }];
+diff --git a/src/cli/commands/accounts.ts b/src/cli/commands/accounts.ts
+index ba327b9..86899b5 100644
+--- a/src/cli/commands/accounts.ts
++++ b/src/cli/commands/accounts.ts
+@@ -1,7 +1,8 @@
+ import type { CreateAccountInput, UpdateAccountInput } from '../../modules/accounts/index.js';
+ import type { ListAccountsParams } from '../../client/accounts.js';
++import type { PageParams } from '../../client/http.js';
+ import { coerceFlags, type FlagSpec } from '../args.js';
+-import { requireId, type CliCommand } from '../command.js';
++import { pageFlags, requireArgs, requireId, type CliCommand } from '../command.js';
+ 
+ const createFlags: FlagSpec[] = [
+   { name: 'name', kind: 'string', required: true },
+@@ -39,6 +40,14 @@ export const accountsCommand: CliCommand = {
+       await client.accounts.delete(id);
+       return { deleted: id };
+     },
+-
++    balance: (client, args, flags) => {
++      const [id] = requireArgs(args, 'id');
++      coerceFlags(flags, []);
++      return client.accounts.balance(id!);
++    },
++    transfers: (client, args, flags) => {
++      const [id] = requireArgs(args, 'id');
++      return client.accounts.transfers(id!, coerceFlags(flags, pageFlags) as PageParams);
++    },
+   },
+ };
+diff --git a/src/cli/commands/attachments.ts b/src/cli/commands/attachments.ts
+index c136df3..f1e7b2f 100644
+--- a/src/cli/commands/attachments.ts
++++ b/src/cli/commands/attachments.ts
+@@ -1,7 +1,9 @@
+ import type { CreateAttachmentInput, UpdateAttachmentInput } from '../../modules/attachments/index.js';
+ import type { ListAttachmentsParams } from '../../client/attachments.js';
++import type { PageParams } from '../../client/http.js';
++import type { Attachment } from '../../modules/attachments/index.js';
+ import { coerceFlags, type FlagSpec } from '../args.js';
+-import { requireId, type CliCommand } from '../command.js';
++import { pageFlags, requireArgs, requireId, type CliCommand } from '../command.js';
+ 
+ const createFlags: FlagSpec[] = [
+   { name: 'entityType', kind: 'string', required: true, description: 'one of entry, invoice, payment, counterparty' },
+@@ -38,6 +40,9 @@ export const attachmentsCommand: CliCommand = {
+       await client.attachments.delete(id);
+       return { deleted: id };
+     },
+-
++    'by-entity': (client, args, flags) => {
++      const [entityType, entityId] = requireArgs(args, 'entityType', 'entityId');
++      return client.attachments.byEntity(entityType as Attachment['entityType'], entityId!, coerceFlags(flags, pageFlags) as PageParams);
++    },
+   },
+ };
+diff --git a/src/cli/commands/budgets.ts b/src/cli/commands/budgets.ts
+index 741f5e2..6b6c4d8 100644
+--- a/src/cli/commands/budgets.ts
++++ b/src/cli/commands/budgets.ts
+@@ -1,7 +1,8 @@
+ import type { CreateBudgetInput, UpdateBudgetInput } from '../../modules/budgets/index.js';
+ import type { ListBudgetsParams } from '../../client/budgets.js';
++import type { AsOfParams } from '../../client/http.js';
+ import { coerceFlags, type FlagSpec } from '../args.js';
+-import { requireId, type CliCommand } from '../command.js';
++import { asOfFlags, requireArgs, requireId, type CliCommand } from '../command.js';
+ 
+ const createFlags: FlagSpec[] = [
+   { name: 'categoryId', kind: 'string', required: true },
+@@ -46,6 +47,9 @@ export const budgetsCommand: CliCommand = {
+       await client.budgets.delete(id);
+       return { deleted: id };
+     },
+-
++    usage: (client, args, flags) => {
++      const [id] = requireArgs(args, 'id');
++      return client.budgets.usage(id!, coerceFlags(flags, asOfFlags) as AsOfParams);
++    },
+   },
+ };
+diff --git a/src/cli/commands/exchange-rates.ts b/src/cli/commands/exchange-rates.ts
+index 8f5a305..94c989b 100644
+--- a/src/cli/commands/exchange-rates.ts
++++ b/src/cli/commands/exchange-rates.ts
+@@ -1,5 +1,6 @@
+ import type { CreateExchangeRateInput, UpdateExchangeRateInput } from '../../modules/exchange-rates/index.js';
+ import type { ListExchangeRatesParams } from '../../client/exchange-rates.js';
++import type { ConvertParams } from '../../client/exchange-rates.js';
+ import { coerceFlags, type FlagSpec } from '../args.js';
+ import { requireId, type CliCommand } from '../command.js';
+ 
+@@ -23,6 +24,13 @@ const listFlags: FlagSpec[] = [
+   { name: 'offset', kind: 'integer' },
+ ];
+ 
++const convertFlags: FlagSpec[] = [
++  { name: 'from', kind: 'string', required: true },
++  { name: 'to', kind: 'string', required: true },
++  { name: 'amountCents', kind: 'integer', required: true },
++  { name: 'asOf', kind: 'string', description: 'YYYY-MM-DD' },
++];
++
+ export const exchangeRatesCommand: CliCommand = {
+   resource: 'exchange-rates',
+   description: "Exchange rates are one quote per currency pair per day, stored as micro-units (rateMicros = rate x 1,000,000).",
+@@ -38,6 +46,6 @@ export const exchangeRatesCommand: CliCommand = {
+       await client.exchangeRates.delete(id);
+       return { deleted: id };
+     },
+-
++    convert: (client, _args, flags) => client.exchangeRates.convert(coerceFlags(flags, convertFlags) as ConvertParams),
+   },
+ };
+diff --git a/src/cli/commands/invoices.ts b/src/cli/commands/invoices.ts
+index a35889b..b68ba34 100644
+--- a/src/cli/commands/invoices.ts
++++ b/src/cli/commands/invoices.ts
+@@ -1,7 +1,8 @@
+ import type { CreateInvoiceInput, UpdateInvoiceInput } from '../../modules/invoices/index.js';
+ import type { ListInvoicesParams } from '../../client/invoices.js';
++import type { AsOfParams } from '../../client/http.js';
+ import { coerceFlags, type FlagSpec } from '../args.js';
+-import { requireId, type CliCommand } from '../command.js';
++import { asOfFlags, requireArgs, requireId, type CliCommand } from '../command.js';
+ 
+ const createFlags: FlagSpec[] = [
+   { name: 'counterpartyId', kind: 'string', required: true },
+@@ -46,5 +47,11 @@ export const invoicesCommand: CliCommand = {
+     issue: (client, args) => client.invoices.issue(requireId(args)),
+     pay: (client, args) => client.invoices.pay(requireId(args)),
+     void: (client, args) => client.invoices.void(requireId(args)),
++    balance: (client, args, flags) => {
++      const [id] = requireArgs(args, 'id');
++      coerceFlags(flags, []);
++      return client.invoices.balance(id!);
++    },
++    overdue: (client, _args, flags) => client.invoices.overdue(coerceFlags(flags, asOfFlags) as AsOfParams),
+   },
+ };
+diff --git a/src/cli/commands/payments.ts b/src/cli/commands/payments.ts
+index 57b582c..c65e486 100644
+--- a/src/cli/commands/payments.ts
++++ b/src/cli/commands/payments.ts
+@@ -1,7 +1,7 @@
+ import type { CreatePaymentInput, UpdatePaymentInput } from '../../modules/payments/index.js';
+ import type { ListPaymentsParams } from '../../client/payments.js';
+ import { coerceFlags, type FlagSpec } from '../args.js';
+-import { requireId, type CliCommand } from '../command.js';
++import { requireArgs, requireId, type CliCommand } from '../command.js';
+ 
+ const createFlags: FlagSpec[] = [
+   { name: 'invoiceId', kind: 'string', required: true },
+@@ -43,5 +43,10 @@ export const paymentsCommand: CliCommand = {
+       return { deleted: id };
+     },
+     fail: (client, args) => client.payments.fail(requireId(args)),
++    settle: (client, args, flags) => {
++      const [id] = requireArgs(args, 'id');
++      coerceFlags(flags, []);
++      return client.payments.settle(id!);
++    },
+   },
+ };
+diff --git a/src/cli/commands/reconciliations.ts b/src/cli/commands/reconciliations.ts
+index 5576505..341be63 100644
+--- a/src/cli/commands/reconciliations.ts
++++ b/src/cli/commands/reconciliations.ts
+@@ -1,7 +1,7 @@
+ import type { CreateReconciliationInput, UpdateReconciliationInput } from '../../modules/reconciliations/index.js';
+ import type { ListReconciliationsParams } from '../../client/reconciliations.js';
+ import { coerceFlags, type FlagSpec } from '../args.js';
+-import { requireId, type CliCommand } from '../command.js';
++import { requireArgs, requireId, type CliCommand } from '../command.js';
+ 
+ const createFlags: FlagSpec[] = [
+   { name: 'accountId', kind: 'string', required: true },
+@@ -39,5 +39,10 @@ export const reconciliationsCommand: CliCommand = {
+       return { deleted: id };
+     },
+     complete: (client, args) => client.reconciliations.complete(requireId(args)),
++    refresh: (client, args, flags) => {
++      const [id] = requireArgs(args, 'id');
++      coerceFlags(flags, []);
++      return client.reconciliations.refresh(id!);
++    },
+   },
+ };
+diff --git a/src/cli/commands/recurring-rules.ts b/src/cli/commands/recurring-rules.ts
+index 5cf816a..c225275 100644
+--- a/src/cli/commands/recurring-rules.ts
++++ b/src/cli/commands/recurring-rules.ts
+@@ -1,7 +1,8 @@
+ import type { CreateRecurringRuleInput, UpdateRecurringRuleInput } from '../../modules/recurring-rules/index.js';
+ import type { ListRecurringRulesParams } from '../../client/recurring-rules.js';
++import type { AsOfParams } from '../../client/http.js';
+ import { coerceFlags, type FlagSpec } from '../args.js';
+-import { requireId, type CliCommand } from '../command.js';
++import { asOfFlags, requireArgs, requireId, type CliCommand } from '../command.js';
+ 
+ const createFlags: FlagSpec[] = [
+   { name: 'accountId', kind: 'string', required: true },
+@@ -48,6 +49,10 @@ export const recurringRulesCommand: CliCommand = {
+       await client.recurringRules.delete(id);
+       return { deleted: id };
+     },
+-
++    run: (client, args, flags) => {
++      const [id] = requireArgs(args, 'id');
++      return client.recurringRules.run(id!, coerceFlags(flags, asOfFlags) as AsOfParams);
++    },
++    'run-due': (client, _args, flags) => client.recurringRules.runDue(coerceFlags(flags, asOfFlags) as AsOfParams),
+   },
+ };
+diff --git a/src/cli/commands/statements.ts b/src/cli/commands/statements.ts
+index b585249..54c54cb 100644
+--- a/src/cli/commands/statements.ts
++++ b/src/cli/commands/statements.ts
+@@ -1,7 +1,7 @@
+ import type { CreateStatementInput, UpdateStatementInput } from '../../modules/statements/index.js';
+ import type { ListStatementsParams } from '../../client/statements.js';
+ import { coerceFlags, type FlagSpec } from '../args.js';
+-import { requireId, type CliCommand } from '../command.js';
++import { requireArgs, requireId, type CliCommand } from '../command.js';
+ 
+ const createFlags: FlagSpec[] = [
+   { name: 'accountId', kind: 'string', required: true },
+@@ -37,5 +37,20 @@ export const statementsCommand: CliCommand = {
+       return { deleted: id };
+     },
+     close: (client, args) => client.statements.close(requireId(args)),
++    lines: (client, args, flags) => {
++      const [id] = requireArgs(args, 'id');
++      coerceFlags(flags, []);
++      return client.statements.lines(id!);
++    },
++    csv: (client, args, flags) => {
++      const [id] = requireArgs(args, 'id');
++      coerceFlags(flags, []);
++      return client.statements.csv(id!);
++    },
++    refresh: (client, args, flags) => {
++      const [id] = requireArgs(args, 'id');
++      coerceFlags(flags, []);
++      return client.statements.refresh(id!);
++    },
+   },
+ };
+diff --git a/src/cli/commands/tags.ts b/src/cli/commands/tags.ts
+index 661c7dd..ead86e9 100644
+--- a/src/cli/commands/tags.ts
++++ b/src/cli/commands/tags.ts
+@@ -1,7 +1,7 @@
+ import type { CreateTagInput, UpdateTagInput } from '../../modules/tags/index.js';
+ import type { ListTagsParams } from '../../client/tags.js';
+ import { coerceFlags, type FlagSpec } from '../args.js';
+-import { requireId, type CliCommand } from '../command.js';
++import { requireArgs, requireId, type CliCommand } from '../command.js';
+ 
+ const createFlags: FlagSpec[] = [
+   { name: 'name', kind: 'string', required: true },
+@@ -33,6 +33,20 @@ export const tagsCommand: CliCommand = {
+       await client.tags.delete(id);
+       return { deleted: id };
+     },
+-
++    attach: (client, args, flags) => {
++      const [tagId, entryId] = requireArgs(args, 'tagId', 'entryId');
++      coerceFlags(flags, []);
++      return client.tags.attach(tagId!, entryId!);
++    },
++    detach: async (client, args, flags) => {
++      const [tagId, entryId] = requireArgs(args, 'tagId', 'entryId');
++      coerceFlags(flags, []);
++      await client.tags.detach(tagId!, entryId!);
++    },
++    entries: (client, args, flags) => {
++      const [tagId] = requireArgs(args, 'tagId');
++      coerceFlags(flags, []);
++      return client.tags.entries(tagId!);
++    },
+   },
+ };
+diff --git a/src/cli/commands/webhooks.ts b/src/cli/commands/webhooks.ts
+index 0d4e90c..3501f9c 100644
+--- a/src/cli/commands/webhooks.ts
++++ b/src/cli/commands/webhooks.ts
+@@ -1,7 +1,9 @@
+ import type { CreateWebhookInput, UpdateWebhookInput } from '../../modules/webhooks/index.js';
+ import type { ListWebhooksParams } from '../../client/webhooks.js';
++import type { PageParams } from '../../client/http.js';
++import type { DispatchParams } from '../../client/webhooks.js';
+ import { coerceFlags, type FlagSpec } from '../args.js';
+-import { requireId, type CliCommand } from '../command.js';
++import { pageFlags, requireArgs, requireId, type CliCommand } from '../command.js';
+ 
+ const createFlags: FlagSpec[] = [
+   { name: 'url', kind: 'string', required: true },
+@@ -38,6 +40,15 @@ export const webhooksCommand: CliCommand = {
+       await client.webhooks.delete(id);
+       return { deleted: id };
+     },
+-
++    dispatch: (client, _args, flags) => client.webhooks.dispatch(coerceFlags(flags, [{ name: 'limit', kind: 'integer' }]) as DispatchParams),
++    ping: (client, args, flags) => {
++      const [id] = requireArgs(args, 'id');
++      coerceFlags(flags, []);
++      return client.webhooks.ping(id!);
++    },
++    deliveries: (client, args, flags) => {
++      const [id] = requireArgs(args, 'id');
++      return client.webhooks.deliveries(id!, coerceFlags(flags, pageFlags) as PageParams);
++    },
+   },
+ };
+diff --git a/src/cli/main.ts b/src/cli/main.ts
+index e0c1cbc..d264a27 100644
+--- a/src/cli/main.ts
++++ b/src/cli/main.ts
+@@ -15,7 +15,7 @@ export function usage(): string {
+   for (const command of commands) {
+     lines.push(`  ${command.resource.padEnd(18)} ${Object.keys(command.verbs).join(', ')}`);
+   }
+-  lines.push('', 'Every verb prints JSON. `list` takes --limit and --offset plus the resource filters; `get` and `delete` take the id as a positional argument.');
++  lines.push('', 'Every verb prints JSON, except `statements csv`, which prints the CSV text. `list` takes --limit and --offset plus the resource filters; `get` and `delete` take the id as a positional argument.');
+   return lines.join('\n');
+ }
+ 
+@@ -48,7 +48,7 @@ export async function runLedgerCli(argv: string[], io: CliIo): Promise<number> {
+   const client = new LedgerClient(clientOptions);
+   try {
+     const result = await command.verbs[parsed.verb]!(client, parsed.positional, parsed.flags);
+-    io.stdout(JSON.stringify(result ?? { ok: true }, null, 2) + '\n');
++    io.stdout(typeof result === 'string' ? result : JSON.stringify(result ?? { ok: true }, null, 2) + '\n');
+     return 0;
+   } catch (error) {
+     if (error instanceof UsageError) {
+diff --git a/src/client/accounts.ts b/src/client/accounts.ts
+index 8fd9e25..b51d1f5 100644
+--- a/src/client/accounts.ts
++++ b/src/client/accounts.ts
+@@ -1,6 +1,8 @@
+ import type { ListResponse } from '../core/schemas.js';
+ import type { Account, CreateAccountInput, UpdateAccountInput, ListAccountsQuery } from '../modules/accounts/index.js';
+ import type { HttpClient } from './http.js';
++import type { PageParams } from './http.js';
++import type { Transfer } from '../modules/transfers/index.js';
+ 
+ export type ListAccountsParams = Partial<ListAccountsQuery>;
+ 
+@@ -9,6 +11,14 @@ export interface CreateAccountOptions {
+   idempotencyKey?: string;
+ }
+ 
++export interface AccountBalance {
++  accountId: string;
++  currency: string;
++  balanceCents: number;
++  entryCount: number;
++  asOf: string;
++}
++
+ /** Typed access to the accounts routes. */
+ export class AccountsClient {
+   constructor(private readonly http: HttpClient) {}
+@@ -41,4 +51,13 @@ export class AccountsClient {
+     return this.http.delete(`/accounts/${encodeURIComponent(id)}`);
+   }
+ 
++  /** GET /accounts/:id/balance */
++  balance(id: string): Promise<AccountBalance> {
++    return this.http.get<AccountBalance>(`/accounts/${encodeURIComponent(id)}/balance`);
++  }
++
++  /** GET /accounts/:id/transfers */
++  transfers(id: string, page: PageParams = {}): Promise<ListResponse<Transfer>> {
++    return this.http.get<ListResponse<Transfer>>(`/accounts/${encodeURIComponent(id)}/transfers`, page);
++  }
+ }
+diff --git a/src/client/attachments.ts b/src/client/attachments.ts
+index 509e126..76d63be 100644
+--- a/src/client/attachments.ts
++++ b/src/client/attachments.ts
+@@ -1,6 +1,7 @@
+ import type { ListResponse } from '../core/schemas.js';
+ import type { Attachment, CreateAttachmentInput, UpdateAttachmentInput, ListAttachmentsQuery } from '../modules/attachments/index.js';
+ import type { HttpClient } from './http.js';
++import type { PageParams } from './http.js';
+ 
+ export type ListAttachmentsParams = Partial<ListAttachmentsQuery>;
+ 
+@@ -41,4 +42,8 @@ export class AttachmentsClient {
+     return this.http.delete(`/attachments/${encodeURIComponent(id)}`);
+   }
+ 
++  /** GET /attachments/by-entity/:entityType/:entityId */
++  byEntity(entityType: Attachment['entityType'], entityId: string, page: PageParams = {}): Promise<ListResponse<Attachment>> {
++    return this.http.get<ListResponse<Attachment>>(`/attachments/by-entity/${encodeURIComponent(entityType)}/${encodeURIComponent(entityId)}`, page);
++  }
+ }
+diff --git a/src/client/budgets.ts b/src/client/budgets.ts
+index 1018042..8df9445 100644
+--- a/src/client/budgets.ts
++++ b/src/client/budgets.ts
+@@ -1,6 +1,8 @@
+ import type { ListResponse } from '../core/schemas.js';
+ import type { Budget, CreateBudgetInput, UpdateBudgetInput, ListBudgetsQuery } from '../modules/budgets/index.js';
+ import type { HttpClient } from './http.js';
++import type { AsOfParams } from './http.js';
++import type { BudgetUsage } from '../modules/budgets/service.js';
+ 
+ export type ListBudgetsParams = Partial<ListBudgetsQuery>;
+ 
+@@ -41,4 +43,8 @@ export class BudgetsClient {
+     return this.http.delete(`/budgets/${encodeURIComponent(id)}`);
+   }
+ 
++  /** GET /budgets/:id/usage */
++  usage(id: string, params: AsOfParams = {}): Promise<BudgetUsage> {
++    return this.http.get<BudgetUsage>(`/budgets/${encodeURIComponent(id)}/usage`, params);
++  }
+ }
+diff --git a/src/client/exchange-rates.ts b/src/client/exchange-rates.ts
+index 94f8156..7cd95a5 100644
+--- a/src/client/exchange-rates.ts
++++ b/src/client/exchange-rates.ts
+@@ -1,6 +1,7 @@
+ import type { ListResponse } from '../core/schemas.js';
+ import type { ExchangeRate, CreateExchangeRateInput, UpdateExchangeRateInput, ListExchangeRatesQuery } from '../modules/exchange-rates/index.js';
+ import type { HttpClient } from './http.js';
++import type { Conversion } from '../modules/exchange-rates/service.js';
+ 
+ export type ListExchangeRatesParams = Partial<ListExchangeRatesQuery>;
+ 
+@@ -9,6 +10,13 @@ export interface CreateExchangeRateOptions {
+   idempotencyKey?: string;
+ }
+ 
++export type ConvertParams = {
++  from: string;
++  to: string;
++  amountCents: number;
++  asOf?: string;
++};
++
+ /** Typed access to the exchange-rates routes. */
+ export class ExchangeRatesClient {
+   constructor(private readonly http: HttpClient) {}
+@@ -41,4 +49,8 @@ export class ExchangeRatesClient {
+     return this.http.delete(`/exchange-rates/${encodeURIComponent(id)}`);
+   }
+ 
++  /** GET /exchange-rates/convert */
++  convert(params: ConvertParams): Promise<Conversion> {
++    return this.http.get<Conversion>('/exchange-rates/convert', params);
++  }
+ }
+diff --git a/src/client/http.ts b/src/client/http.ts
+index 6b293c3..6086173 100644
+--- a/src/client/http.ts
++++ b/src/client/http.ts
+@@ -103,3 +103,12 @@ export class HttpClient {
+     await this.request<unknown>('DELETE', path);
+   }
+ }
++
++export type PageParams = {
++  limit?: number;
++  offset?: number;
++};
++
++export type AsOfParams = {
++  asOf?: string;
++};
+diff --git a/src/client/index.ts b/src/client/index.ts
+index 3e01ad5..68264b3 100644
+--- a/src/client/index.ts
++++ b/src/client/index.ts
+@@ -18,7 +18,7 @@ import { AttachmentsClient } from './attachments.js';
+ import { NotesClient } from './notes.js';
+ 
+ export { HttpClient, ClientError } from './http.js';
+-export type { HttpClientOptions, RequestOptions, ClientResponse } from './http.js';
++export type { HttpClientOptions, RequestOptions, ClientResponse, PageParams, AsOfParams } from './http.js';
+ export { AccountsClient } from './accounts.js';
+ export { EntriesClient } from './entries.js';
+ export { ApiKeysClient } from './api-keys.js';
+diff --git a/src/client/invoices.ts b/src/client/invoices.ts
+index 3e621c0..17d9465 100644
+--- a/src/client/invoices.ts
++++ b/src/client/invoices.ts
+@@ -1,6 +1,8 @@
+ import type { ListResponse } from '../core/schemas.js';
+ import type { Invoice, CreateInvoiceInput, UpdateInvoiceInput, ListInvoicesQuery } from '../modules/invoices/index.js';
+ import type { HttpClient } from './http.js';
++import type { AsOfParams } from './http.js';
++import type { InvoiceBalance } from '../modules/invoices/service.js';
+ 
+ export type ListInvoicesParams = Partial<ListInvoicesQuery>;
+ 
+@@ -56,4 +58,13 @@ export class InvoicesClient {
+     return this.http.post<Invoice>(`/invoices/${encodeURIComponent(id)}/void`);
+   }
+ 
++  /** GET /invoices/:id/balance */
++  balance(id: string): Promise<InvoiceBalance> {
++    return this.http.get<InvoiceBalance>(`/invoices/${encodeURIComponent(id)}/balance`);
++  }
++
++  /** GET /invoices/overdue; the route answers `{ data }`, this returns the invoices inside it. */
++  overdue(params: AsOfParams = {}): Promise<Invoice[]> {
++    return this.http.get<{ data: Invoice[] }>('/invoices/overdue', params).then((r) => r.data);
++  }
+ }
+diff --git a/src/client/payments.ts b/src/client/payments.ts
+index 304d86f..39e90a4 100644
+--- a/src/client/payments.ts
++++ b/src/client/payments.ts
+@@ -46,4 +46,8 @@ export class PaymentsClient {
+     return this.http.post<Payment>(`/payments/${encodeURIComponent(id)}/fail`);
+   }
+ 
++  /** POST /payments/:id/settle */
++  settle(id: string): Promise<Payment> {
++    return this.http.post<Payment>(`/payments/${encodeURIComponent(id)}/settle`);
++  }
+ }
+diff --git a/src/client/reconciliations.ts b/src/client/reconciliations.ts
+index 902893f..702088a 100644
+--- a/src/client/reconciliations.ts
++++ b/src/client/reconciliations.ts
+@@ -46,4 +46,8 @@ export class ReconciliationsClient {
+     return this.http.post<Reconciliation>(`/reconciliations/${encodeURIComponent(id)}/complete`);
+   }
+ 
++  /** POST /reconciliations/:id/refresh */
++  refresh(id: string): Promise<Reconciliation> {
++    return this.http.post<Reconciliation>(`/reconciliations/${encodeURIComponent(id)}/refresh`);
++  }
+ }
+diff --git a/src/client/recurring-rules.ts b/src/client/recurring-rules.ts
+index 3dfacde..cfb1836 100644
+--- a/src/client/recurring-rules.ts
++++ b/src/client/recurring-rules.ts
+@@ -1,6 +1,8 @@
+ import type { ListResponse } from '../core/schemas.js';
+ import type { RecurringRule, CreateRecurringRuleInput, UpdateRecurringRuleInput, ListRecurringRulesQuery } from '../modules/recurring-rules/index.js';
+ import type { HttpClient } from './http.js';
++import type { AsOfParams } from './http.js';
++import type { MaterializeResult, RunDueResult } from '../modules/recurring-rules/service.js';
+ 
+ export type ListRecurringRulesParams = Partial<ListRecurringRulesQuery>;
+ 
+@@ -41,4 +43,13 @@ export class RecurringRulesClient {
+     return this.http.delete(`/recurring-rules/${encodeURIComponent(id)}`);
+   }
+ 
++  /** POST /recurring-rules/:id/run */
++  run(id: string, params: AsOfParams = {}): Promise<MaterializeResult> {
++    return this.http.request<MaterializeResult>('POST', `/recurring-rules/${encodeURIComponent(id)}/run`, { query: params }).then((r) => r.body);
++  }
++
++  /** POST /recurring-rules/run-due */
++  runDue(params: AsOfParams = {}): Promise<RunDueResult> {
++    return this.http.request<RunDueResult>('POST', '/recurring-rules/run-due', { query: params }).then((r) => r.body);
++  }
+ }
+diff --git a/src/client/statements.ts b/src/client/statements.ts
+index fb04e6b..cbfddc5 100644
+--- a/src/client/statements.ts
++++ b/src/client/statements.ts
+@@ -1,6 +1,7 @@
+ import type { ListResponse } from '../core/schemas.js';
+ import type { Statement, CreateStatementInput, UpdateStatementInput, ListStatementsQuery } from '../modules/statements/index.js';
+ import type { HttpClient } from './http.js';
++import type { StatementLine } from '../modules/statements/repository.js';
+ 
+ export type ListStatementsParams = Partial<ListStatementsQuery>;
+ 
+@@ -46,4 +47,18 @@ export class StatementsClient {
+     return this.http.post<Statement>(`/statements/${encodeURIComponent(id)}/close`);
+   }
+ 
++  /** GET /statements/:id/lines; the route answers `{ data }`, this returns the lines inside it. */
++  lines(id: string): Promise<StatementLine[]> {
++    return this.http.get<{ data: StatementLine[] }>(`/statements/${encodeURIComponent(id)}/lines`).then((r) => r.data);
++  }
++
++  /** GET /statements/:id/csv */
++  csv(id: string): Promise<string> {
++    return this.http.get<string>(`/statements/${encodeURIComponent(id)}/csv`);
++  }
++
++  /** POST /statements/:id/refresh */
++  refresh(id: string): Promise<Statement> {
++    return this.http.post<Statement>(`/statements/${encodeURIComponent(id)}/refresh`);
++  }
+ }
+diff --git a/src/client/tags.ts b/src/client/tags.ts
+index 3edea48..cb09cd1 100644
+--- a/src/client/tags.ts
++++ b/src/client/tags.ts
+@@ -9,6 +9,11 @@ export interface CreateTagOptions {
+   idempotencyKey?: string;
+ }
+ 
++export interface TagEntry {
++  tagId: string;
++  entryId: string;
++}
++
+ /** Typed access to the tags routes. */
+ export class TagsClient {
+   constructor(private readonly http: HttpClient) {}
+@@ -41,4 +46,18 @@ export class TagsClient {
+     return this.http.delete(`/tags/${encodeURIComponent(id)}`);
+   }
+ 
++  /** POST /tags/:id/entries/:entryId */
++  attach(tagId: string, entryId: string): Promise<TagEntry> {
++    return this.http.post<TagEntry>(`/tags/${encodeURIComponent(tagId)}/entries/${encodeURIComponent(entryId)}`);
++  }
++
++  /** DELETE /tags/:id/entries/:entryId */
++  detach(tagId: string, entryId: string): Promise<void> {
++    return this.http.delete(`/tags/${encodeURIComponent(tagId)}/entries/${encodeURIComponent(entryId)}`);
++  }
++
++  /** GET /tags/:id/entries; the route answers `{ data }`, this returns the ids inside it. */
++  entries(tagId: string): Promise<string[]> {
++    return this.http.get<{ data: string[] }>(`/tags/${encodeURIComponent(tagId)}/entries`).then((r) => r.data);
++  }
+ }
+diff --git a/src/client/webhooks.ts b/src/client/webhooks.ts
+index 62e3f9b..ea9abc7 100644
+--- a/src/client/webhooks.ts
++++ b/src/client/webhooks.ts
+@@ -1,6 +1,9 @@
+ import type { ListResponse } from '../core/schemas.js';
+ import type { Webhook, CreateWebhookInput, UpdateWebhookInput, ListWebhooksQuery } from '../modules/webhooks/index.js';
+ import type { HttpClient } from './http.js';
++import type { PageParams } from './http.js';
++import type { DispatchResult } from '../modules/webhooks/service.js';
++import type { WebhookDelivery } from '../modules/webhooks/repository.js';
+ 
+ export type ListWebhooksParams = Partial<ListWebhooksQuery>;
+ 
+@@ -9,6 +12,10 @@ export interface CreateWebhookOptions {
+   idempotencyKey?: string;
+ }
+ 
++export type DispatchParams = {
++  limit?: number;
++};
++
+ /** Typed access to the webhooks routes. */
+ export class WebhooksClient {
+   constructor(private readonly http: HttpClient) {}
+@@ -41,4 +48,18 @@ export class WebhooksClient {
+     return this.http.delete(`/webhooks/${encodeURIComponent(id)}`);
+   }
+ 
++  /** POST /webhooks/dispatch */
++  dispatch(params: DispatchParams = {}): Promise<DispatchResult> {
++    return this.http.request<DispatchResult>('POST', '/webhooks/dispatch', { query: params }).then((r) => r.body);
++  }
++
++  /** POST /webhooks/:id/ping */
++  ping(id: string): Promise<WebhookDelivery> {
++    return this.http.post<WebhookDelivery>(`/webhooks/${encodeURIComponent(id)}/ping`);
++  }
++
++  /** GET /webhooks/:id/deliveries */
++  deliveries(id: string, page: PageParams = {}): Promise<ListResponse<WebhookDelivery>> {
++    return this.http.get<ListResponse<WebhookDelivery>>(`/webhooks/${encodeURIComponent(id)}/deliveries`, page);
++  }
+ }
+diff --git a/src/modules/accounts/openapi.ts b/src/modules/accounts/openapi.ts
+index 764e3f7..23b7a4d 100644
+--- a/src/modules/accounts/openapi.ts
++++ b/src/modules/accounts/openapi.ts
+@@ -5,6 +5,7 @@ import type { ModuleDocs } from '../../api/openapi/types.js';
+ export const docs: ModuleDocs = {
+   tag: { name: 'accounts', description: "Accounts are the ledgers money moves through. A name is unique; an account with entries cannot be deleted." },
+   schemas: {
++    AccountBalance: { type: 'object', required: ['accountId', 'currency', 'balanceCents', 'entryCount', 'asOf'], properties: { accountId: { type: 'string', format: 'uuid' }, currency: { type: 'string' }, balanceCents: { type: 'integer' }, entryCount: { type: 'integer' }, asOf: { type: 'string', format: 'date-time' } } },
+     Account: {
+       "type": "object",
+       "additionalProperties": false,
+@@ -122,6 +123,19 @@ export const docs: ModuleDocs = {
+     },
+   },
+   paths: {
++    '/accounts/{id}/balance': {
++      get: operation({
++        operationId: 'getAccountBalance',
++        summary: 'The balance of an account',
++        tags: ['accounts'],
++        'x-permission': 'accounts:read',
++        parameters: [idParameter],
++        responses: {
++          '200': jsonResponse('The balance', ref('AccountBalance')),
++          '404': errorResponse('No such account'),
++        },
++      }),
++    },
+     '/accounts': {
+       post: operation({
+         operationId: 'createAccount',
+diff --git a/src/modules/attachments/openapi.ts b/src/modules/attachments/openapi.ts
+index 9c64669..bb3cd4e 100644
+--- a/src/modules/attachments/openapi.ts
++++ b/src/modules/attachments/openapi.ts
+@@ -1,4 +1,4 @@
+-import { errorResponse, idParameter, jsonResponse, listOf, operation, pageParameters, ref } from '../../api/openapi/common.js';
++import { pathParameter, errorResponse, idParameter, jsonResponse, listOf, operation, pageParameters, ref } from '../../api/openapi/common.js';
+ import type { ModuleDocs } from '../../api/openapi/types.js';
+ 
+ /** OpenAPI fragment of the attachments module. Generated from the field list; keep in step with schema.ts. */
+@@ -138,6 +138,18 @@ export const docs: ModuleDocs = {
+     },
+   },
+   paths: {
++    '/attachments/by-entity/{entityType}/{entityId}': {
++      get: operation({
++        operationId: 'listAttachmentsByEntity',
++        summary: 'The attachments of one entity',
++        tags: ['attachments'],
++        'x-permission': 'attachments:read',
++        parameters: [pathParameter('entityType', { type: 'string', enum: ['entry', 'invoice', 'payment', 'counterparty'] }), pathParameter('entityId'), ...pageParameters],
++        responses: {
++          '200': jsonResponse('A page of attachments', listOf('Attachment')),
++        },
++      }),
++    },
+     '/attachments': {
+       post: operation({
+         operationId: 'createAttachment',
+diff --git a/src/modules/budgets/openapi.ts b/src/modules/budgets/openapi.ts
+index 3c7201d..78e356f 100644
+--- a/src/modules/budgets/openapi.ts
++++ b/src/modules/budgets/openapi.ts
+@@ -1,10 +1,11 @@
+-import { errorResponse, idParameter, jsonResponse, listOf, operation, pageParameters, ref } from '../../api/openapi/common.js';
++import { asOfParameter, errorResponse, idParameter, jsonResponse, listOf, operation, pageParameters, ref } from '../../api/openapi/common.js';
+ import type { ModuleDocs } from '../../api/openapi/types.js';
+ 
+ /** OpenAPI fragment of the budgets module. Generated from the field list; keep in step with schema.ts. */
+ export const docs: ModuleDocs = {
+   tag: { name: 'budgets', description: "Budgets cap the spend of a category over a repeating period. Usage is read from entries whose category name matches." },
+   schemas: {
++    BudgetUsage: { type: 'object', required: ['budgetId', 'period', 'currency', 'amountCents', 'spentCents', 'remainingCents', 'ratio'], properties: { budgetId: { type: 'string', format: 'uuid' }, period: { type: 'object', required: ['from', 'to'], properties: { from: { type: 'string', format: 'date' }, to: { type: 'string', format: 'date' } } }, currency: { type: 'string' }, amountCents: { type: 'integer' }, spentCents: { type: 'integer' }, remainingCents: { type: 'integer' }, ratio: { type: 'number' } } },
+     Budget: {
+       "type": "object",
+       "additionalProperties": false,
+@@ -183,6 +184,19 @@ export const docs: ModuleDocs = {
+     },
+   },
+   paths: {
++    '/budgets/{id}/usage': {
++      get: operation({
++        operationId: 'getBudgetUsage',
++        summary: 'Spending against a budget in its current period',
++        tags: ['budgets'],
++        'x-permission': 'budgets:read',
++        parameters: [idParameter, asOfParameter],
++        responses: {
++          '200': jsonResponse('The usage', ref('BudgetUsage')),
++          '404': errorResponse('No such budget'),
++        },
++      }),
++    },
+     '/budgets': {
+       post: operation({
+         operationId: 'createBudget',
+diff --git a/src/modules/exchange-rates/openapi.ts b/src/modules/exchange-rates/openapi.ts
+index 36484d5..0ea1e74 100644
+--- a/src/modules/exchange-rates/openapi.ts
++++ b/src/modules/exchange-rates/openapi.ts
+@@ -1,10 +1,11 @@
+-import { errorResponse, idParameter, jsonResponse, listOf, operation, pageParameters, ref } from '../../api/openapi/common.js';
++import { asOfParameter, errorResponse, idParameter, jsonResponse, listOf, operation, pageParameters, ref } from '../../api/openapi/common.js';
+ import type { ModuleDocs } from '../../api/openapi/types.js';
+ 
+ /** OpenAPI fragment of the exchange-rates module. Generated from the field list; keep in step with schema.ts. */
+ export const docs: ModuleDocs = {
+   tag: { name: 'exchange-rates', description: "Exchange rates are one quote per currency pair per day, stored as micro-units (rateMicros = rate x 1,000,000)." },
+   schemas: {
++    Conversion: { type: 'object', required: ['from', 'to', 'asOf', 'rateAsOf', 'rateMicros', 'amountCents', 'convertedCents'], properties: { from: { type: 'string' }, to: { type: 'string' }, asOf: { type: 'string', format: 'date' }, rateAsOf: { type: 'string', format: 'date' }, rateMicros: { type: 'integer' }, amountCents: { type: 'integer' }, convertedCents: { type: 'integer' } } },
+     ExchangeRate: {
+       "type": "object",
+       "additionalProperties": false,
+@@ -114,6 +115,19 @@ export const docs: ModuleDocs = {
+     },
+   },
+   paths: {
++    '/exchange-rates/convert': {
++      get: operation({
++        operationId: 'convertCurrency',
++        summary: 'Convert an amount between two currencies',
++        tags: ['exchange-rates'],
++        'x-permission': 'exchange-rates:read',
++        parameters: [{ name: 'from', in: 'query', required: true, schema: { type: 'string', pattern: '^[A-Z]{3}$' } }, { name: 'to', in: 'query', required: true, schema: { type: 'string', pattern: '^[A-Z]{3}$' } }, { name: 'amountCents', in: 'query', required: true, schema: { type: 'integer' } }, asOfParameter],
++        responses: {
++          '200': jsonResponse('The conversion', ref('Conversion')),
++          '404': errorResponse('No rate for the pair'),
++        },
++      }),
++    },
+     '/exchange-rates': {
+       post: operation({
+         operationId: 'createExchangeRate',
+diff --git a/src/modules/invoices/openapi.ts b/src/modules/invoices/openapi.ts
+index 2af632b..43db65c 100644
+--- a/src/modules/invoices/openapi.ts
++++ b/src/modules/invoices/openapi.ts
+@@ -1,10 +1,11 @@
+-import { errorResponse, idParameter, jsonResponse, listOf, operation, pageParameters, ref } from '../../api/openapi/common.js';
++import { asOfParameter, dataOf, errorResponse, idParameter, jsonResponse, listOf, operation, pageParameters, ref } from '../../api/openapi/common.js';
+ import type { ModuleDocs } from '../../api/openapi/types.js';
+ 
+ /** OpenAPI fragment of the invoices module. Generated from the field list; keep in step with schema.ts. */
+ export const docs: ModuleDocs = {
+   tag: { name: 'invoices', description: "Invoices are amounts a counterparty owes. An invoice is a draft until issued; payments settle it." },
+   schemas: {
++    InvoiceBalance: { type: 'object', required: ['invoiceId', 'currency', 'status', 'totalCents', 'paidCents', 'outstandingCents'], properties: { invoiceId: { type: 'string', format: 'uuid' }, currency: { type: 'string' }, status: { type: 'string', enum: ['draft', 'issued', 'paid', 'void'] }, totalCents: { type: 'integer' }, paidCents: { type: 'integer' }, outstandingCents: { type: 'integer' } } },
+     Invoice: {
+       "type": "object",
+       "additionalProperties": false,
+@@ -171,6 +172,31 @@ export const docs: ModuleDocs = {
+     },
+   },
+   paths: {
++    '/invoices/overdue': {
++      get: operation({
++        operationId: 'listOverdueInvoices',
++        summary: 'Unpaid invoices past their due date',
++        tags: ['invoices'],
++        'x-permission': 'invoices:read',
++        parameters: [asOfParameter],
++        responses: {
++          '200': jsonResponse('The overdue invoices', dataOf('Invoice')),
++        },
++      }),
++    },
++    '/invoices/{id}/balance': {
++      get: operation({
++        operationId: 'getInvoiceBalance',
++        summary: 'Total, paid and outstanding cents of an invoice',
++        tags: ['invoices'],
++        'x-permission': 'invoices:read',
++        parameters: [idParameter],
++        responses: {
++          '200': jsonResponse('The balance', ref('InvoiceBalance')),
++          '404': errorResponse('No such invoice'),
++        },
++      }),
++    },
+     '/invoices': {
+       post: operation({
+         operationId: 'createInvoice',
+diff --git a/src/modules/payments/openapi.ts b/src/modules/payments/openapi.ts
+index 17a7878..9e72f69 100644
+--- a/src/modules/payments/openapi.ts
++++ b/src/modules/payments/openapi.ts
+@@ -167,6 +167,20 @@ export const docs: ModuleDocs = {
+     },
+   },
+   paths: {
++    '/payments/{id}/settle': {
++      post: operation({
++        operationId: 'settlePayment',
++        summary: 'Settle a pending payment',
++        tags: ['payments'],
++        'x-permission': 'payments:write',
++        parameters: [idParameter],
++        responses: {
++          '200': jsonResponse('The settled payment', ref('Payment')),
++          '404': errorResponse('No such payment'),
++          '409': errorResponse('The payment is not pending'),
++        },
++      }),
++    },
+     '/payments': {
+       post: operation({
+         operationId: 'createPayment',
+diff --git a/src/modules/reconciliations/openapi.ts b/src/modules/reconciliations/openapi.ts
+index 8413e44..daa7e0b 100644
+--- a/src/modules/reconciliations/openapi.ts
++++ b/src/modules/reconciliations/openapi.ts
+@@ -147,6 +147,20 @@ export const docs: ModuleDocs = {
+     },
+   },
+   paths: {
++    '/reconciliations/{id}/refresh': {
++      post: operation({
++        operationId: 'refreshReconciliation',
++        summary: 'Recompute a reconciliation against its statement',
++        tags: ['reconciliations'],
++        'x-permission': 'reconciliations:write',
++        parameters: [idParameter],
++        responses: {
++          '200': jsonResponse('The refreshed reconciliation', ref('Reconciliation')),
++          '404': errorResponse('No such reconciliation'),
++          '409': errorResponse('The reconciliation is completed'),
++        },
++      }),
++    },
+     '/reconciliations': {
+       post: operation({
+         operationId: 'createReconciliation',
+diff --git a/src/modules/recurring-rules/openapi.ts b/src/modules/recurring-rules/openapi.ts
+index a5fa79d..00792f5 100644
+--- a/src/modules/recurring-rules/openapi.ts
++++ b/src/modules/recurring-rules/openapi.ts
+@@ -1,10 +1,12 @@
+-import { errorResponse, idParameter, jsonResponse, listOf, operation, pageParameters, ref } from '../../api/openapi/common.js';
++import { asOfParameter, errorResponse, idParameter, jsonResponse, listOf, operation, pageParameters, ref } from '../../api/openapi/common.js';
+ import type { ModuleDocs } from '../../api/openapi/types.js';
+ 
+ /** OpenAPI fragment of the recurring-rules module. Generated from the field list; keep in step with schema.ts. */
+ export const docs: ModuleDocs = {
+   tag: { name: 'recurring-rules', description: "Recurring rules create an entry on a cadence. The materialize job runs the rules whose next run date has passed." },
+   schemas: {
++    MaterializeResult: { type: 'object', required: ['ruleId', 'created', 'nextRunOn'], properties: { ruleId: { type: 'string', format: 'uuid' }, created: { type: 'integer' }, nextRunOn: { type: 'string', format: 'date' } } },
++    RunDueResult: { type: 'object', required: ['asOf', 'rules', 'entriesCreated'], properties: { asOf: { type: 'string', format: 'date' }, rules: { type: 'integer' }, entriesCreated: { type: 'integer' } } },
+     RecurringRule: {
+       "type": "object",
+       "additionalProperties": false,
+@@ -200,6 +202,30 @@ export const docs: ModuleDocs = {
+     },
+   },
+   paths: {
++    '/recurring-rules/run-due': {
++      post: operation({
++        operationId: 'runDueRecurringRules',
++        summary: 'Run every active rule that is due',
++        tags: ['recurring-rules'],
++        parameters: [asOfParameter],
++        responses: {
++          '200': jsonResponse('The totals', ref('RunDueResult')),
++        },
++      }),
++    },
++    '/recurring-rules/{id}/run': {
++      post: operation({
++        operationId: 'runRecurringRule',
++        summary: 'Create the entries one rule owes up to a date',
++        tags: ['recurring-rules'],
++        'x-permission': 'recurring-rules:write',
++        parameters: [idParameter, asOfParameter],
++        responses: {
++          '200': jsonResponse('The result', ref('MaterializeResult')),
++          '404': errorResponse('No such recurring rule'),
++        },
++      }),
++    },
+     '/recurring-rules': {
+       post: operation({
+         operationId: 'createRecurringRule',
+diff --git a/src/modules/statements/openapi.ts b/src/modules/statements/openapi.ts
+index cfb2cc7..1b69aa0 100644
+--- a/src/modules/statements/openapi.ts
++++ b/src/modules/statements/openapi.ts
+@@ -1,10 +1,11 @@
+-import { errorResponse, idParameter, jsonResponse, listOf, operation, pageParameters, ref } from '../../api/openapi/common.js';
++import { dataOf, errorResponse, idParameter, jsonResponse, listOf, operation, pageParameters, ref } from '../../api/openapi/common.js';
+ import type { ModuleDocs } from '../../api/openapi/types.js';
+ 
+ /** OpenAPI fragment of the statements module. Generated from the field list; keep in step with schema.ts. */
+ export const docs: ModuleDocs = {
+   tag: { name: 'statements', description: "Statements freeze the opening and closing balance of an account over a period. Periods of one account must not overlap." },
+   schemas: {
++    StatementLine: { type: 'object', required: ['entryId', 'occurredAt', 'category', 'memo', 'amountCents', 'runningCents'], properties: { entryId: { type: 'string', format: 'uuid' }, occurredAt: { type: 'string' }, category: { type: 'string' }, memo: { type: ['string', 'null'] }, amountCents: { type: 'integer' }, runningCents: { type: 'integer' } } },
+     Statement: {
+       "type": "object",
+       "additionalProperties": false,
+@@ -128,6 +129,46 @@ export const docs: ModuleDocs = {
+     },
+   },
+   paths: {
++    '/statements/{id}/lines': {
++      get: operation({
++        operationId: 'listStatementLines',
++        summary: 'The entries of a statement with a running balance',
++        tags: ['statements'],
++        'x-permission': 'statements:read',
++        parameters: [idParameter],
++        responses: {
++          '200': jsonResponse('The lines', dataOf('StatementLine')),
++          '404': errorResponse('No such statement'),
++        },
++      }),
++    },
++    '/statements/{id}/csv': {
++      get: operation({
++        operationId: 'exportStatementCsv',
++        summary: 'The statement lines as CSV',
++        tags: ['statements'],
++        'x-permission': 'statements:read',
++        parameters: [idParameter],
++        responses: {
++          '200': { description: 'The lines as CSV', content: { 'text/csv': { schema: { type: 'string' } } } },
++          '404': errorResponse('No such statement'),
++        },
++      }),
++    },
++    '/statements/{id}/refresh': {
++      post: operation({
++        operationId: 'refreshStatement',
++        summary: 'Recompute the balances of an open statement',
++        tags: ['statements'],
++        'x-permission': 'statements:write',
++        parameters: [idParameter],
++        responses: {
++          '200': jsonResponse('The refreshed statement', ref('Statement')),
++          '404': errorResponse('No such statement'),
++          '409': errorResponse('The statement is not open'),
++        },
++      }),
++    },
+     '/statements': {
+       post: operation({
+         operationId: 'createStatement',
+diff --git a/src/modules/tags/openapi.ts b/src/modules/tags/openapi.ts
+index 41745a3..10d6b86 100644
+--- a/src/modules/tags/openapi.ts
++++ b/src/modules/tags/openapi.ts
+@@ -1,10 +1,11 @@
+-import { errorResponse, idParameter, jsonResponse, listOf, operation, pageParameters, ref } from '../../api/openapi/common.js';
++import { pathParameter, errorResponse, idParameter, jsonResponse, listOf, operation, pageParameters, ref } from '../../api/openapi/common.js';
+ import type { ModuleDocs } from '../../api/openapi/types.js';
+ 
+ /** OpenAPI fragment of the tags module. Generated from the field list; keep in step with schema.ts. */
+ export const docs: ModuleDocs = {
+   tag: { name: 'tags', description: "Tags are free labels on entries. An entry can carry many tags and a tag many entries (entry_tags)." },
+   schemas: {
++    TagEntry: { type: 'object', required: ['tagId', 'entryId'], properties: { tagId: { type: 'string', format: 'uuid' }, entryId: { type: 'string', format: 'uuid' } } },
+     Tag: {
+       "type": "object",
+       "additionalProperties": false,
+@@ -82,6 +83,41 @@ export const docs: ModuleDocs = {
+     },
+   },
+   paths: {
++    '/tags/{id}/entries/{entryId}': {
++      post: operation({
++        operationId: 'attachTag',
++        summary: 'Attach a tag to an entry',
++        tags: ['tags'],
++        parameters: [idParameter, pathParameter('entryId')],
++        responses: {
++          '201': jsonResponse('The tag and the entry', ref('TagEntry')),
++          '404': errorResponse('No such tag or entry'),
++        },
++      }),
++      delete: operation({
++        operationId: 'detachTag',
++        summary: 'Detach a tag from an entry',
++        tags: ['tags'],
++        parameters: [idParameter, pathParameter('entryId')],
++        responses: {
++          '204': { description: 'Detached' },
++          '404': errorResponse('No such tag or attached entry'),
++        },
++      }),
++    },
++    '/tags/{id}/entries': {
++      get: operation({
++        operationId: 'listTagEntries',
++        summary: 'The ids of the entries carrying a tag',
++        tags: ['tags'],
++        'x-permission': 'tags:read',
++        parameters: [idParameter],
++        responses: {
++          '200': jsonResponse('The entry ids', { type: 'object', required: ['data'], properties: { data: { type: 'array', items: { type: 'string', format: 'uuid' } } } }),
++          '404': errorResponse('No such tag'),
++        },
++      }),
++    },
+     '/tags': {
+       post: operation({
+         operationId: 'createTag',
+diff --git a/src/modules/transfers/openapi.ts b/src/modules/transfers/openapi.ts
+index e46ac5e..b47340e 100644
+--- a/src/modules/transfers/openapi.ts
++++ b/src/modules/transfers/openapi.ts
+@@ -128,6 +128,19 @@ export const docs: ModuleDocs = {
+     },
+   },
+   paths: {
++    '/accounts/{id}/transfers': {
++      get: operation({
++        operationId: 'listAccountTransfers',
++        summary: 'Transfers into or out of an account',
++        tags: ['transfers'],
++        'x-permission': 'transfers:read',
++        parameters: [idParameter, ...pageParameters],
++        responses: {
++          '200': jsonResponse('A page of transfers', listOf('Transfer')),
++          '404': errorResponse('No such account'),
++        },
++      }),
++    },
+     '/transfers': {
+       post: operation({
+         operationId: 'createTransfer',
+diff --git a/src/modules/webhooks/openapi.ts b/src/modules/webhooks/openapi.ts
+index aa94697..ec00266 100644
+--- a/src/modules/webhooks/openapi.ts
++++ b/src/modules/webhooks/openapi.ts
+@@ -5,6 +5,8 @@ import type { ModuleDocs } from '../../api/openapi/types.js';
+ export const docs: ModuleDocs = {
+   tag: { name: 'webhooks', description: "Webhooks deliver domain events from the outbox to an HTTPS endpoint, signed with the webhook secret." },
+   schemas: {
++    WebhookDelivery: { type: 'object', required: ['id', 'webhookId', 'eventId', 'eventName', 'status', 'attempts', 'responseStatus', 'lastError', 'createdAt', 'deliveredAt'], properties: { id: { type: 'string', format: 'uuid' }, webhookId: { type: 'string', format: 'uuid' }, eventId: { type: 'string' }, eventName: { type: 'string' }, status: { type: 'string', enum: ['pending', 'delivered', 'failed'] }, attempts: { type: 'integer' }, responseStatus: { type: ['integer', 'null'] }, lastError: { type: ['string', 'null'] }, createdAt: { type: 'string', format: 'date-time' }, deliveredAt: { type: ['string', 'null'], format: 'date-time' } } },
++    DispatchResult: { type: 'object', required: ['events', 'deliveries', 'delivered', 'failed'], properties: { events: { type: 'integer' }, deliveries: { type: 'integer' }, delivered: { type: 'integer' }, failed: { type: 'integer' } } },
+     Webhook: {
+       "type": "object",
+       "additionalProperties": false,
+@@ -145,6 +147,44 @@ export const docs: ModuleDocs = {
+     },
+   },
+   paths: {
++    '/webhooks/dispatch': {
++      post: operation({
++        operationId: 'dispatchWebhooks',
++        summary: 'Send pending outbox events to the active webhooks',
++        tags: ['webhooks'],
++        'x-permission': 'webhooks:write',
++        parameters: [{ name: 'limit', in: 'query', schema: { type: 'integer', minimum: 1, maximum: 500, default: 100 } }],
++        responses: {
++          '200': jsonResponse('The totals', ref('DispatchResult')),
++        },
++      }),
++    },
++    '/webhooks/{id}/ping': {
++      post: operation({
++        operationId: 'pingWebhook',
++        summary: 'Send a test event to a webhook',
++        tags: ['webhooks'],
++        'x-permission': 'webhooks:write',
++        parameters: [idParameter],
++        responses: {
++          '200': jsonResponse('The delivery', ref('WebhookDelivery')),
++          '404': errorResponse('No such webhook'),
++        },
++      }),
++    },
++    '/webhooks/{id}/deliveries': {
++      get: operation({
++        operationId: 'listWebhookDeliveries',
++        summary: 'Deliveries of a webhook, newest first',
++        tags: ['webhooks'],
++        'x-permission': 'webhooks:read',
++        parameters: [idParameter, ...pageParameters],
++        responses: {
++          '200': jsonResponse('A page of deliveries', listOf('WebhookDelivery')),
++          '404': errorResponse('No such webhook'),
++        },
++      }),
++    },
+     '/webhooks': {
+       post: operation({
+         operationId: 'createWebhook',
+diff --git a/test/api/openapi.test.ts b/test/api/openapi.test.ts
+index 3ea10e6..de8cd6a 100644
+--- a/test/api/openapi.test.ts
++++ b/test/api/openapi.test.ts
+@@ -7,44 +7,16 @@ import { permissionKeys } from '../../src/core/permissions.js';
+ import { silentLogger } from '../../src/shared/logger.js';
+ import { createTestApp } from '../helpers.js';
+ 
+-/**
+- * Routes the OpenAPI document does not describe yet. The document is generated from the module field lists, so the
+- * hand-written routes of a module (balances, usage, conversions, attach and detach) are missing until someone adds
+- * them. Documenting one of them makes this list shorter, never longer.
+- */
+-const knownUndocumented = new Set([
+-  'GET /accounts/:id/balance',
+-  'GET /accounts/:id/transfers',
+-  'POST /tags/:id/entries/:entryId',
+-  'DELETE /tags/:id/entries/:entryId',
+-  'GET /tags/:id/entries',
+-  'GET /budgets/:id/usage',
+-  'GET /invoices/:id/balance',
+-  'GET /invoices/overdue',
+-  'POST /payments/:id/settle',
+-  'GET /statements/:id/lines',
+-  'GET /statements/:id/csv',
+-  'POST /statements/:id/refresh',
+-  'GET /exchange-rates/convert',
+-  'POST /reconciliations/:id/refresh',
+-  'POST /recurring-rules/:id/run',
+-  'POST /recurring-rules/run-due',
+-  'POST /webhooks/dispatch',
+-  'POST /webhooks/:id/ping',
+-  'GET /webhooks/:id/deliveries',
+-  'GET /attachments/by-entity/:entityType/:entityId',
+-]);
+-
+-/** `METHOD /url` for every route the app registers. */
+-function registeredRoutes(): Set<string> {
+-  const routes = new Set<string>();
++/** `METHOD /url` for every route the app registers, with the permission its config names. */
++function registeredRoutes(): Map<string, string | undefined> {
++  const routes = new Map<string, string | undefined>();
+   const db = openMemoryDatabase();
+   const app = buildApp({
+     db,
+     logger: silentLogger,
+     onRoute(route) {
+       for (const method of ([] as string[]).concat(route.method)) {
+-        if (method !== 'HEAD') routes.add(`${method} ${route.url}`);
++        if (method !== 'HEAD') routes.set(`${method} ${route.url}`, (route.config as { permission?: string } | undefined)?.permission);
+       }
+     },
+   });
+@@ -71,20 +43,62 @@ describe('OpenAPI document', () => {
+     }
+   });
+ 
+-  it('describes only registered routes, and every registered route except the known hand-written ones', () => {
++  it('describes exactly the registered routes', () => {
+     const actual = registeredRoutes();
+     const documented = documentedRoutes(buildOpenApiDocument({ version: 'test' }));
+     const optional = new Set(['GET /metrics']); // registered only when the metrics plugin is on
+     for (const route of documented) {
+       assert.ok(actual.has(route) || optional.has(route), `documented but not registered: ${route}`);
+     }
+-    const missing = [...actual].filter((route) => !documented.has(route));
+-    for (const route of missing) {
+-      assert.ok(knownUndocumented.has(route), `registered but not documented: ${route}`);
++    const missing = [...actual.keys()].filter((route) => !documented.has(route));
++    assert.deepEqual(missing, []);
++    const document = buildOpenApiDocument({ version: 'test' });
++    for (const [path, item] of Object.entries(document.paths)) {
++      for (const [method, operation] of Object.entries(item)) {
++        const key = `${method.toUpperCase()} ${path.replace(/\{(\w+)\}/g, ':$1')}`;
++        if (actual.has(key)) assert.equal(operation['x-permission'], actual.get(key), key);
++      }
+     }
+     assert.ok(actual.size > 100, `only ${actual.size} routes registered`);
+   });
+ 
++  it('declares path parameters, unique ids, success bodies and resolvable references on every operation', () => {
++    const document = buildOpenApiDocument({ version: 'test' });
++    const ids = new Set<string>();
++    for (const [path, item] of Object.entries(document.paths)) {
++      for (const [method, operation] of Object.entries(item)) {
++        const where = `${method} ${path}`;
++        assert.ok(!ids.has(operation.operationId), `duplicate operation id ${operation.operationId}`);
++        ids.add(operation.operationId);
++        const declared = (operation.parameters ?? []).filter((p) => p.in === 'path');
++        const named = [...path.matchAll(/\{(\w+)\}/g)].map((m) => m[1]);
++        assert.deepEqual(declared.map((p) => p.name).sort(), [...named].sort(), where);
++        assert.ok(declared.every((p) => p.required === true), where);
++        assert.ok(Object.keys(operation.responses).some((code) => ['200', '201', '204'].includes(code)), where);
++      }
++    }
++    const schemas = document.components.schemas;
++    const references = [...JSON.stringify(document).matchAll(/#\/components\/schemas\/(\w+)/g)].map((m) => m[1]!);
++    for (const name of references) {
++      assert.ok(name in schemas, `unresolved reference ${name}`);
++    }
++  });
++
++  it('documents the hand-written routes with their permission and body', () => {
++    const { paths } = buildOpenApiDocument({ version: 'test' });
++    const csv = paths['/statements/{id}/csv']!.get!;
++    assert.ok(csv.responses['200']!.content!['text/csv']);
++    assert.equal(csv['x-permission'], 'statements:read');
++    assert.equal(paths['/recurring-rules/run-due']!.post!['x-permission'], undefined);
++    assert.equal(paths['/tags/{id}/entries/{entryId}']!.post!['x-permission'], undefined);
++    assert.equal(paths['/webhooks/dispatch']!.post!['x-permission'], 'webhooks:write');
++    assert.ok(paths['/tags/{id}/entries/{entryId}']!.delete!.responses['204']);
++    for (const [path, method] of [['/accounts/{id}/balance', 'get'], ['/invoices/overdue', 'get'], ['/payments/{id}/settle', 'post'], ['/webhooks/{id}/deliveries', 'get']] as const) {
++      const success = paths[path]![method]!.responses['200']!;
++      assert.ok(success.content!['application/json']!.schema, path);
++    }
++  });
++
+   it('uses only permissions from the catalogue', () => {
+     const document = buildOpenApiDocument({ version: 'test' });
+     const keys = new Set<string>(permissionKeys);
+diff --git a/test/cli/routes.test.ts b/test/cli/routes.test.ts
+new file mode 100644
+index 0000000..3fcd517
+--- /dev/null
++++ b/test/cli/routes.test.ts
+@@ -0,0 +1,184 @@
++import assert from 'node:assert/strict';
++import { afterEach, beforeEach, describe, it } from 'node:test';
++import type { AddressInfo } from 'node:net';
++import { commands } from '../../src/cli/commands/index.js';
++import { runLedgerCli, usage } from '../../src/cli/main.js';
++import {
++  createAccount, createAttachment, createBudget, createEntry, createExchangeRate, createInvoice, createPayment, createReconciliation,
++  createRecurringRule, createStatement, createTag, createTestApp, createTransfer, createWebhook, type TestContext,
++} from '../helpers.js';
++
++const verbs: Record<string, string[]> = {
++  accounts: ['balance', 'transfers'],
++  tags: ['attach', 'detach', 'entries'],
++  budgets: ['usage'],
++  invoices: ['balance', 'overdue'],
++  payments: ['settle'],
++  statements: ['lines', 'csv', 'refresh'],
++  'exchange-rates': ['convert'],
++  reconciliations: ['refresh'],
++  'recurring-rules': ['run', 'run-due'],
++  webhooks: ['dispatch', 'ping', 'deliveries'],
++  attachments: ['by-entity'],
++};
++
++describe('ledger CLI verbs for the hand-written routes', () => {
++  let ctx: TestContext;
++  let out: string[];
++  let err: string[];
++  let requests: number;
++  let io: { stdout: (t: string) => void; stderr: (t: string) => void; env: Record<string, string>; fetch: typeof fetch };
++
++  const run = (...argv: string[]): Promise<number> => runLedgerCli(argv, io);
++  const lastJson = (): any => JSON.parse(out.at(-1)!);
++
++  beforeEach(async () => {
++    ctx = await createTestApp();
++    await ctx.app.listen({ port: 0, host: '127.0.0.1' });
++    const address = ctx.app.server.address() as AddressInfo;
++    out = [];
++    err = [];
++    requests = 0;
++    io = {
++      stdout: (t) => out.push(t),
++      stderr: (t) => err.push(t),
++      env: { LEDGER_URL: `http://127.0.0.1:${address.port}`, LEDGER_API_KEY: ctx.secret },
++      fetch: (input, init) => {
++        requests++;
++        return fetch(input, init);
++      },
++    };
++  });
++
++  afterEach(async () => {
++    await ctx.close();
++  });
++
++  it('lists every verb under its resource in the help text', () => {
++    const text = usage();
++    for (const [resource, names] of Object.entries(verbs)) {
++      const command = commands.find((c) => c.resource === resource)!;
++      const line = text.split('\n').find((l) => l.trim().startsWith(`${resource} `))!;
++      for (const name of names) {
++        assert.ok(name in command.verbs, `${resource} ${name}`);
++        assert.ok(line.includes(name), `${resource} ${name} in help`);
++      }
++    }
++  });
++
++  it('prints balances and transfers of an account', async () => {
++    const entry = await createEntry(ctx, { amountCents: 450 });
++    await createTransfer(ctx, { fromAccountId: entry.accountId });
++    assert.equal(await run('accounts', 'balance', entry.accountId), 0);
++    assert.equal(lastJson().balanceCents, 450 - 2500);
++    assert.equal(await run('accounts', 'transfers', entry.accountId, '--limit', '1', '--offset', '0'), 0);
++    assert.equal(lastJson().data.length, 1);
++    assert.equal(lastJson().pagination.limit, 1);
++  });
++
++  it('attaches, lists and detaches a tag', async () => {
++    const tag = await createTag(ctx);
++    const entry = await createEntry(ctx);
++    assert.equal(await run('tags', 'attach', tag.id, entry.id), 0);
++    assert.deepEqual(lastJson(), { tagId: tag.id, entryId: entry.id });
++    assert.equal(await run('tags', 'entries', tag.id), 0);
++    assert.deepEqual(lastJson(), [entry.id]);
++    assert.equal(await run('tags', 'detach', tag.id, entry.id), 0);
++    assert.equal(await run('tags', 'entries', tag.id), 0);
++    assert.deepEqual(lastJson(), []);
++    assert.equal(await run('tags', 'detach', tag.id, entry.id), 1);
++    assert.equal(JSON.parse(err.at(-1)!).error.status, 404);
++  });
++
++  it('prints budget usage, invoice balances and the overdue list', async () => {
++    const budget = await createBudget(ctx);
++    assert.equal(await run('budgets', 'usage', budget.id, '--asOf', '2024-06-10'), 0);
++    assert.equal(lastJson().budgetId, budget.id);
++    const invoice = await createInvoice(ctx);
++    assert.equal(await run('invoices', 'balance', invoice.id), 0);
++    assert.equal(lastJson().outstandingCents, invoice.totalCents);
++    await run('invoices', 'issue', invoice.id);
++    assert.equal(await run('invoices', 'overdue', '--asOf', '2024-07-15'), 0);
++    assert.deepEqual(lastJson().map((i: { id: string }) => i.id), [invoice.id]);
++  });
++
++  it('settles a payment', async () => {
++    const payment = await createPayment(ctx);
++    assert.equal(await run('payments', 'settle', payment.id), 0);
++    assert.equal(lastJson().status, 'settled');
++  });
++
++  it('prints statement lines, the CSV text as sent, and a refresh', async () => {
++    const account = await createAccount(ctx);
++    await createEntry(ctx, { accountId: account.id, amountCents: 300, occurredAt: '2024-05-10' });
++    const statement = await createStatement(ctx, { accountId: account.id });
++    assert.equal(await run('statements', 'lines', statement.id), 0);
++    assert.equal(lastJson()[0].runningCents, 300);
++    assert.equal(await run('statements', 'csv', statement.id), 0);
++    const served = await ctx.app.inject({ method: 'GET', url: `/statements/${statement.id}/csv`, headers: ctx.headers });
++    assert.equal(out.at(-1), served.body);
++    assert.equal(await run('statements', 'refresh', statement.id), 0);
++    assert.equal(lastJson().id, statement.id);
++  });
++
++  it('converts an amount and refreshes a reconciliation', async () => {
++    await createExchangeRate(ctx);
++    assert.equal(await run('exchange-rates', 'convert', '--from', 'USD', '--to', 'EUR', '--amountCents', '1000', '--asOf', '2024-06-10'), 0);
++    assert.equal(lastJson().convertedCents, 901);
++    const reconciliation = await createReconciliation(ctx);
++    assert.equal(await run('reconciliations', 'refresh', reconciliation.id), 0);
++    assert.equal(lastJson().id, reconciliation.id);
++  });
++
++  it('runs one recurring rule and the due ones', async () => {
++    const rule = await createRecurringRule(ctx);
++    assert.equal(await run('recurring-rules', 'run', rule.id, '--asOf', '2024-06-03'), 0);
++    assert.equal(lastJson().created, 3);
++    await createRecurringRule(ctx, { nextRunOn: '2024-06-10' });
++    assert.equal(await run('recurring-rules', 'run-due', '--asOf', '2024-06-11'), 0);
++    assert.ok(lastJson().entriesCreated >= 1);
++  });
++
++  it('dispatches, pings and lists deliveries of a webhook', async () => {
++    ctx.app.services.webhooks.setTransport(async () => ({ status: 200 }));
++    const hook = await createWebhook(ctx, { events: ['webhook.ping'] });
++    assert.equal(await run('webhooks', 'dispatch', '--limit', '10'), 0);
++    assert.equal(lastJson().events, 0);
++    assert.equal(await run('webhooks', 'ping', hook.id), 0);
++    const ping = lastJson();
++    assert.equal(ping.status, 'delivered');
++    assert.equal(await run('webhooks', 'deliveries', hook.id, '--limit', '5'), 0);
++    assert.equal(lastJson().data[0].id, ping.id);
++  });
++
++  it('lists the attachments of one entity', async () => {
++    const entry = await createEntry(ctx);
++    const attachment = await createAttachment(ctx, { entityId: entry.id });
++    assert.equal(await run('attachments', 'by-entity', 'entry', entry.id), 0);
++    assert.deepEqual(lastJson().data.map((a: { id: string }) => a.id), [attachment.id]);
++  });
++
++  it('reports a refusal the way the existing verbs do', async () => {
++    assert.equal(await run('accounts', 'balance', '00000000-0000-4000-8000-0000000000aa'), 1);
++    const error = JSON.parse(err.at(-1)!).error;
++    assert.equal(error.status, 404);
++    assert.equal(error.code, 'not_found');
++  });
++
++  it('refuses a missing id or an unknown flag before sending a request', async () => {
++    const cases: Array<[string[], RegExp]> = [
++      [['accounts', 'balance'], /id/],
++      [['tags', 'attach', 'only-one'], /entryId/],
++      [['attachments', 'by-entity', 'entry'], /entityId/],
++      [['statements', 'csv', 'x', '--bogus', '1'], /--bogus/],
++      [['invoices', 'overdue', '--limit', '5'], /--limit/],
++      [['exchange-rates', 'convert', '--from', 'USD', '--to', 'EUR'], /amountCents/],
++      [['webhooks', 'dispatch', '--asOf', '2024-01-01'], /--asOf/],
++    ];
++    for (const [argv, pattern] of cases) {
++      assert.equal(await run(...argv), 2, argv.join(' '));
++      assert.match(err.at(-1)!, pattern);
++    }
++    assert.equal(requests, 0);
++  });
++});
+diff --git a/test/client/routes.test.ts b/test/client/routes.test.ts
+new file mode 100644
+index 0000000..c1774f3
+--- /dev/null
++++ b/test/client/routes.test.ts
+@@ -0,0 +1,124 @@
++import assert from 'node:assert/strict';
++import { afterEach, beforeEach, describe, it } from 'node:test';
++import { ClientError, type LedgerClient } from '../../src/client/index.js';
++import {
++  createAccount, createAttachment, createBudget, createEntry, createExchangeRate, createInvoice, createPayment, createReconciliation,
++  createRecurringRule, createStatement, createTag, createTestApp, createTransfer, createWebhook, type TestContext,
++} from '../helpers.js';
++import { listenAndConnect } from './listen.js';
++
++const notFound = (error: unknown): boolean => error instanceof ClientError && error.status === 404 && error.code === 'not_found';
++const missingId = '00000000-0000-4000-8000-0000000000aa';
++
++describe('client methods for the hand-written routes', () => {
++  let ctx: TestContext;
++  let client: LedgerClient;
++
++  beforeEach(async () => {
++    ctx = await createTestApp();
++    client = await listenAndConnect(ctx);
++  });
++
++  afterEach(async () => {
++    await ctx.close();
++  });
++
++  it('reads an account balance and its transfers', async () => {
++    const entry = await createEntry(ctx, { amountCents: 700 });
++    const balance = await client.accounts.balance(entry.accountId);
++    assert.equal(balance.balanceCents, 700);
++    assert.equal(balance.entryCount, 1);
++    const transfer = await createTransfer(ctx, { fromAccountId: entry.accountId });
++    const page = await client.accounts.transfers(entry.accountId, { limit: 1, offset: 0 });
++    assert.deepEqual(page.data.map((t) => t.id), [transfer.id]);
++    assert.equal(page.pagination.limit, 1);
++    await assert.rejects(client.accounts.balance(missingId), notFound);
++  });
++
++  it('attaches, lists and detaches a tag', async () => {
++    const tag = await createTag(ctx);
++    const entry = await createEntry(ctx);
++    assert.deepEqual(await client.tags.attach(tag.id, entry.id), { tagId: tag.id, entryId: entry.id });
++    assert.deepEqual(await client.tags.entries(tag.id), [entry.id]);
++    assert.equal(await client.tags.detach(tag.id, entry.id), undefined);
++    assert.deepEqual(await client.tags.entries(tag.id), []);
++    await assert.rejects(client.tags.detach(tag.id, entry.id), notFound);
++  });
++
++  it('reads budget usage and invoice balances', async () => {
++    const budget = await createBudget(ctx);
++    const usage = await client.budgets.usage(budget.id, { asOf: '2024-06-10' });
++    assert.equal(usage.budgetId, budget.id);
++    assert.equal(usage.spentCents, 0);
++    const invoice = await createInvoice(ctx);
++    assert.equal((await client.invoices.balance(invoice.id)).outstandingCents, invoice.totalCents);
++    await client.http.post(`/invoices/${invoice.id}/issue`);
++    const overdue = await client.invoices.overdue({ asOf: '2024-07-15' });
++    assert.deepEqual(overdue.map((i) => i.id), [invoice.id]);
++    assert.deepEqual(await client.invoices.overdue({ asOf: '2024-06-15' }), []);
++  });
++
++  it('settles a payment', async () => {
++    const payment = await createPayment(ctx);
++    assert.equal(payment.status, 'pending');
++    assert.equal((await client.payments.settle(payment.id)).status, 'settled');
++    await assert.rejects(client.payments.settle(payment.id), (error: unknown) => error instanceof ClientError && error.status === 409);
++  });
++
++  it('lists statement lines, exports the CSV and refreshes', async () => {
++    const account = await createAccount(ctx);
++    await createEntry(ctx, { accountId: account.id, amountCents: 300, occurredAt: '2024-05-10' });
++    const statement = await createStatement(ctx, { accountId: account.id });
++    const lines = await client.statements.lines(statement.id);
++    assert.equal(lines.length, 1);
++    assert.equal(lines[0]!.runningCents, 300);
++    const csv = await client.statements.csv(statement.id);
++    assert.equal(typeof csv, 'string');
++    assert.match(csv, /300/);
++    assert.equal((await client.statements.refresh(statement.id)).id, statement.id);
++    await assert.rejects(client.statements.csv(missingId), notFound);
++  });
++
++  it('converts an amount', async () => {
++    await createExchangeRate(ctx);
++    const conversion = await client.exchangeRates.convert({ from: 'USD', to: 'EUR', amountCents: 1000, asOf: '2024-06-10' });
++    assert.equal(conversion.convertedCents, 901);
++    await assert.rejects(client.exchangeRates.convert({ from: 'USD', to: 'JPY', amountCents: 1000 }), notFound);
++  });
++
++  it('refreshes a reconciliation', async () => {
++    const reconciliation = await createReconciliation(ctx);
++    assert.equal((await client.reconciliations.refresh(reconciliation.id)).id, reconciliation.id);
++  });
++
++  it('runs one recurring rule and the due ones', async () => {
++    const rule = await createRecurringRule(ctx);
++    const run = await client.recurringRules.run(rule.id, { asOf: '2024-06-03' });
++    assert.equal(run.created, 3);
++    const second = await createRecurringRule(ctx, { nextRunOn: '2024-06-10' });
++    const due = await client.recurringRules.runDue({ asOf: '2024-06-11' });
++    assert.equal(due.rules >= 1, true);
++    assert.equal(second.active, true);
++    await assert.rejects(client.recurringRules.run(missingId), notFound);
++  });
++
++  it('dispatches, pings and lists deliveries of a webhook', async () => {
++    ctx.app.services.webhooks.setTransport(async () => ({ status: 200 }));
++    const hook = await createWebhook(ctx, { events: ['webhook.ping'] });
++    assert.deepEqual(await client.webhooks.dispatch({ limit: 10 }), { events: 0, deliveries: 0, delivered: 0, failed: 0 });
++    const ping = await client.webhooks.ping(hook.id);
++    assert.equal(ping.status, 'delivered');
++    const page = await client.webhooks.deliveries(hook.id, { limit: 5 });
++    assert.deepEqual(page.data.map((d) => d.id), [ping.id]);
++    await assert.rejects(client.webhooks.ping(missingId), notFound);
++  });
++
++  it('lists the attachments of one entity', async () => {
++    const entry = await createEntry(ctx);
++    const attachment = await createAttachment(ctx, { entityId: entry.id });
++    await createAttachment(ctx);
++    const page = await client.attachments.byEntity('entry', entry.id, { limit: 10 });
++    assert.deepEqual(page.data.map((a) => a.id), [attachment.id]);
++    assert.equal(page.pagination.total, 1);
++  });
++});

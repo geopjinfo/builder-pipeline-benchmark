@@ -1,0 +1,612 @@
+diff --git a/README.md b/README.md
+index 472eb39..a243f54 100644
+--- a/README.md
++++ b/README.md
+@@ -107,6 +107,8 @@ npm run report -- budgets --format text
+ npm run ops -- migrate --db data/ledger.db
+ npm run ops -- export --db data/ledger.db --out backup.jsonl
+ npm run ops -- seed --db data/demo.db
++npm run ops -- verify-statements --db data/ledger.db
++npm run ops -- repair-statements --db data/ledger.db
+ ```
+ 
+ ## Development
+diff --git a/docs/CONVENTIONS.md b/docs/CONVENTIONS.md
+index 2f4bab0..83c05e6 100644
+--- a/docs/CONVENTIONS.md
++++ b/docs/CONVENTIONS.md
+@@ -81,6 +81,14 @@ A missing or unknown key is 401 before any permission check. The 401 body never
+   in the document with the same method, path and `x-permission`; `test/api/openapi.test.ts` compares the two.
+ - Each `README.md` route table, this document and the two catalogues are the public contract. Code wins when they
+   disagree, and the document is then fixed in the same change.
++- A closed statement freezes its period for its account (first and last day included): any write that adds,
++  changes or removes an entry of that account dated inside it is refused with `period_closed`. This holds for every
++  writer of entries (entries, transfers, payment settlement) because the entry repository enforces it. The recurring
++  run skips such occurrences, moves the rule past them and counts them (`skipped`, `entriesSkipped`).
++- A statement closes only once its period has ended (last day before the service's current date), and a closed
++  statement cannot be deleted; both are `invalid_transition`.
++- `ledger-ops verify-statements` lists closed statements whose stored totals differ from their entries (exit 1 when
++  any); `repair-statements` rewrites those totals and records a `statement.repaired` audit row for each.
+ 
+ ## 8. Code style
+ 
+diff --git a/docs/ERROR_CODES.md b/docs/ERROR_CODES.md
+index 58c93bf..01b1170 100644
+--- a/docs/ERROR_CODES.md
++++ b/docs/ERROR_CODES.md
+@@ -15,6 +15,7 @@ a new code is added there first.
+ | `duplicate_name` | 409 | A row with that name exists | `{ resource, name }` |
+ | `has_dependents` | 409 | Other rows point at the row to delete | `{ <label>: count }` |
+ | `invalid_transition` | 409 | The state machine does not allow the move | `{ resource, from, to }` |
++| `period_closed` | 409 | An entry of the account would be added, changed or removed inside the period of a closed statement | `{ statementId, periodStart, periodEnd }` |
+ | `period_overlap` | 409 | A statement period overlaps another of the same account | `{ resource, overlappingId }` |
+ | `currency_mismatch` | 422 | Two sides of a movement are in different currencies | `{ left, right }` |
+ | `insufficient_funds` | 422 | A strict account would go negative | `{ accountId, balanceCents, amountCents }` |
+@@ -25,6 +26,7 @@ a new code is added there first.
+ 
+ Rules:
+ 
++- Closing a statement before its period has ended, and deleting a closed statement, are `invalid_transition`.
+ - Prefer the specific code. `conflict` is for cases the table does not name yet; when a case repeats, give it a code.
+ - 4xx bodies may carry details that help the caller fix the request. 5xx bodies carry none.
+ - Every response, including errors, carries `x-request-id`.
+diff --git a/src/modules/entries/repository.ts b/src/modules/entries/repository.ts
+index 46464f1..a09a509 100644
+--- a/src/modules/entries/repository.ts
++++ b/src/modules/entries/repository.ts
+@@ -4,6 +4,8 @@ import type { Page, PageResult } from '../../core/schemas.js';
+ import type { CreateEntryInput, UpdateEntryInput } from './schema.js';
+ import type { Clock } from '../../shared/clock.js';
+ import { systemClock } from '../../shared/clock.js';
++import { PeriodClosedError } from '../../shared/errors.js';
++import { findClosedStatement } from '../statements/repository.js';
+ 
+ export interface Entry {
+   id: string;
+@@ -87,6 +89,7 @@ export class EntryRepository {
+   ) {}
+ 
+   create(input: CreateEntryInput): Entry {
++    this.assertPeriodOpen(input.accountId, input.occurredAt);
+     const now = this.clock.now().toISOString();
+     const entry: Entry = {
+       id: randomUUID(),
+@@ -149,6 +152,8 @@ export class EntryRepository {
+     if (!existing) {
+       return undefined;
+     }
++    this.assertPeriodOpen(existing.accountId, existing.occurredAt);
++    this.assertPeriodOpen(input.accountId ?? existing.accountId, input.occurredAt ?? existing.occurredAt);
+     const next: Entry = {
+       ...existing,
+       accountId: input.accountId ?? existing.accountId,
+@@ -173,10 +178,21 @@ export class EntryRepository {
+   }
+ 
+   delete(id: string): boolean {
++    const existing = this.findById(id);
++    if (existing) {
++      this.assertPeriodOpen(existing.accountId, existing.occurredAt);
++    }
+     const result = execute(this.db, 'DELETE FROM entries WHERE id = ?', [id]);
+     return result.changes > 0;
+   }
+ 
++  assertPeriodOpen(accountId: string, date: string): void {
++    const closed = findClosedStatement(this.db, accountId, date);
++    if (closed) {
++      throw new PeriodClosedError(closed.id, closed.periodStart, closed.periodEnd);
++    }
++  }
++
+   count(): number {
+     const row = queryOne<{ count: number }>(this.db, 'SELECT COUNT(*) AS count FROM entries');
+     return Number(row?.count ?? 0);
+diff --git a/src/modules/recurring-rules/jobs.ts b/src/modules/recurring-rules/jobs.ts
+index d8c8e66..7b2a84d 100644
+--- a/src/modules/recurring-rules/jobs.ts
++++ b/src/modules/recurring-rules/jobs.ts
+@@ -11,7 +11,7 @@ export function registerRecurringJobs(queue: JobQueue, context: JobContext): voi
+   queue.register(materializeJobType, async (payload: { asOf?: string }) => {
+     const asOf = payload.asOf ?? context.clock.now().toISOString().slice(0, 10);
+     const result = context.services.recurringRules.runDue(asOf, { kind: 'job', id: materializeJobType }, null);
+-    context.logger.info('recurring rules materialized', { asOf, rules: result.rules, entriesCreated: result.entriesCreated });
++    context.logger.info('recurring rules materialized', { asOf, rules: result.rules, entriesCreated: result.entriesCreated, entriesSkipped: result.entriesSkipped });
+     return result;
+   });
+ }
+diff --git a/src/modules/recurring-rules/service.ts b/src/modules/recurring-rules/service.ts
+index d2f8ad1..82f5345 100644
+--- a/src/modules/recurring-rules/service.ts
++++ b/src/modules/recurring-rules/service.ts
+@@ -12,6 +12,7 @@ import { nextOccurrence } from './cadence.js';
+ export interface MaterializeResult {
+   ruleId: string;
+   created: number;
++  skipped: number;
+   nextRunOn: string;
+ }
+ 
+@@ -19,6 +20,7 @@ export interface RunDueResult {
+   asOf: string;
+   rules: number;
+   entriesCreated: number;
++  entriesSkipped: number;
+ }
+ export interface RecurringRuleServiceDeps {
+   db: Database;
+@@ -122,9 +124,19 @@ export class RecurringRuleService {
+   materialize(id: string, asOf: string, actor: Actor, requestId: string | null): MaterializeResult {
+     let rule = this.get(id);
+     let created = 0;
++    let skipped = 0;
+     while (rule.active && rule.nextRunOn <= asOf) {
+       const current = rule;
++      const closed = this.deps.repos.statements.closedCovering(current.accountId, current.nextRunOn);
+       rule = transaction(this.deps.db, () => {
++        if (closed) {
++          const moved = this.deps.repos.recurringRules.advance(current.id, nextOccurrence(current.nextRunOn, current.cadence), current.nextRunOn);
++          if (!moved) {
++            throw new NotFoundError('RecurringRule', current.id);
++          }
++          this.deps.audit.record({ actor, action: 'recurring-rule.skipped', entityType: 'recurring-rule', entityId: current.id, after: { statementId: closed.id, occurredAt: current.nextRunOn }, requestId });
++          return moved;
++        }
+         const entry = this.deps.repos.entries.create({
+           accountId: current.accountId,
+           amountCents: current.amountCents,
+@@ -140,18 +152,25 @@ export class RecurringRuleService {
+         this.deps.audit.record({ actor, action: 'recurring-rule.materialized', entityType: 'recurring-rule', entityId: current.id, after: { entryId: entry.id, occurredAt: current.nextRunOn }, requestId });
+         return advanced;
+       });
+-      created += 1;
++      if (closed) {
++        skipped += 1;
++      } else {
++        created += 1;
++      }
+     }
+-    return { ruleId: id, created, nextRunOn: rule.nextRunOn };
++    return { ruleId: id, created, skipped, nextRunOn: rule.nextRunOn };
+   }
+ 
+   /** Runs every due rule. The job and the run-due route both call this. */
+   runDue(asOf: string, actor: Actor, requestId: string | null): RunDueResult {
+     const due = this.deps.repos.recurringRules.due(asOf);
+     let entriesCreated = 0;
++    let entriesSkipped = 0;
+     for (const rule of due) {
+-      entriesCreated += this.materialize(rule.id, asOf, actor, requestId).created;
++      const result = this.materialize(rule.id, asOf, actor, requestId);
++      entriesCreated += result.created;
++      entriesSkipped += result.skipped;
+     }
+-    return { asOf, rules: due.length, entriesCreated };
++    return { asOf, rules: due.length, entriesCreated, entriesSkipped };
+   }
+ }
+diff --git a/src/modules/statements/repository.ts b/src/modules/statements/repository.ts
+index da9e4f6..e0dcfdd 100644
+--- a/src/modules/statements/repository.ts
++++ b/src/modules/statements/repository.ts
+@@ -87,6 +87,11 @@ function buildWhere(filter: StatementFilter): { clause: string; params: unknown[
+   return { clause, params };
+ }
+ 
++export function findClosedStatement(db: Database, accountId: string, date: string): Statement | undefined {
++  const row = queryOne<StatementRow>(db, `SELECT ${columns} FROM statements WHERE account_id = ? AND status = 'closed' AND period_start <= ? AND period_end >= ? LIMIT 1`, [accountId, date, date]);
++  return row ? toStatement(row) : undefined;
++}
++
+ export class StatementRepository {
+   constructor(
+     private readonly db: Database,
+@@ -201,6 +206,14 @@ export class StatementRepository {
+     return { openingCents, closingCents: openingCents + Number(inside?.total ?? 0), entryCount: Number(inside?.count ?? 0) };
+   }
+ 
++  closedCovering(accountId: string, date: string): Statement | undefined {
++    return findClosedStatement(this.db, accountId, date);
++  }
++
++  listClosed(): Statement[] {
++    return queryAll<StatementRow>(this.db, `SELECT ${columns} FROM statements WHERE status = 'closed' ORDER BY period_start, created_at, id`).map(toStatement);
++  }
++
+   overlapping(accountId: string, periodStart: string, periodEnd: string): Statement | undefined {
+     const row = queryOne<StatementRow>(this.db, `SELECT ${columns} FROM statements WHERE account_id = ? AND period_start <= ? AND period_end >= ? LIMIT 1`, [accountId, periodEnd, periodStart]);
+     return row ? toStatement(row) : undefined;
+diff --git a/src/modules/statements/service.ts b/src/modules/statements/service.ts
+index 7af2c56..1f2f96c 100644
+--- a/src/modules/statements/service.ts
++++ b/src/modules/statements/service.ts
+@@ -81,6 +81,9 @@ export class StatementService {
+ 
+   delete(id: string, actor: Actor, requestId: string | null): void {
+     const existing = this.get(id);
++    if (existing.status === 'closed') {
++      throw new InvalidTransitionError('Statement', existing.status, 'deleted');
++    }
+ 
+     transaction(this.deps.db, () => {
+       this.deps.repos.statements.delete(id);
+@@ -95,6 +98,9 @@ export class StatementService {
+     if (!(allowed[to] ?? []).includes(existing.status)) {
+       throw new InvalidTransitionError('Statement', existing.status, to);
+     }
++    if (existing.periodEnd >= this.deps.clock.now().toISOString().slice(0, 10)) {
++      throw new InvalidTransitionError('Statement', existing.status, to);
++    }
+     return transaction(this.deps.db, () => {
+       const updated = this.deps.repos.statements.setStatus(id, to, to === 'closed' ? this.deps.clock.now().toISOString() : existing.closedAt);
+       if (!updated) {
+diff --git a/src/ops/cli.ts b/src/ops/cli.ts
+index 01faa34..fe7ff0e 100644
+--- a/src/ops/cli.ts
++++ b/src/ops/cli.ts
+@@ -6,6 +6,7 @@ import { migrations, pendingMigrations, runMigrations } from '../core/migrations
+ import { silentLogger } from '../shared/logger.js';
+ import { exportToString, importLines, tableCounts } from './export.js';
+ import { seedDemo } from './seed.js';
++import { repairStatements, verifyStatements } from './statements.js';
+ 
+ /**
+  * Operator commands on a database file: `ledger-ops <command> --db <path>`.
+@@ -15,6 +16,8 @@ import { seedDemo } from './seed.js';
+  *   import --in f      load JSON lines into the database (--truncate to replace)
+  *   seed               fill an empty database with demo data
+  *   issue-key --name n --role r   issue an API key and print the secret once
++ *   verify-statements  list closed statements whose totals differ from their entries (exit 1 when any)
++ *   repair-statements  rewrite the totals of those statements and audit each
+  */
+ export interface OpsIo {
+   stdout: (text: string) => void;
+@@ -23,7 +26,7 @@ export interface OpsIo {
+   now?: () => Date;
+ }
+ 
+-export const opsCommands = ['migrate', 'status', 'export', 'import', 'seed', 'issue-key'] as const;
++export const opsCommands = ['migrate', 'status', 'export', 'import', 'seed', 'issue-key', 'verify-statements', 'repair-statements'] as const;
+ export type OpsCommand = (typeof opsCommands)[number];
+ 
+ export class OpsUsageError extends Error {
+@@ -75,6 +78,8 @@ export function opsUsage(): string {
+     '  import --in <file>           load JSON lines (--truncate replaces existing rows)',
+     '  seed                         fill an empty database with demo data',
+     '  issue-key --name n [--role r]  issue an API key (admin, operator or viewer)',
++    '  verify-statements            list closed statements with stale totals (exit 1 when any)',
++    '  repair-statements            rewrite the stale totals from the entries and audit each',
+   ].join('\n');
+ }
+ 
+@@ -165,6 +170,15 @@ export async function runOpsCli(argv: string[], io: OpsIo): Promise<number> {
+         }
+         return 0;
+       }
++      case 'verify-statements': {
++        const result = verifyStatements(db);
++        io.stdout(JSON.stringify(result, null, 2) + '\n');
++        return result.stale.length === 0 ? 0 : 1;
++      }
++      case 'repair-statements': {
++        io.stdout(JSON.stringify(repairStatements(db, io.now ? io.now : undefined), null, 2) + '\n');
++        return 0;
++      }
+       default: {
+         const unreachable: never = parsed.command;
+         throw new Error(`Unknown command ${String(unreachable)}`);
+diff --git a/src/ops/statements.ts b/src/ops/statements.ts
+new file mode 100644
+index 0000000..3353fe9
+--- /dev/null
++++ b/src/ops/statements.ts
+@@ -0,0 +1,49 @@
++import { transaction, type Database } from '../core/db.js';
++import { AuditLog } from '../core/audit.js';
++import { StatementRepository, type Statement, type StatementTotals } from '../modules/statements/repository.js';
++import type { Clock } from '../shared/clock.js';
++import { systemClock } from '../shared/clock.js';
++
++export interface StaleStatement {
++  statementId: string;
++  accountId: string;
++  periodStart: string;
++  periodEnd: string;
++  stored: StatementTotals;
++  computed: StatementTotals;
++}
++
++function storedTotals(statement: Statement): StatementTotals {
++  return { openingCents: statement.openingCents, closingCents: statement.closingCents, entryCount: statement.entryCount };
++}
++
++function findStale(repo: StatementRepository): { checked: number; stale: { statement: Statement; row: StaleStatement }[] } {
++  const closed = repo.listClosed();
++  const stale = closed.flatMap((statement) => {
++    const stored = storedTotals(statement);
++    const computed = repo.totals(statement.accountId, statement.periodStart, statement.periodEnd);
++    const same = stored.openingCents === computed.openingCents && stored.closingCents === computed.closingCents && stored.entryCount === computed.entryCount;
++    const row = { statementId: statement.id, accountId: statement.accountId, periodStart: statement.periodStart, periodEnd: statement.periodEnd, stored, computed };
++    return same ? [] : [{ statement, row }];
++  });
++  return { checked: closed.length, stale };
++}
++
++export function verifyStatements(db: Database): { checked: number; stale: StaleStatement[] } {
++  const { checked, stale } = findStale(new StatementRepository(db));
++  return { checked, stale: stale.map((item) => item.row) };
++}
++
++export function repairStatements(db: Database, now?: () => Date): { checked: number; repaired: StaleStatement[] } {
++  const clock: Clock = now ? { ...systemClock, now } : systemClock;
++  const repo = new StatementRepository(db, clock);
++  const audit = new AuditLog(db, clock);
++  return transaction(db, () => {
++    const { checked, stale } = findStale(repo);
++    for (const { statement, row } of stale) {
++      const after = repo.setTotals(statement.id, row.computed);
++      audit.record({ actor: { kind: 'system', id: 'ledger-ops' }, action: 'statement.repaired', entityType: 'statement', entityId: statement.id, before: statement, after, requestId: null });
++    }
++    return { checked, repaired: stale.map((item) => item.row) };
++  });
++}
+diff --git a/src/shared/errors.ts b/src/shared/errors.ts
+index cc01fe8..aed8a2c 100644
+--- a/src/shared/errors.ts
++++ b/src/shared/errors.ts
+@@ -12,6 +12,7 @@ export const errorCatalogue = {
+   duplicate_name: { status: 409, meaning: 'A resource with that name already exists' },
+   has_dependents: { status: 409, meaning: 'The resource is referenced by other rows and cannot be deleted' },
+   invalid_transition: { status: 409, meaning: 'The state machine does not allow this transition' },
++  period_closed: { status: 409, meaning: 'The entry falls in the period of a closed statement of its account' },
+   period_overlap: { status: 409, meaning: 'A period-bound resource overlaps an existing one' },
+   currency_mismatch: { status: 422, meaning: 'The currencies of the two sides differ' },
+   insufficient_funds: { status: 422, meaning: 'The account would go below its allowed balance' },
+@@ -119,6 +120,12 @@ export class PeriodOverlapError extends AppError {
+   }
+ }
+ 
++export class PeriodClosedError extends AppError {
++  constructor(statementId: string, periodStart: string, periodEnd: string) {
++    super('period_closed', `period ${periodStart}..${periodEnd} is closed by statement ${statementId}`, { statementId, periodStart, periodEnd });
++  }
++}
++
+ export class CurrencyMismatchError extends AppError {
+   constructor(left: string, right: string) {
+     super('currency_mismatch', `currencies differ: ${left} and ${right}`, { left, right });
+diff --git a/test/integration/invoice-lifecycle.test.ts b/test/integration/invoice-lifecycle.test.ts
+index 71e9c1a..deb16b7 100644
+--- a/test/integration/invoice-lifecycle.test.ts
++++ b/test/integration/invoice-lifecycle.test.ts
+@@ -46,6 +46,7 @@ describe('invoice lifecycle', () => {
+ 
+     const statement = await createStatement(ctx, { accountId: checking.id, periodStart: '2024-06-01', periodEnd: '2024-06-30' });
+     assert.deepEqual([statement.openingCents, statement.closingCents, statement.entryCount], [0, 10000, 2]);
++    ctx.clock.set(new Date('2024-07-01T09:00:00.000Z'));
+     assert.equal((await post(`/statements/${statement.id}/close`)).statusCode, 200);
+ 
+     const reconciliation = await createReconciliation(ctx, { accountId: checking.id, statementId: statement.id, asOf: '2024-06-30', expectedCents: 10000 });
+diff --git a/test/modules/closed-periods.test.ts b/test/modules/closed-periods.test.ts
+new file mode 100644
+index 0000000..e333fb4
+--- /dev/null
++++ b/test/modules/closed-periods.test.ts
+@@ -0,0 +1,195 @@
++import assert from 'node:assert/strict';
++import { afterEach, beforeEach, describe, it } from 'node:test';
++import type { LightMyRequestResponse } from 'fastify';
++import { execute } from '../../src/core/db.js';
++import { runOpsCli } from '../../src/ops/cli.js';
++import { createAccount, createEntry, createInvoice, createPayment, createRecurringRule, createStatement, createTestApp, type TestContext } from '../helpers.js';
++
++describe('closed periods', () => {
++  let ctx: TestContext;
++  let accountId: string;
++  let statementId: string;
++
++  const send = async (method: 'POST' | 'PATCH' | 'DELETE', url: string, payload?: unknown): Promise<LightMyRequestResponse> =>
++    await ctx.app.inject({ method, url, headers: ctx.headers, ...(payload === undefined ? {} : { payload: payload as object }) });
++
++  const entryPayload = (overrides: Record<string, unknown> = {}) => ({ accountId, amountCents: 100, category: 'misc', occurredAt: '2024-05-10', ...overrides });
++
++  const assertClosed = (response: LightMyRequestResponse) => {
++    assert.equal(response.statusCode, 409);
++    const body = response.json().error;
++    assert.equal(body.code, 'period_closed');
++    assert.deepEqual(body.details, { statementId, periodStart: '2024-05-01', periodEnd: '2024-05-31' });
++  };
++
++  const entryCount = () => ctx.app.repos.entries.count();
++
++  beforeEach(async () => {
++    ctx = await createTestApp();
++    accountId = (await createAccount(ctx)).id;
++  });
++
++  afterEach(async () => {
++    await ctx.close();
++  });
++
++  describe('with a closed May statement', () => {
++    let inside: string;
++
++    beforeEach(async () => {
++      inside = (await createEntry(ctx, { accountId, amountCents: 500, occurredAt: '2024-05-15' })).id;
++      statementId = (await createStatement(ctx, { accountId })).id;
++      assert.equal((await send('POST', `/statements/${statementId}/close`)).statusCode, 200);
++    });
++
++    it('refuses new entries on the first and last day and accepts the days around it', async () => {
++      assertClosed(await send('POST', '/entries', entryPayload({ occurredAt: '2024-05-01' })));
++      assertClosed(await send('POST', '/entries', entryPayload({ occurredAt: '2024-05-31' })));
++      assert.equal((await send('POST', '/entries', entryPayload({ occurredAt: '2024-04-30' }))).statusCode, 201);
++      assert.equal((await send('POST', '/entries', entryPayload({ occurredAt: '2024-06-01' }))).statusCode, 201);
++      const other = await createAccount(ctx);
++      assert.equal((await send('POST', '/entries', entryPayload({ accountId: other.id }))).statusCode, 201);
++    });
++
++    it('writes nothing of a batch that holds one closed row', async () => {
++      const before = entryCount();
++      assertClosed(await send('POST', '/entries/batch', [entryPayload({ occurredAt: '2024-06-02' }), entryPayload()]));
++      assert.equal(entryCount(), before);
++    });
++
++    it('refuses updates and deletes of entries in the period and moves into it', async () => {
++      assertClosed(await send('PATCH', `/entries/${inside}`, { memo: 'x' }));
++      assertClosed(await send('PATCH', `/entries/${inside}`, { amountCents: 1 }));
++      assertClosed(await send('DELETE', `/entries/${inside}`));
++      const outside = (await createEntry(ctx, { accountId, occurredAt: '2024-06-10' })).id;
++      assertClosed(await send('PATCH', `/entries/${outside}`, { occurredAt: '2024-05-20' }));
++      const elsewhere = await createAccount(ctx);
++      const moving = (await createEntry(ctx, { accountId: elsewhere.id, occurredAt: '2024-05-20' })).id;
++      assertClosed(await send('PATCH', `/entries/${moving}`, { accountId }));
++      assert.equal((await send('PATCH', `/entries/${outside}`, { occurredAt: '2024-06-11' })).statusCode, 200);
++    });
++
++    it('refuses a transfer dated in the period of either account and writes nothing', async () => {
++      const other = await createAccount(ctx, { allowNegative: true });
++      const transfers = ctx.app.repos.transfers.count();
++      const before = entryCount();
++      assertClosed(await send('POST', '/transfers', { fromAccountId: other.id, toAccountId: accountId, amountCents: 100, occurredAt: '2024-05-20' }));
++      const source = await createAccount(ctx, { allowNegative: true });
++      assertClosed(await send('POST', '/transfers', { fromAccountId: accountId, toAccountId: source.id, amountCents: 100, occurredAt: '2024-05-20' }));
++      assert.equal(ctx.app.repos.transfers.count(), transfers);
++      assert.equal(entryCount(), before);
++    });
++
++    it('leaves a payment pending when its date is in the period', async () => {
++      const invoice = await createInvoice(ctx, { totalCents: 5000 });
++      const payment = await createPayment(ctx, { invoiceId: invoice.id, accountId, amountCents: 1000, paidOn: '2024-05-20' });
++      assertClosed(await send('POST', `/payments/${payment.id}/settle`));
++      const after = await ctx.app.inject({ method: 'GET', url: `/payments/${payment.id}`, headers: ctx.headers });
++      assert.equal(after.json().status, 'pending');
++    });
++
++    it('keeps the totals equal to the lines', async () => {
++      await send('POST', '/entries', entryPayload());
++      const statement = (await ctx.app.inject({ method: 'GET', url: `/statements/${statementId}`, headers: ctx.headers })).json();
++      const lines = (await ctx.app.inject({ method: 'GET', url: `/statements/${statementId}/lines`, headers: ctx.headers })).json().data;
++      assert.equal(statement.entryCount, lines.length);
++      assert.equal(statement.closingCents, lines.at(-1).runningCents);
++    });
++
++    it('skips the occurrence in the closed period and moves the rule on', async () => {
++      const rule = await createRecurringRule(ctx, { accountId, cadence: 'monthly', nextRunOn: '2024-05-10' });
++      const before = entryCount();
++      const run = await ctx.app.inject({ method: 'POST', url: '/recurring-rules/run-due?asOf=2024-06-15', headers: ctx.headers });
++      assert.equal(run.statusCode, 200);
++      assert.deepEqual(run.json(), { asOf: '2024-06-15', rules: 1, entriesCreated: 1, entriesSkipped: 1 });
++      assert.equal(entryCount(), before + 1);
++      assert.equal(ctx.app.repos.recurringRules.findById(rule.id)?.nextRunOn, '2024-07-10');
++    });
++
++    it('reports skipped when running one rule', async () => {
++      const rule = await createRecurringRule(ctx, { accountId, cadence: 'monthly', nextRunOn: '2024-05-10' });
++      const run = await ctx.app.inject({ method: 'POST', url: `/recurring-rules/${rule.id}/run?asOf=2024-05-20`, headers: ctx.headers });
++      assert.deepEqual(run.json(), { ruleId: rule.id, created: 0, skipped: 1, nextRunOn: '2024-06-10' });
++    });
++
++    it('cannot be deleted', async () => {
++      const response = await send('DELETE', `/statements/${statementId}`);
++      assert.equal(response.statusCode, 409);
++      assert.equal(response.json().error.code, 'invalid_transition');
++      assert.equal((await ctx.app.inject({ method: 'GET', url: `/statements/${statementId}`, headers: ctx.headers })).statusCode, 200);
++    });
++  });
++
++  it('accepts entries inside an open statement period', async () => {
++    await createStatement(ctx, { accountId });
++    assert.equal((await send('POST', '/entries', entryPayload())).statusCode, 201);
++  });
++
++  it('refuses to close a statement before its period has ended', async () => {
++    const statement = await createStatement(ctx, { accountId, periodStart: '2024-06-01', periodEnd: '2024-06-15' });
++    const early = await send('POST', `/statements/${statement.id}/close`);
++    assert.equal(early.statusCode, 409);
++    assert.equal(early.json().error.code, 'invalid_transition');
++    assert.equal(ctx.app.repos.statements.findById(statement.id)?.status, 'open');
++    ctx.clock.set(new Date('2024-06-16T00:00:00.000Z'));
++    assert.equal((await send('POST', `/statements/${statement.id}/close`)).statusCode, 200);
++  });
++
++  describe('operator commands', () => {
++    let out: string[];
++
++    const run = (command: string) => {
++      const handle = new Proxy(ctx.db, {
++        get: (target, key) => (key === 'close' ? () => undefined : typeof Reflect.get(target, key) === 'function' ? Reflect.get(target, key).bind(target) : Reflect.get(target, key)),
++      });
++      return runOpsCli([command], { stdout: (t) => out.push(t), stderr: (t) => out.push(t), openDatabase: () => handle, now: () => new Date('2024-06-20T00:00:00.000Z') });
++    };
++
++    beforeEach(async () => {
++      out = [];
++      await createEntry(ctx, { accountId, amountCents: 500, occurredAt: '2024-05-15' });
++      statementId = (await createStatement(ctx, { accountId })).id;
++      await send('POST', `/statements/${statementId}/close`);
++      await createStatement(ctx, { accountId, periodStart: '2024-07-01', periodEnd: '2024-07-31' });
++    });
++
++    it('verifies clean and stale statements', async () => {
++      assert.equal(await run('verify-statements'), 0);
++      assert.deepEqual(JSON.parse(out.at(-1)!), { checked: 1, stale: [] });
++      execute(ctx.db, "INSERT INTO entries (id, account_id, amount_cents, category, memo, occurred_at, counterparty_id, created_at, updated_at) VALUES ('e1', ?, 250, 'late', NULL, '2024-05-31', NULL, 'now', 'now')", [accountId]);
++      assert.equal(await run('verify-statements'), 1);
++      assert.deepEqual(JSON.parse(out.at(-1)!), {
++        checked: 1,
++        stale: [
++          {
++            statementId,
++            accountId,
++            periodStart: '2024-05-01',
++            periodEnd: '2024-05-31',
++            stored: { openingCents: 0, closingCents: 500, entryCount: 1 },
++            computed: { openingCents: 0, closingCents: 750, entryCount: 2 },
++          },
++        ],
++      });
++    });
++
++    it('repairs stale statements once and audits them', async () => {
++      execute(ctx.db, "INSERT INTO entries (id, account_id, amount_cents, category, memo, occurred_at, counterparty_id, created_at, updated_at) VALUES ('e1', ?, 250, 'late', NULL, '2024-05-31', NULL, 'now', 'now')", [accountId]);
++      const code = await run('repair-statements');
++      assert.equal(code, 0, out.join());
++      const first = JSON.parse(out.at(-1)!);
++      assert.equal(first.checked, 1);
++      assert.equal(first.repaired.length, 1);
++      const repaired = ctx.app.repos.statements.findById(statementId)!;
++      assert.deepEqual([repaired.status, repaired.closingCents, repaired.entryCount], ['closed', 750, 2]);
++      const rows = ctx.app.audit.forEntity('statement', statementId).filter((row) => row.action === 'statement.repaired');
++      assert.equal(rows.length, 1);
++      assert.equal((rows[0]!.before as { closingCents: number }).closingCents, 500);
++      assert.equal((rows[0]!.after as { closingCents: number }).closingCents, 750);
++      assert.equal(await run('repair-statements'), 0);
++      assert.deepEqual(JSON.parse(out.at(-1)!), { checked: 1, repaired: [] });
++      assert.equal(ctx.app.audit.forEntity('statement', statementId).filter((row) => row.action === 'statement.repaired').length, 1);
++      assert.equal(await run('verify-statements'), 0);
++    });
++  });
++});
+diff --git a/test/modules/recurring-rules.test.ts b/test/modules/recurring-rules.test.ts
+index 774bbb0..467488d 100644
+--- a/test/modules/recurring-rules.test.ts
++++ b/test/modules/recurring-rules.test.ts
+@@ -120,7 +120,7 @@ describe('recurring-rules routes', () => {
+     const account = await createAccount(ctx);
+     const rule = await createRecurringRule(ctx, { accountId: account.id, cadence: 'monthly', nextRunOn: '2024-04-01', amountCents: -120000, category: 'rent' });
+     const run = await ctx.app.inject({ method: 'POST', url: `/recurring-rules/${rule.id}/run`, headers: ctx.headers });
+-    assert.deepEqual(run.json(), { ruleId: rule.id, created: 3, nextRunOn: '2024-07-01' });
++    assert.deepEqual(run.json(), { ruleId: rule.id, created: 3, skipped: 0, nextRunOn: '2024-07-01' });
+     const entries = await ctx.app.inject({ method: 'GET', url: `/entries?accountId=${account.id}`, headers: ctx.headers });
+     assert.deepEqual(entries.json().data.map((row: { occurredAt: string }) => row.occurredAt), ['2024-06-01', '2024-05-01', '2024-04-01']);
+     const after = await ctx.app.inject({ method: 'GET', url: `/recurring-rules/${rule.id}`, headers: ctx.headers });
+@@ -136,7 +136,7 @@ describe('recurring-rules routes', () => {
+     await createRecurringRule(ctx, { accountId: account.id, cadence: 'weekly', nextRunOn: '2024-06-10', active: false });
+     await createRecurringRule(ctx, { accountId: account.id, cadence: 'daily', nextRunOn: '2024-07-01' });
+     const run = await ctx.app.inject({ method: 'POST', url: '/recurring-rules/run-due', headers: ctx.headers });
+-    assert.deepEqual(run.json(), { asOf: '2024-06-15', rules: 1, entriesCreated: 1 });
++    assert.deepEqual(run.json(), { asOf: '2024-06-15', rules: 1, entriesCreated: 1, entriesSkipped: 0 });
+   });
+ 
+   it('clamps the day of month in a short month', async () => {

@@ -47,6 +47,8 @@ export function readCells(batchDir) {
         cell.cacheTokens = num(a.n_cache_tokens);
         cell.outputTokens = num(a.n_output_tokens);
         cell.error = r.exception_info?.exception_type || null;
+        cell.commits = intFile(join(jobsDir, job, trial, 'agent', 'commits.txt'));
+        cell.uncommitted = intFile(join(jobsDir, job, trial, 'agent', 'uncommitted.txt'));
       }
       runs.set(key, cell);
     }
@@ -65,6 +67,8 @@ function rewardOf(r) {
   return typeof v === 'number' ? v : v == null ? null : Number(v);
 }
 const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+// agent/commits.txt and agent/uncommitted.txt: written by the agent class on a bed that grades the committed diff
+const intFile = (file) => { if (!existsSync(file)) return null; const n = parseInt(readFileSync(file, 'utf8').trim(), 10); return Number.isFinite(n) ? n : null; };
 
 // xorshift32 for the bootstrap: seeded so a reader gets the same interval from the same cells.
 function rng(seed) {
@@ -108,6 +112,9 @@ export function compute(allCells, manifest) {
       meanCostUsd: costs.length ? costs.reduce((a, b) => a + b, 0) / costs.length : null,
       totalCostUsd: costs.reduce((a, b) => a + b, 0),
       errors: mine.filter((c) => c.error).length,
+      // a bed that grades commits: cells that ended with no commit past the base, and cells with changes left uncommitted
+      noCommit: mine.some((c) => c.commits !== null) ? mine.filter((c) => c.commits === 0).length : null,
+      leftUncommitted: mine.some((c) => c.uncommitted !== null) ? mine.filter((c) => c.uncommitted > 0).length : null,
       verdictSources: mine.reduce((acc, c) => ((acc[c.verdictSource] = (acc[c.verdictSource] || 0) + 1), acc), {}),
     };
   }
@@ -144,6 +151,9 @@ export function compute(allCells, manifest) {
         resolved: solved, graded: seed1Base.length,
         verdict: solved > maxSolved ? 'saturated' : seed1Base.length < of ? 'incomplete' : 'valid' };
     })();
+  const second = manifest?.secondaryArm || null;
+  const secondTasks = second ? perTask.filter((t) => t[second]?.resolved != null && t[base]?.resolved != null && t[second].n && t[base].n) : [];
+  const pt43 = second ? bootstrapMean(secondTasks.map((t) => t[second].resolved - t[base].resolved)) : null;
   const rules = manifest?.keepRules || [];
   const costRule = rules.find((r) => r.id === 'PT40')?.max ?? 1.3;
   const planned = [
@@ -153,6 +163,8 @@ export function compute(allCells, manifest) {
     { id: 'PT40', test: `${kit} over ${base} cost ratio on the same tasks (keep: at most ${costRule})`, ratio, ...costRatioBoot,
       verdict: ratio === null ? 'no cells' : ratio <= costRule ? 'met' : 'missed' },
   ];
+  if (second) planned.push({ id: 'PT43', test: `${second} minus ${base}, resolved per task (paired, ${secondTasks.length} tasks; informative)`, ...pt43,
+    verdict: !secondTasks.length ? 'no cells' : pt43.lo > 0 ? `benefit for ${second}` : pt43.hi < 0 ? `loss for ${second}` : 'no evidence (interval includes 0)' });
   return { batch: manifest?.batch || 'public-01', generatedAt: new Date().toISOString(), arms, seeds, tasks: tasks.length, cells: cells.length, screen, perArm, perTask, planned,
     outcome: screenOutcome(screen, manifest) ?? outcome(planned, kit, base, manifest?.outcomeRule || (manifest?.bedValidity?.continueWhenSaturated ? 'continue' : 'public-01')) };
 }
@@ -215,9 +227,13 @@ export function render(stats) {
   if (stats.screen) L.push('## Screening pass (not part of the tests)', '', `${stats.screen.cells} cells, ${stats.screen.graded} graded, plain Claude Code resolved ${stats.screen.resolved}; ${stats.screen.failed.length} failing tasks; ${fmt(stats.screen.costUsd, 2)} USD.`, '');
   L.push('## Per arm', '', '| Arm | Cells | Graded | Resolved | Rate | Mean USD | Total USD | Errors | Verdict source |', '|---|---|---|---|---|---|---|---|---|');
   for (const [arm, a] of Object.entries(stats.perArm)) L.push(`| ${arm} | ${a.cells} | ${a.graded} | ${a.resolved} | ${fmt(a.resolvedRate, 2)} | ${fmt(a.meanCostUsd, 2)} | ${fmt(a.totalCostUsd, 2)} | ${a.errors} | ${JSON.stringify(a.verdictSources)} |`);
+  if (Object.values(stats.perArm).some((a) => a.noCommit !== null)) {
+    L.push('', 'Commits (the bed grades the committed diff): cells with no commit past the base, and cells that left changes uncommitted.', '', '| Arm | No commit | Left uncommitted |', '|---|---|---|');
+    for (const [arm, a] of Object.entries(stats.perArm)) L.push(`| ${arm} | ${a.noCommit ?? '—'} | ${a.leftUncommitted ?? '—'} |`);
+  }
   L.push('', '## Planned tests', '', '| Id | Test | Statistic | Verdict |', '|---|---|---|---|');
   for (const p of stats.planned) {
-    const stat = p.id === 'PT41' ? `${p.resolved} of ${p.graded}` : p.id === 'PT39' ? `mean ${fmt(p.mean, 3)} [${fmt(p.lo, 3)}, ${fmt(p.hi, 3)}]` : `${fmt(p.ratio, 2)} [${fmt(p.lo, 2)}, ${fmt(p.hi, 2)}]`;
+    const stat = p.id === 'PT41' ? `${p.resolved} of ${p.graded}` : p.id === 'PT39' || p.id === 'PT43' ? `mean ${fmt(p.mean, 3)} [${fmt(p.lo, 3)}, ${fmt(p.hi, 3)}]` : `${fmt(p.ratio, 2)} [${fmt(p.lo, 2)}, ${fmt(p.hi, 2)}]`;
     L.push(`| ${p.id} | ${p.test} | ${stat} | ${p.verdict} |`);
   }
   L.push('', '## Per task', '', `| Task | ${stats.arms.map((a) => `${a} resolved | ${a} USD`).join(' | ')} |`, `|---|${stats.arms.map(() => '---|---').join('|')}|`);

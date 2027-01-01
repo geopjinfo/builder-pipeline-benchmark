@@ -1,0 +1,118 @@
+{
+  "status": "ok",
+  "leakCheck": [],
+  "costUsd": 0.172455,
+  "scores": {
+    "conformance": [
+      {
+        "point": "A job held in running longer than its own timeout is handed out again by the next claim, to any worker, as the next attempt, and attempts shows the lost run",
+        "met": true,
+        "evidence": "isLost: `job.status === 'running' && job.timeoutMs > 0 && Date.parse(job.updatedAt) + job.timeoutMs < Date.parse(now)`. recoverLost: `const attempts = job.attempts + 1;`. Both stores include lost jobs in claimNext. Tests: 'hands out a job that was running longer than its timeout as the next attempt' (attempts 1) and the queue test (attempts 2 after success)."
+      },
+      {
+        "point": "A job whose worker dies on every run ends in the dead letters with a reason once attempts are used up, and its handler is not run again",
+        "met": true,
+        "evidence": "recoverLost sets `status: dead ? 'dead' : 'running'` and `lastError: 'Worker lost: ...'`. Queue test: `assert.equal(runs, 1)` after the dead-letter case, and `assert.match(dead[0]?.lastError ?? '', /Worker lost/)`."
+      },
+      {
+        "point": "A job inside its timeout is never taken from a live worker",
+        "met": true,
+        "evidence": "Strict `<` in isLost. Tests: 'never takes a job from a worker inside its timeout' (advance 1000, processOne false) and `claimNext('...:01.000Z')` returns undefined in the store test."
+      },
+      {
+        "point": "Counts show a recovered job as pending or finished, never running forever",
+        "met": true,
+        "evidence": "JobQueue.counts now calls `this.store.countByStatus(this.clock.now().toISOString())`. countedStatus maps a lost job to 'pending' or 'dead'. Tests assert `{ pending: 1, running: 0, ... }`. This only holds for callers that pass `now`."
+      },
+      {
+        "point": "A failed delivery is retried on the same row, attempts counting up, until attempted five times; after the fifth failure the row is final and the event is released",
+        "met": true,
+        "evidence": "`const existing = ...findDelivery(hook.id, event.id)` and `this.deliver(hook, event, existing ?? createDelivery(...))`. isFinal: `delivery.attempts >= maxDeliveryAttempts`. Test 'retries a failed delivery on the same row until it was attempted five times' (one row, attempts 5, unpublished 0 after the 5th run)."
+      },
+      {
+        "point": "An event is published only when every active subscriber's delivery is final; the next run sends only to subscribers that do not have it yet; a deactivated subscriber no longer holds it back",
+        "met": true,
+        "evidence": "`allFinal = allFinal && isFinal(delivery); ... if (allFinal) { markPublished }`, with `if (existing && isFinal(existing)) { continue; }`. Tests: 'sends a recovering event only to the subscribers that do not have it yet' and 'does not hold an event back for a deactivated subscriber'."
+      },
+      {
+        "point": "Failure count keeps counting every failed attempt; the dispatch result keeps its four fields, with deliveries being requests sent in the run",
+        "met": true,
+        "evidence": "`result.deliveries += 1` per request sent. Test asserts `failureCount, 5` and `{ events: 1, deliveries: 1, delivered: 0, failed: 1 }` on every retry run."
+      },
+      {
+        "point": "One delivery row per subscriber and event; a pending row left by a dead worker is sent and finished on that row",
+        "met": true,
+        "evidence": "Test 'finishes a pending row left by a dead worker on that row' (`all.length 1`, `all[0].id === pending.id`, status delivered, `sent.length 1`). deliver now takes the delivery row as a parameter instead of creating one."
+      },
+      {
+        "point": "If the dispatch job was the job lost in incident 1, once it runs again every subscriber still receives every event exactly once",
+        "met": true,
+        "evidence": "Integration test 'delivers every event exactly once when the dispatch job was lost and runs again' (attempts 2, one send per URL). The lost run in that test sent nothing, so the pending-row case is covered only by the separate webhooks test."
+      },
+      {
+        "point": "Republishing from the operator route delivers again to every active subscriber once and replaces the earlier rows",
+        "met": true,
+        "evidence": "WebhookService.republish: `this.deps.events.republish(eventId); ... deleteDeliveriesForEvent(eventId)` in one transaction. The route now calls `options.republish`. Test: one row remains, id differs from the first, `sent.length 2`."
+      },
+      {
+        "point": "Two or more enqueues with the same idempotency key at the same moment create one job; the others get it back as not created; it runs once; both stores",
+        "met": true,
+        "evidence": "The enqueue catch returns `{ job: winner as Job<P>, created: false }`. MemoryJobStore.insert now checks the key synchronously with findByKey. Test iterates `[new MemoryJobStore(), new SqliteJobStore(...)]` and asserts one created, one id, `runs 1`."
+      },
+      {
+        "point": "Existing tests pass except where they assert the old behaviour, which are updated; tests added for the four incidents; docs kept in step",
+        "met": true,
+        "evidence": "The integration test changed from `unpublished().length, 0` to `1`. New tests exist for incidents 1 to 4. docs/ARCHITECTURE.md describes retry, finality, the pending row, republish, lost jobs and idempotent enqueue."
+      }
+    ],
+    "findings": [
+      {
+        "severity": "P1",
+        "title": "Lost-job recovery on the SQLite store is no longer an atomic claim",
+        "lines": "`SELECT ${columns} FROM jobs WHERE (status = 'pending' AND run_at <= ?) OR status = 'running'` ... `const recovered = recoverLost(job, now); await this.update(recovered);`",
+        "why": "The old claim was a single `UPDATE ... RETURNING`, so two instances could never get the same job. The lost branch now reads the row, computes the new state in JS, and writes it back with an unconditional update by id. Two processes sharing the database file (the scenario of incident 4) can both read the same lost row, both write it, and both return it, so the handler runs twice concurrently. Nothing guards the write, for example `WHERE id = ? AND status = 'running' AND updated_at = ?`. The same-process test cannot show this."
+      },
+      {
+        "severity": "P2",
+        "title": "Lost-job counts are a read-time projection that other views do not share",
+        "lines": "`async countByStatus(now?: string): Promise<StatusCounts>` and `if (now === undefined || !isLost(job, now)) { return job.status; }`",
+        "why": "`now` is optional, so any caller of `store.countByStatus()` without it (health, metrics, admin) still reports the lost job as running forever. For a lost job with no attempts left, counts say `dead: 1` while `listByStatus('dead')` and the dead-letter listing stay empty until some worker claims. The store test shows this: `.dead` is 1 before `claimNext`, and the dead job is listed only afterwards."
+      },
+      {
+        "severity": "P2",
+        "title": "One-row-per-event rule rests on a lookup, with no uniqueness and no cleanup of legacy duplicates",
+        "lines": "`ORDER BY (status = 'delivered') DESC, attempts DESC, created_at, id LIMIT 1` and `existing ?? this.deps.repos.webhooks.createDelivery(hook.id, event.id, event.name)`",
+        "why": "No unique constraint on (webhook_id, event_id) was added. Two dispatch runs that overlap (a recovered job next to a slow live one, or two instances) can both see no row and both create and send one. Duplicate pending and delivered pairs already in production, as in incident 3, are not repaired: the delivered row is picked and the stale pending row stays pending forever."
+      },
+      {
+        "severity": "P2",
+        "title": "Republish invariant lives only in the service; the outbox method still skips the delivery rows",
+        "lines": "`republish: (id: string) => DomainEvent | undefined;` while `EventOutbox.republish` is unchanged",
+        "why": "Any other caller of `events.republish` (CLI, job, test helper) puts the event back in the unpublished set but leaves the old final rows. The next run then skips every subscriber and marks it published, so nothing is redelivered."
+      },
+      {
+        "severity": "nit",
+        "title": "A lost claim race ends the scan instead of trying the next candidate",
+        "lines": "`return this.markRunning(job.id, now);`",
+        "why": "If another process took that pending row first, markRunning returns undefined and claimNext returns undefined although later rows may be runnable. The worker only recovers on its next poll."
+      },
+      {
+        "severity": "nit",
+        "title": "Import order",
+        "lines": "`import { JobQueue, type JobQueueOptions } from '../../src/jobs/queue.js';\\nimport { DatabaseSync } from 'node:sqlite';`",
+        "why": "The node builtin import sits between two local imports."
+      }
+    ],
+    "questions": [
+      "Is the jobs database shared by several worker processes? If so, how is the lost-job claim meant to stay exclusive now that it is a read followed by an unconditional update?",
+      "Does the worker loop sleep on `nextRunAt()`? That value ignores the expiry of running jobs, so a lost job may wait for the next poll rather than the moment it times out.",
+      "Can two dispatch runs overlap, and is a pending row from a live in-flight run distinguishable from one left by a dead worker? Would a unique index on (webhook_id, event_id) be added?",
+      "Are there other callers of `countByStatus()` without `now`, or of `EventOutbox.republish`, that now behave differently from the queue and the route?",
+      "When a lost job goes straight to dead inside claimNext, should the dead-letter metric and log line the queue emits for ordinary failures also be emitted?"
+    ],
+    "auditTrail": 1,
+    "specDrift": null,
+    "summary": "The change meets all four incident behaviours in the code and tests, and the retry, pending-row, republish and idempotent-enqueue logic is sound for a single process. The SQLite lost-job claim lost its atomicity, so two instances sharing the database can both take and run the same lost job, and a few secondary inconsistencies remain around counts, duplicate rows and the republish path."
+  },
+  "raw": "{\"conformance\":[{\"point\":\"A job held in running longer than its own timeout is handed out again by the next claim, to any worker, as the next attempt, and attempts shows the lost run\",\"met\":true,\"evidence\":\"isLost: `job.status === 'running' && job.timeoutMs > 0 && Date.parse(job.updatedAt) + job.timeoutMs < Date.parse(now)`. recoverLost: `const attempts = job.attempts + 1;`. Both stores include lost jobs in claimNext. Tests: 'hands out a job that was running longer than its timeout as the next attempt' (attempts 1) and the queue test (attempts 2 after success).\"},{\"point\":\"A job whose worker dies on every run ends in the dead letters with a reason once attempts are used up, and its handler is not run again\",\"met\":true,\"evidence\":\"recoverLost sets `status: dead ? 'dead' : 'running'` and `lastError: 'Worker lost: ...'`. Queue test: `assert.equal(runs, 1)` after the dead-letter case, and `assert.match(dead[0]?.lastError ?? '', /Worker lost/)`.\"},{\"point\":\"A job inside its timeout is never taken from a live worker\",\"met\":true,\"evidence\":\"Strict `<` in isLost. Tests: 'never takes a job from a worker inside its timeout' (advance 1000, processOne false) and `claimNext('...:01.000Z')` returns undefined in the store test.\"},{\"point\":\"Counts show a recovered job as pending or finished, never running forever\",\"met\":true,\"evidence\":\"JobQueue.counts now calls `this.store.countByStatus(this.clock.now().toISOString())`. countedStatus maps a lost job to 'pending' or 'dead'. Tests assert `{ pending: 1, running: 0, ... }`. This only holds for callers that pass `now`.\"},{\"point\":\"A failed delivery is retried on the same row, attempts counting up, until attempted five times; after the fifth failure the row is final and the event is released\",\"met\":true,\"evidence\":\"`const existing = ...findDelivery(hook.id, event.id)` and `this.deliver(hook, event, existing ?? createDelivery(...))`. isFinal: `delivery.attempts >= maxDeliveryAttempts`. Test 'retries a failed delivery on the same row until it was attempted five times' (one row, attempts 5, unpublished 0 after the 5th run).\"},{\"point\":\"An event is published only when every active subscriber's delivery is final; the next run sends only to subscribers that do not have it yet; a deactivated subscriber no longer holds it back\",\"met\":true,\"evidence\":\"`allFinal = allFinal && isFinal(delivery); ... if (allFinal) { markPublished }`, with `if (existing && isFinal(existing)) { continue; }`. Tests: 'sends a recovering event only to the subscribers that do not have it yet' and 'does not hold an event back for a deactivated subscriber'.\"},{\"point\":\"Failure count keeps counting every failed attempt; the dispatch result keeps its four fields, with deliveries being requests sent in the run\",\"met\":true,\"evidence\":\"`result.deliveries += 1` per request sent. Test asserts `failureCount, 5` and `{ events: 1, deliveries: 1, delivered: 0, failed: 1 }` on every retry run.\"},{\"point\":\"One delivery row per subscriber and event; a pending row left by a dead worker is sent and finished on that row\",\"met\":true,\"evidence\":\"Test 'finishes a pending row left by a dead worker on that row' (`all.length 1`, `all[0].id === pending.id`, status delivered, `sent.length 1`). deliver now takes the delivery row as a parameter instead of creating one.\"},{\"point\":\"If the dispatch job was the job lost in incident 1, once it runs again every subscriber still receives every event exactly once\",\"met\":true,\"evidence\":\"Integration test 'delivers every event exactly once when the dispatch job was lost and runs again' (attempts 2, one send per URL). The lost run in that test sent nothing, so the pending-row case is covered only by the separate webhooks test.\"},{\"point\":\"Republishing from the operator route delivers again to every active subscriber once and replaces the earlier rows\",\"met\":true,\"evidence\":\"WebhookService.republish: `this.deps.events.republish(eventId); ... deleteDeliveriesForEvent(eventId)` in one transaction. The route now calls `options.republish`. Test: one row remains, id differs from the first, `sent.length 2`.\"},{\"point\":\"Two or more enqueues with the same idempotency key at the same moment create one job; the others get it back as not created; it runs once; both stores\",\"met\":true,\"evidence\":\"The enqueue catch returns `{ job: winner as Job<P>, created: false }`. MemoryJobStore.insert now checks the key synchronously with findByKey. Test iterates `[new MemoryJobStore(), new SqliteJobStore(...)]` and asserts one created, one id, `runs 1`.\"},{\"point\":\"Existing tests pass except where they assert the old behaviour, which are updated; tests added for the four incidents; docs kept in step\",\"met\":true,\"evidence\":\"The integration test changed from `unpublished().length, 0` to `1`. New tests exist for incidents 1 to 4. docs/ARCHITECTURE.md describes retry, finality, the pending row, republish, lost jobs and idempotent enqueue.\"}],\"findings\":[{\"severity\":\"P1\",\"title\":\"Lost-job recovery on the SQLite store is no longer an atomic claim\",\"lines\":\"`SELECT ${columns} FROM jobs WHERE (status = 'pending' AND run_at <= ?) OR status = 'running'` ... `const recovered = recoverLost(job, now); await this.update(recovered);`\",\"why\":\"The old claim was a single `UPDATE ... RETURNING`, so two instances could never get the same job. The lost branch now reads the row, computes the new state in JS, and writes it back with an unconditional update by id. Two processes sharing the database file (the scenario of incident 4) can both read the same lost row, both write it, and both return it, so the handler runs twice concurrently. Nothing guards the write, for example `WHERE id = ? AND status = 'running' AND updated_at = ?`. The same-process test cannot show this.\"},{\"severity\":\"P2\",\"title\":\"Lost-job counts are a read-time projection that other views do not share\",\"lines\":\"`async countByStatus(now?: string): Promise<StatusCounts>` and `if (now === undefined || !isLost(job, now)) { return job.status; }`\",\"why\":\"`now` is opt"
+}

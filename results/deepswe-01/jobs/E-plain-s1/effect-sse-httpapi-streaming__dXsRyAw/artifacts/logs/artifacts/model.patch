@@ -1,0 +1,1208 @@
+diff --git a/.changeset/httpapi-sse-endpoints.md b/.changeset/httpapi-sse-endpoints.md
+new file mode 100644
+index 000000000..3de27981d
+--- /dev/null
++++ b/.changeset/httpapi-sse-endpoints.md
+@@ -0,0 +1,5 @@
++---
++"@effect/platform": minor
++---
++
++Add server-sent events support to `HttpApi`: `HttpApiEndpoint.sse` / `isSSE`, `HttpApiSchema.withSSE` / `getSSE`, `HttpApiBuilder` `handleStream`, the new `HttpApiSSE` module, streaming client methods and `text/event-stream` OpenAPI responses.
+diff --git a/packages/platform-node/test/HttpApiSSE.test.ts b/packages/platform-node/test/HttpApiSSE.test.ts
+new file mode 100644
+index 000000000..50c0a20d2
+--- /dev/null
++++ b/packages/platform-node/test/HttpApiSSE.test.ts
+@@ -0,0 +1,103 @@
++import {
++  HttpApi,
++  HttpApiBuilder,
++  HttpApiClient,
++  HttpApiEndpoint,
++  HttpApiGroup,
++  HttpApiSchema,
++  HttpClient,
++  OpenApi
++} from "@effect/platform"
++import { NodeHttpServer } from "@effect/platform-node"
++import { assert, describe, it } from "@effect/vitest"
++import { Chunk, Context, Effect, Layer, Schema, Stream } from "effect"
++
++class Tick extends Schema.TaggedClass<Tick>()("Tick", { n: Schema.Number }) {}
++class Done extends Schema.TaggedClass<Done>()("Done", {}) {}
++class NotAllowed
++  extends Schema.TaggedError<NotAllowed>()("NotAllowed", {}, HttpApiSchema.annotations({ status: 403 }))
++{}
++
++class Counter extends Context.Tag("Counter")<Counter, { readonly start: number }>() {}
++
++const Api = HttpApi.make("api").add(
++  HttpApiGroup.make("events")
++    .add(HttpApiEndpoint.sse("ticks", "/ticks").addSuccess(Schema.Union(Tick, Done)).addError(NotAllowed))
++    .add(HttpApiEndpoint.sse("viaHandle", "/via-handle").addSuccess(Tick))
++    .add(HttpApiEndpoint.sse("withService", "/with-service").addSuccess(Tick))
++    .add(HttpApiEndpoint.get("plain", "/plain").addSuccess(Schema.Struct({ ok: Schema.Boolean })))
++)
++
++const EventsLive = HttpApiBuilder.group(Api, "events", (handlers) =>
++  handlers
++    .handleStream("ticks", () => Stream.make<Array<Tick | Done>>(new Tick({ n: 1 }), new Tick({ n: 2 }), new Done()))
++    .handle("viaHandle", () => Effect.succeed(Stream.make(new Tick({ n: 5 }))))
++    .handleStream("withService", () => Stream.fromEffect(Effect.map(Counter, ({ start }) => new Tick({ n: start }))))
++    .handle("plain", () => Effect.succeed({ ok: true })))
++
++const ServerLive = HttpApiBuilder.serve().pipe(
++  Layer.provide(HttpApiBuilder.api(Api)),
++  Layer.provide(EventsLive),
++  Layer.provide(Layer.succeed(Counter, { start: 42 })),
++  Layer.provideMerge(NodeHttpServer.layerTest)
++)
++
++describe("HttpApi SSE", () => {
++  it.effect("client receives a typed stream", () =>
++    Effect.gen(function*() {
++      const client = yield* HttpApiClient.make(Api)
++      const events = yield* client.events.ticks().pipe(Effect.flatMap(Stream.runCollect))
++      assert.deepStrictEqual(Chunk.toReadonlyArray(events), [new Tick({ n: 1 }), new Tick({ n: 2 }), new Done()])
++    }).pipe(Effect.provide(ServerLive)))
++
++  it.effect("a Stream returned from handle is converted", () =>
++    Effect.gen(function*() {
++      const client = yield* HttpApiClient.make(Api)
++      const events = yield* client.events.viaHandle().pipe(Effect.flatMap(Stream.runCollect))
++      assert.deepStrictEqual(Chunk.toReadonlyArray(events), [new Tick({ n: 5 })])
++    }).pipe(Effect.provide(ServerLive)))
++
++  it.effect("services stay available while streaming", () =>
++    Effect.gen(function*() {
++      const client = yield* HttpApiClient.make(Api)
++      const events = yield* client.events.withService().pipe(Effect.flatMap(Stream.runCollect))
++      assert.deepStrictEqual(Chunk.toReadonlyArray(events), [new Tick({ n: 42 })])
++    }).pipe(Effect.provide(ServerLive)))
++
++  it.effect("response has SSE headers", () =>
++    Effect.gen(function*() {
++      const response = yield* (yield* HttpClient.HttpClient).get("/ticks")
++      assert.strictEqual(response.status, 200)
++      assert.strictEqual(response.headers["content-type"], "text/event-stream")
++      assert.strictEqual(response.headers["cache-control"], "no-cache")
++      assert.strictEqual(response.headers["connection"], "keep-alive")
++      const text = yield* response.text
++      assert.include(text, "event: Tick\ndata: {\"n\":1,\"_tag\":\"Tick\"}\n\n")
++      assert.include(text, "event: Done\n")
++    }).pipe(Effect.provide(ServerLive)))
++
++  it.effect("error statuses fail the outer effect", () =>
++    Effect.gen(function*() {
++      const ErrApi = HttpApi.make("err").add(
++        HttpApiGroup.make("events").add(HttpApiEndpoint.sse("ticks", "/ticks").addSuccess(Tick).addError(NotAllowed))
++      )
++      const live = HttpApiBuilder.serve().pipe(
++        Layer.provide(HttpApiBuilder.api(ErrApi)),
++        Layer.provide(
++          HttpApiBuilder.group(ErrApi, "events", (handlers) => handlers.handle("ticks", () => new NotAllowed()))
++        ),
++        Layer.provideMerge(NodeHttpServer.layerTest)
++      )
++      return yield* Effect.gen(function*() {
++        const client = yield* HttpApiClient.make(ErrApi)
++        const error = yield* Effect.flip(client.events.ticks())
++        assert.deepStrictEqual(error, new NotAllowed())
++      }).pipe(Effect.provide(live))
++    }))
++
++  it("OpenApi uses text/event-stream for SSE endpoints", () => {
++    const spec = OpenApi.fromApi(Api)
++    assert.deepStrictEqual(Object.keys(spec.paths["/ticks"]!.get!.responses["200"].content!), ["text/event-stream"])
++    assert.deepStrictEqual(Object.keys(spec.paths["/plain"]!.get!.responses["200"].content!), ["application/json"])
++  })
++})
+diff --git a/packages/platform/src/HttpApiBuilder.ts b/packages/platform/src/HttpApiBuilder.ts
+index 6cf568529..67f210245 100644
+--- a/packages/platform/src/HttpApiBuilder.ts
++++ b/packages/platform/src/HttpApiBuilder.ts
+@@ -13,12 +13,13 @@ import * as Layer from "effect/Layer"
+ import * as Option from "effect/Option"
+ import * as ParseResult from "effect/ParseResult"
+ import { type Pipeable, pipeArguments } from "effect/Pipeable"
+-import type * as Predicate from "effect/Predicate"
++import * as Predicate from "effect/Predicate"
+ import type { ReadonlyRecord } from "effect/Record"
+ import * as Redacted from "effect/Redacted"
+ import * as Schema from "effect/Schema"
+ import type * as AST from "effect/SchemaAST"
+ import type { Scope } from "effect/Scope"
++import * as Stream from "effect/Stream"
+ import type { Covariant, NoInfer } from "effect/Types"
+ import { unify } from "effect/Unify"
+ import type { Cookie } from "./Cookies.js"
+@@ -30,6 +31,7 @@ import type * as HttpApiGroup from "./HttpApiGroup.js"
+ import * as HttpApiMiddleware from "./HttpApiMiddleware.js"
+ import * as HttpApiSchema from "./HttpApiSchema.js"
+ import type * as HttpApiSecurity from "./HttpApiSecurity.js"
++import * as HttpApiSSE from "./HttpApiSSE.js"
+ import * as HttpApp from "./HttpApp.js"
+ import * as HttpMethod from "./HttpMethod.js"
+ import * as HttpMiddleware from "./HttpMiddleware.js"
+@@ -254,6 +256,29 @@ export interface Handlers<
+     HttpApiEndpoint.HttpApiEndpoint.ExcludeName<Endpoints, Name>
+   >
+ 
++  /**
++   * Add the implementation for an SSE `HttpApiEndpoint` to a `Handlers` group.
++   * The handler returns a `Stream` of events that is sent as server-sent events.
++   */
++  handleStream<Name extends HttpApiEndpoint.HttpApiEndpoint.Name<Endpoints>, R1>(
++    name: Name,
++    handler: HttpApiEndpoint.HttpApiEndpoint.HandlerStreamWithName<Endpoints, Name, E, R1>,
++    options?: { readonly uninterruptible?: boolean | undefined } | undefined
++  ): Handlers<
++    E,
++    Provides,
++    | R
++    | Exclude<
++      HttpApiEndpoint.HttpApiEndpoint.ExcludeProvided<
++        Endpoints,
++        Name,
++        R1 | HttpApiEndpoint.HttpApiEndpoint.ContextWithName<Endpoints, Name>
++      >,
++      Provides
++    >,
++    HttpApiEndpoint.HttpApiEndpoint.ExcludeName<Endpoints, Name>
++  >
++
+   /**
+    * Add the implementation for an `HttpApiEndpoint` to a `Handlers` group.
+    * This version of the api allows you to return the full response object.
+@@ -413,6 +438,18 @@ const HandlersProto = {
+       }) as any
+     })
+   },
++  handleStream(
++    this: Handlers<any, any, any, HttpApiEndpoint.HttpApiEndpoint.Any>,
++    name: string,
++    handler: (request: any) => Stream.Stream<any, any, any>,
++    options?: { readonly uninterruptible?: boolean | undefined } | undefined
++  ) {
++    return (this as Handlers<any, any, any, any>).handle(
++      name,
++      (request: any) => Effect.succeed(handler(request)),
++      options
++    )
++  },
+   handleRaw(
+     this: Handlers<any, any, any, HttpApiEndpoint.HttpApiEndpoint.Any>,
+     name: string,
+@@ -662,6 +699,7 @@ const handlerToRoute = (
+     : Option.map(endpoint.payloadSchema, Schema.decodeUnknown)
+   const decodeHeaders = Option.map(endpoint.headersSchema, Schema.decodeUnknown)
+   const encodeSuccess = Schema.encode(makeSuccessSchema(endpoint.successSchema))
++  const encodeEvent = endpoint.isSSE ? HttpApiSSE.makeUnionEventEncoder(endpoint.successSchema) : undefined
+   return HttpRouter.makeRoute(
+     endpoint.method,
+     endpoint.path,
+@@ -696,7 +734,16 @@ const handlerToRoute = (
+           request.urlParams = yield* Schema.decodeUnknown(schema)(normalizeUrlParams(urlParams, schema.ast))
+         }
+         const response = yield* handler(request)
+-        return HttpServerResponse.isServerResponse(response) ? response : yield* encodeSuccess(response)
++        if (HttpServerResponse.isServerResponse(response)) {
++          return response
++        }
++        if (encodeEvent !== undefined && Predicate.hasProperty(response, Stream.StreamTypeId)) {
++          return HttpApiSSE.toResponse(
++            Stream.provideContext(response as Stream.Stream<unknown, unknown>, context),
++            encodeEvent as any
++          )
++        }
++        return yield* encodeSuccess(response)
+       }).pipe(
+         Effect.catchIf(ParseResult.isParseError, HttpApiDecodeError.refailParseError)
+       )
+diff --git a/packages/platform/src/HttpApiClient.ts b/packages/platform/src/HttpApiClient.ts
+index 3c589a62e..87a267fa5 100644
+--- a/packages/platform/src/HttpApiClient.ts
++++ b/packages/platform/src/HttpApiClient.ts
+@@ -10,12 +10,14 @@ import * as ParseResult from "effect/ParseResult"
+ import type * as Predicate from "effect/Predicate"
+ import * as Schema from "effect/Schema"
+ import type * as AST from "effect/SchemaAST"
++import * as Stream from "effect/Stream"
+ import type { Simplify } from "effect/Types"
+ import * as HttpApi from "./HttpApi.js"
+ import type { HttpApiEndpoint } from "./HttpApiEndpoint.js"
+ import type { HttpApiGroup } from "./HttpApiGroup.js"
+ import type * as HttpApiMiddleware from "./HttpApiMiddleware.js"
+ import * as HttpApiSchema from "./HttpApiSchema.js"
++import * as HttpApiSSE from "./HttpApiSSE.js"
+ import * as HttpBody from "./HttpBody.js"
+ import * as HttpClient from "./HttpClient.js"
+ import * as HttpClientError from "./HttpClientError.js"
+@@ -63,6 +65,14 @@ export declare namespace Client {
+       } :
+       never
+ 
++  /**
++   * @since 1.0.0
++   * @category models
++   */
++  export type SuccessValue<Success, IsSSE extends boolean> = IsSSE extends true
++    ? Stream.Stream<Success, HttpClientError.HttpClientError | ParseResult.ParseError>
++    : Success
++
+   /**
+    * @since 1.0.0
+    * @category models
+@@ -78,12 +88,14 @@ export declare namespace Client {
+       infer _Success,
+       infer _Error,
+       infer _R,
+-      infer _RE
++      infer _RE,
++      infer _IsSSE
+     >
+   ] ? <WithResponse extends boolean = false>(
+       request: Simplify<HttpApiEndpoint.ClientRequest<_Path, _UrlParams, _Payload, _Headers, WithResponse>>
+     ) => Effect.Effect<
+-      WithResponse extends true ? [_Success, HttpClientResponse.HttpClientResponse] : _Success,
++      WithResponse extends true ? [SuccessValue<_Success, _IsSSE>, HttpClientResponse.HttpClientResponse]
++        : SuccessValue<_Success, _IsSSE>,
+       _Error | GroupError | E | HttpClientError.HttpClientError | ParseResult.ParseError,
+       R
+     > :
+@@ -174,6 +186,8 @@ const makeClient = <ApiId extends string, Groups extends HttpApiGroup.Any, ApiEr
+         successes.forEach(({ ast }, status) => {
+           decodeMap[status] = ast._tag === "None" ? responseAsVoid : schemaToResponse(ast.value)
+         })
++        const toEventStream = (response: HttpClientResponse.HttpClientResponse) =>
++          HttpApiSSE.toStream(response, HttpApiSSE.makeUnionEventDecoder(endpoint.successSchema))
+         const encodePath = endpoint.pathSchema.pipe(
+           Option.map(Schema.encodeUnknown)
+         )
+@@ -229,9 +243,15 @@ const makeClient = <ApiId extends string, Groups extends HttpApiGroup.Any, ApiEr
+             )
+           }
+           const response = yield* httpClient.execute(httpRequest)
++          const decoded = endpoint.isSSE && response.status >= 200 && response.status < 300
++            ? Effect.map(
++              Effect.context<never>(),
++              (context) => Stream.provideContext(toEventStream(response), context)
++            )
++            : decodeResponse(response)
+           const value = yield* (options.transformResponse === undefined
+-            ? decodeResponse(response)
+-            : options.transformResponse(decodeResponse(response)))
++            ? decoded
++            : options.transformResponse(decoded))
+           return request?.withResponse === true ? [value, response] : value
+         }, Effect.mapInputContext((input) => Context.merge(context, input)))
+ 
+diff --git a/packages/platform/src/HttpApiEndpoint.ts b/packages/platform/src/HttpApiEndpoint.ts
+index 7b383fd04..a15f51f11 100644
+--- a/packages/platform/src/HttpApiEndpoint.ts
++++ b/packages/platform/src/HttpApiEndpoint.ts
+@@ -62,10 +62,12 @@ export interface HttpApiEndpoint<
+   in out Success = void,
+   in out Error = never,
+   out R = never,
+-  out RE = never
++  out RE = never,
++  out IsSSE extends boolean = false
+ > extends Pipeable {
+   readonly [TypeId]: TypeId
+   readonly name: Name
++  readonly isSSE: IsSSE
+   readonly path: PathSegment
+   readonly method: Method
+   readonly pathSchema: Option.Option<Schema.Schema<Path, unknown, R>>
+@@ -96,7 +98,8 @@ export interface HttpApiEndpoint<
+     Exclude<Success, void> | Schema.Schema.Type<S>,
+     Error,
+     R | Schema.Schema.Context<S>,
+-    RE
++    RE,
++    IsSSE
+   >
+ 
+   /**
+@@ -118,7 +121,8 @@ export interface HttpApiEndpoint<
+     Success,
+     Error | Schema.Schema.Type<E>,
+     R,
+-    RE | Schema.Schema.Context<E>
++    RE | Schema.Schema.Context<E>,
++    IsSSE
+   >
+ 
+   /**
+@@ -143,7 +147,8 @@ export interface HttpApiEndpoint<
+     Success,
+     Error,
+     R | Schema.Schema.Context<P>,
+-    RE
++    RE,
++    IsSSE
+   >
+ 
+   /**
+@@ -162,7 +167,8 @@ export interface HttpApiEndpoint<
+     Success,
+     Error,
+     R | Schema.Schema.Context<Path>,
+-    RE
++    RE,
++    IsSSE
+   >
+ 
+   /**
+@@ -180,7 +186,8 @@ export interface HttpApiEndpoint<
+     Success,
+     Error,
+     R | Schema.Schema.Context<Path>,
+-    RE
++    RE,
++    IsSSE
+   >
+ 
+   /**
+@@ -199,7 +206,8 @@ export interface HttpApiEndpoint<
+     Success,
+     Error,
+     R | Schema.Schema.Context<H>,
+-    RE
++    RE,
++    IsSSE
+   >
+ 
+   /**
+@@ -207,7 +215,7 @@ export interface HttpApiEndpoint<
+    */
+   prefix(
+     prefix: PathSegment
+-  ): HttpApiEndpoint<Name, Method, Path, UrlParams, Payload, Headers, Success, Error, R, RE>
++  ): HttpApiEndpoint<Name, Method, Path, UrlParams, Payload, Headers, Success, Error, R, RE, IsSSE>
+ 
+   /**
+    * Add an `HttpApiMiddleware` to the endpoint.
+@@ -222,7 +230,8 @@ export interface HttpApiEndpoint<
+     Success,
+     Error | HttpApiMiddleware.HttpApiMiddleware.Error<I>,
+     R | I,
+-    RE | HttpApiMiddleware.HttpApiMiddleware.ErrorContext<I>
++    RE | HttpApiMiddleware.HttpApiMiddleware.ErrorContext<I>,
++    IsSSE
+   >
+ 
+   /**
+@@ -231,14 +240,14 @@ export interface HttpApiEndpoint<
+   annotate<I, S>(
+     tag: Context.Tag<I, S>,
+     value: S
+-  ): HttpApiEndpoint<Name, Method, Path, UrlParams, Payload, Headers, Success, Error, R, RE>
++  ): HttpApiEndpoint<Name, Method, Path, UrlParams, Payload, Headers, Success, Error, R, RE, IsSSE>
+ 
+   /**
+    * Merge the annotations of the endpoint with the provided context.
+    */
+   annotateContext<I>(
+     context: Context.Context<I>
+-  ): HttpApiEndpoint<Name, Method, Path, UrlParams, Payload, Headers, Success, Error, R, RE>
++  ): HttpApiEndpoint<Name, Method, Path, UrlParams, Payload, Headers, Success, Error, R, RE, IsSSE>
+ }
+ 
+ /**
+@@ -259,7 +268,9 @@ export declare namespace HttpApiEndpoint {
+    * @since 1.0.0
+    * @category models
+    */
+-  export interface AnyWithProps extends HttpApiEndpoint<string, HttpMethod, any, any, any, any, any, any, any> {}
++  export interface AnyWithProps
++    extends HttpApiEndpoint<string, HttpMethod, any, any, any, any, any, any, any, any, any>
++  {}
+ 
+   /**
+    * @since 1.0.0
+@@ -275,7 +286,8 @@ export declare namespace HttpApiEndpoint {
+     infer _Success,
+     infer _Error,
+     infer _R,
+-    infer _RE
++    infer _RE,
++    infer _IsSSE
+   > ? _Name
+     : never
+ 
+@@ -293,7 +305,8 @@ export declare namespace HttpApiEndpoint {
+     infer _Success,
+     infer _Error,
+     infer _R,
+-    infer _RE
++    infer _RE,
++    infer _IsSSE
+   > ? _Success
+     : never
+ 
+@@ -311,7 +324,8 @@ export declare namespace HttpApiEndpoint {
+     infer _Success,
+     infer _Error,
+     infer _R,
+-    infer _RE
++    infer _RE,
++    infer _IsSSE
+   > ? _Error
+     : never
+ 
+@@ -329,7 +343,8 @@ export declare namespace HttpApiEndpoint {
+     infer _Success,
+     infer _Error,
+     infer _R,
+-    infer _RE
++    infer _RE,
++    infer _IsSSE
+   > ? _Path
+     : never
+ 
+@@ -347,7 +362,8 @@ export declare namespace HttpApiEndpoint {
+     infer _Success,
+     infer _Error,
+     infer _R,
+-    infer _RE
++    infer _RE,
++    infer _IsSSE
+   > ? _UrlParams
+     : never
+ 
+@@ -365,10 +381,17 @@ export declare namespace HttpApiEndpoint {
+     infer _Success,
+     infer _Error,
+     infer _R,
+-    infer _RE
++    infer _RE,
++    infer _IsSSE
+   > ? _Payload
+     : never
+ 
++  /**
++   * @since 1.0.0
++   * @category models
++   */
++  export type IsSSE<Endpoint extends Any> = Endpoint extends { readonly isSSE: infer S } ? S : false
++
+   /**
+    * @since 1.0.0
+    * @category models
+@@ -383,7 +406,8 @@ export declare namespace HttpApiEndpoint {
+     infer _Success,
+     infer _Error,
+     infer _R,
+-    infer _RE
++    infer _RE,
++    infer _IsSSE
+   > ? _Headers
+     : never
+ 
+@@ -401,7 +425,8 @@ export declare namespace HttpApiEndpoint {
+     infer _Success,
+     infer _Error,
+     infer _R,
+-    infer _RE
++    infer _RE,
++    infer _IsSSE
+   > ?
+       & ([_Path] extends [never] ? {} : { readonly path: _Path })
+       & ([_UrlParams] extends [never] ? {} : { readonly urlParams: _UrlParams })
+@@ -427,7 +452,8 @@ export declare namespace HttpApiEndpoint {
+     infer _Success,
+     infer _Error,
+     infer _R,
+-    infer _RE
++    infer _RE,
++    infer _IsSSE
+   > ?
+       & ([_Path] extends [never] ? {} : { readonly path: _Path })
+       & ([_UrlParams] extends [never] ? {} : { readonly urlParams: _UrlParams })
+@@ -467,7 +493,8 @@ export declare namespace HttpApiEndpoint {
+     infer _Success,
+     infer _Error,
+     infer _R,
+-    infer _RE
++    infer _RE,
++    infer _IsSSE
+   > ? _R
+     : never
+ 
+@@ -485,7 +512,8 @@ export declare namespace HttpApiEndpoint {
+     infer _Success,
+     infer _Error,
+     infer _R,
+-    infer _RE
++    infer _RE,
++    infer _IsSSE
+   > ? _RE
+     : never
+ 
+@@ -495,7 +523,13 @@ export declare namespace HttpApiEndpoint {
+    */
+   export type Handler<Endpoint extends Any, E, R> = (
+     request: Types.Simplify<Request<Endpoint>>
+-  ) => Effect<Success<Endpoint> | HttpServerResponse, Error<Endpoint> | E, R>
++  ) => Effect<
++    | Success<Endpoint>
++    | HttpServerResponse
++    | (IsSSE<Endpoint> extends true ? Stream.Stream<Success<Endpoint>, Error<Endpoint> | E, R> : never),
++    Error<Endpoint> | E,
++    R
++  >
+ 
+   /**
+    * @since 1.0.0
+@@ -505,6 +539,24 @@ export declare namespace HttpApiEndpoint {
+     request: Types.Simplify<RequestRaw<Endpoint>>
+   ) => Effect<Success<Endpoint> | HttpServerResponse, Error<Endpoint> | E, R>
+ 
++  /**
++   * @since 1.0.0
++   * @category models
++   */
++  export type HandlerStream<Endpoint extends Any, E, R> = (
++    request: Types.Simplify<Request<Endpoint>>
++  ) => Stream.Stream<Success<Endpoint>, Error<Endpoint> | E, R>
++
++  /**
++   * @since 1.0.0
++   * @category models
++   */
++  export type HandlerStreamWithName<Endpoints extends Any, Name extends string, E, R> = HandlerStream<
++    WithName<Endpoints, Name>,
++    E,
++    R
++  >
++
+   /**
+    * @since 1.0.0
+    * @category models
+@@ -645,7 +697,8 @@ export declare namespace HttpApiEndpoint {
+     infer _Success,
+     infer _Error,
+     infer _R,
+-    infer _RE
++    infer _RE,
++    infer _IsSSE
+   > ? HttpApiEndpoint<
+       _Name,
+       _Method,
+@@ -656,7 +709,8 @@ export declare namespace HttpApiEndpoint {
+       _Success,
+       _Error | E,
+       _R,
+-      _RE | R
++      _RE | R,
++      _IsSSE
+     > :
+     never
+ 
+@@ -674,7 +728,8 @@ export declare namespace HttpApiEndpoint {
+     infer _Success,
+     infer _Error,
+     infer _R,
+-    infer _RE
++    infer _RE,
++    infer _IsSSE
+   > ? HttpApiEndpoint<
+       _Name,
+       _Method,
+@@ -685,7 +740,8 @@ export declare namespace HttpApiEndpoint {
+       _Success,
+       _Error | HttpApiMiddleware.HttpApiMiddleware.Error<R>,
+       _R | R,
+-      _RE | HttpApiMiddleware.HttpApiMiddleware.ErrorContext<R>
++      _RE | HttpApiMiddleware.HttpApiMiddleware.ErrorContext<R>,
++      _IsSSE
+     > :
+     never
+ 
+@@ -729,7 +785,7 @@ export declare namespace HttpApiEndpoint {
+    * @since 1.0.0
+    * @category models
+    */
+-  export type Constructor<Name extends string, Method extends HttpMethod> = <
++  export type Constructor<Name extends string, Method extends HttpMethod, IsSSE extends boolean = false> = <
+     const Schemas extends ReadonlyArray<Schema.Schema.Any | Schema.PropertySignature.Any>
+   >(
+     segments: TemplateStringsArray,
+@@ -743,7 +799,9 @@ export declare namespace HttpApiEndpoint {
+     never,
+     void,
+     never,
+-    Schema.Schema.Context<Schemas[number]>
++    Schema.Schema.Context<Schemas[number]>,
++    never,
++    IsSSE
+   >
+ }
+ 
+@@ -837,9 +895,11 @@ const makeProto = <
+   Success,
+   Error,
+   R,
+-  RE
++  RE,
++  IsSSE extends boolean
+ >(options: {
+   readonly name: Name
++  readonly isSSE: IsSSE
+   readonly path: PathSegment
+   readonly method: Method
+   readonly pathSchema: Option.Option<Schema.Schema<Path, unknown, R>>
+@@ -850,14 +910,14 @@ const makeProto = <
+   readonly errorSchema: Schema.Schema<Error, unknown, RE>
+   readonly annotations: Context.Context<never>
+   readonly middlewares: ReadonlySet<HttpApiMiddleware.TagClassAny>
+-}): HttpApiEndpoint<Name, Method, Path, Payload, Headers, Success, Error, R, RE> =>
++}): HttpApiEndpoint<Name, Method, Path, Payload, Headers, Success, Error, R, RE, IsSSE> =>
+   Object.assign(Object.create(Proto), options)
+ 
+ /**
+  * @since 1.0.0
+  * @category constructors
+  */
+-export const make = <Method extends HttpMethod>(method: Method): {
++const makeWith = <Method extends HttpMethod>(method: Method, isSSE: boolean): {
+   <const Name extends string>(name: Name): HttpApiEndpoint.Constructor<Name, Method>
+   <const Name extends string>(name: Name, path: PathSegment): HttpApiEndpoint<Name, Method>
+ } =>
+@@ -865,6 +925,7 @@ export const make = <Method extends HttpMethod>(method: Method): {
+     if (args.length === 1) {
+       return makeProto({
+         name,
++        isSSE,
+         path: args[0],
+         method,
+         pathSchema: Option.none(),
+@@ -897,6 +958,7 @@ export const make = <Method extends HttpMethod>(method: Method): {
+       }
+       return makeProto({
+         name,
++        isSSE,
+         path,
+         method,
+         pathSchema,
+@@ -911,6 +973,37 @@ export const make = <Method extends HttpMethod>(method: Method): {
+     }
+   }) as any
+ 
++/**
++ * @since 1.0.0
++ * @category constructors
++ */
++export const make = <Method extends HttpMethod>(method: Method): {
++  <const Name extends string>(name: Name): HttpApiEndpoint.Constructor<Name, Method>
++  <const Name extends string>(name: Name, path: PathSegment): HttpApiEndpoint<Name, Method>
++} => makeWith(method, false)
++
++/**
++ * Define a `GET` endpoint that responds with a stream of server-sent events.
++ * Each success schema describes the type of a single event.
++ *
++ * @since 1.0.0
++ * @category constructors
++ */
++export const sse: {
++  <const Name extends string>(name: Name): HttpApiEndpoint.Constructor<Name, "GET", true>
++  <const Name extends string>(
++    name: Name,
++    path: PathSegment
++  ): HttpApiEndpoint<Name, "GET", never, never, never, never, void, never, never, never, true>
++} = makeWith("GET", true) as any
++
++/**
++ * @since 1.0.0
++ * @category guards
++ */
++export const isSSE = (u: unknown): u is HttpApiEndpoint<any, any, any, any, any, any, any, any, any, any, true> =>
++  isHttpApiEndpoint(u) && (u as any).isSSE === true
++
+ /**
+  * @since 1.0.0
+  * @category constructors
+diff --git a/packages/platform/src/HttpApiSSE.ts b/packages/platform/src/HttpApiSSE.ts
+new file mode 100644
+index 000000000..f6463f82f
+--- /dev/null
++++ b/packages/platform/src/HttpApiSSE.ts
+@@ -0,0 +1,225 @@
++/**
++ * @since 1.0.0
++ */
++import * as Effect from "effect/Effect"
++import * as Option from "effect/Option"
++import type * as ParseResult from "effect/ParseResult"
++import * as Schema from "effect/Schema"
++import * as AST from "effect/SchemaAST"
++import * as Stream from "effect/Stream"
++import type * as HttpClientError from "./HttpClientError.js"
++import type * as HttpClientResponse from "./HttpClientResponse.js"
++import * as HttpServerResponse from "./HttpServerResponse.js"
++
++/**
++ * @since 1.0.0
++ * @category models
++ */
++export interface SSEMessage {
++  readonly data: string
++  readonly event?: string | undefined
++  readonly id?: string | undefined
++  readonly retry?: number | undefined
++}
++
++/**
++ * @since 1.0.0
++ * @category encoding
++ */
++export const formatMessage = (msg: SSEMessage): string => {
++  let out = ""
++  if (msg.event !== undefined) out += `event: ${msg.event}\n`
++  if (msg.id !== undefined) out += `id: ${msg.id}\n`
++  if (msg.retry !== undefined) out += `retry: ${msg.retry}\n`
++  for (const line of msg.data.split(/\r\n|\r|\n/)) {
++    out += `data: ${line}\n`
++  }
++  return out + "\n"
++}
++
++/**
++ * @since 1.0.0
++ * @category encoding
++ */
++export const formatDataMessage = (data: unknown): string => formatMessage({ data: JSON.stringify(data) })
++
++const unionMembers = (ast: AST.AST): ReadonlyArray<AST.AST> | undefined => {
++  switch (ast._tag) {
++    case "Union":
++      return ast.types
++    case "Suspend":
++      return unionMembers(ast.f())
++    case "Refinement":
++    case "Transformation":
++      return unionMembers(ast.from)
++  }
++}
++
++const memberTag = (ast: AST.AST): string | undefined => {
++  switch (ast._tag) {
++    case "TypeLiteral": {
++      const ps = ast.propertySignatures.find((ps) => ps.name === "_tag")
++      return ps !== undefined && AST.isLiteral(ps.type) && typeof ps.type.literal === "string"
++        ? ps.type.literal
++        : undefined
++    }
++    case "Suspend":
++      return memberTag(ast.f())
++    case "Refinement":
++    case "Transformation":
++      return memberTag(ast.from)
++    case "Declaration":
++      return ast.typeParameters.length === 0 ? undefined : memberTag(ast.typeParameters[0])
++  }
++}
++
++const tagOf = (value: unknown): string | undefined =>
++  typeof value === "object" && value !== null && "_tag" in value && typeof value._tag === "string"
++    ? value._tag
++    : undefined
++
++/**
++ * @since 1.0.0
++ * @category encoding
++ */
++export const makeEventEncoder = <A, I, R>(
++  schema: Schema.Schema<A, I, R>
++): (value: A) => Effect.Effect<string, ParseResult.ParseError, R> => {
++  const encode = Schema.encode(schema)
++  return (value) => Effect.map(encode(value), formatDataMessage)
++}
++
++/**
++ * @since 1.0.0
++ * @category encoding
++ */
++export const makeUnionEventEncoder = <A, I, R>(
++  schema: Schema.Schema<A, I, R>
++): (value: A) => Effect.Effect<string, ParseResult.ParseError, R> => {
++  if (unionMembers(schema.ast) === undefined) {
++    return makeEventEncoder(schema)
++  }
++  const encode = Schema.encode(schema)
++  return (value) =>
++    Effect.map(encode(value), (encoded) =>
++      formatMessage({
++        data: JSON.stringify(encoded),
++        event: tagOf(value) ?? tagOf(encoded)
++      }))
++}
++
++/**
++ * @since 1.0.0
++ * @category decoding
++ */
++export const makeEventDecoder = <A, I, R>(
++  schema: Schema.Schema<A, I, R>
++): (data: string | SSEMessage) => Effect.Effect<A, ParseResult.ParseError, R> => {
++  const decode = Schema.decodeUnknown(Schema.parseJson(schema))
++  return (data) => decode(typeof data === "string" ? data : data.data)
++}
++
++/**
++ * @since 1.0.0
++ * @category decoding
++ */
++export const makeUnionEventDecoder = <A, I, R>(
++  schema: Schema.Schema<A, I, R>
++): (message: SSEMessage) => Effect.Effect<A, ParseResult.ParseError, R> => {
++  const members = unionMembers(schema.ast)
++  const decodeAny = makeEventDecoder(schema)
++  if (members === undefined) {
++    return decodeAny
++  }
++  const byTag = new Map<string, (data: string) => Effect.Effect<A, ParseResult.ParseError, R>>()
++  for (const member of members) {
++    const tag = memberTag(member)
++    if (tag !== undefined && !byTag.has(tag)) {
++      byTag.set(tag, makeEventDecoder(Schema.make<A, I, R>(member)))
++    }
++  }
++  return (message) => {
++    const decode = message.event === undefined ? undefined : byTag.get(message.event)
++    return decode === undefined ? decodeAny(message.data) : decode(message.data)
++  }
++}
++
++const encoder = new TextEncoder()
++
++/**
++ * @since 1.0.0
++ * @category encoding
++ */
++export const fromStream = <A, E, R, R2>(
++  stream: Stream.Stream<A, E, R>,
++  encode: (value: A) => Effect.Effect<string, ParseResult.ParseError, R2>
++): Stream.Stream<Uint8Array, E | ParseResult.ParseError, R | R2> =>
++  Stream.mapEffect(stream, (value) => Effect.map(encode(value), (text) => encoder.encode(text)))
++
++/**
++ * @since 1.0.0
++ * @category encoding
++ */
++export const toResponse = <A, E, R>(
++  stream: Stream.Stream<A, E, R>,
++  encode: (value: A) => Effect.Effect<string, ParseResult.ParseError, never>
++): HttpServerResponse.HttpServerResponse =>
++  HttpServerResponse.stream(fromStream(stream, encode) as Stream.Stream<Uint8Array, E | ParseResult.ParseError>, {
++    contentType: "text/event-stream",
++    headers: {
++      "cache-control": "no-cache",
++      "connection": "keep-alive"
++    }
++  })
++
++const parseMessage = (block: string): Option.Option<SSEMessage> => {
++  const data: Array<string> = []
++  let event: string | undefined
++  let id: string | undefined
++  let retry: number | undefined
++  for (const line of block.split("\n")) {
++    if (line === "" || line.startsWith(":")) continue
++    const index = line.indexOf(":")
++    const field = index === -1 ? line : line.slice(0, index)
++    let value = index === -1 ? "" : line.slice(index + 1)
++    if (value.startsWith(" ")) value = value.slice(1)
++    switch (field) {
++      case "data":
++        data.push(value)
++        break
++      case "event":
++        event = value
++        break
++      case "id":
++        id = value
++        break
++      case "retry": {
++        const n = Number(value)
++        if (/^\d+$/.test(value) && Number.isSafeInteger(n)) retry = n
++        break
++      }
++    }
++  }
++  return data.length === 0 ? Option.none() : Option.some({ data: data.join("\n"), event, id, retry })
++}
++
++const splitBlocks = (buffer: string, chunk: string): readonly [string, ReadonlyArray<string>] => {
++  const parts = (buffer + chunk).replace(/\r\n|\r(?!$)/g, "\n").split("\n\n")
++  return [parts.pop()!, parts]
++}
++
++/**
++ * @since 1.0.0
++ * @category decoding
++ */
++export const toStream = <A, E, R>(
++  response: HttpClientResponse.HttpClientResponse,
++  decode: (message: SSEMessage) => Effect.Effect<A, E, R>
++): Stream.Stream<A, E | HttpClientError.ResponseError, R> =>
++  response.stream.pipe(
++    Stream.decodeText(),
++    Stream.mapAccum("", splitBlocks),
++    Stream.flattenIterables,
++    Stream.filterMap(parseMessage),
++    Stream.mapEffect(decode)
++  )
+diff --git a/packages/platform/src/HttpApiSchema.ts b/packages/platform/src/HttpApiSchema.ts
+index 5001e3d04..f7ecf66b3 100644
+--- a/packages/platform/src/HttpApiSchema.ts
++++ b/packages/platform/src/HttpApiSchema.ts
+@@ -52,6 +52,12 @@ export const AnnotationEmptyDecodeable: unique symbol = Symbol.for(
+  */
+ export const AnnotationEncoding: unique symbol = Symbol.for("@effect/platform/HttpApiSchema/AnnotationEncoding")
+ 
++/**
++ * @since 1.0.0
++ * @category annotations
++ */
++export const AnnotationSSE: unique symbol = Symbol.for("@effect/platform/HttpApiSchema/AnnotationSSE")
++
+ /**
+  * @since 1.0.0
+  * @category annotations
+@@ -111,6 +117,20 @@ export const getStatus = (ast: AST.AST, defaultStatus: number): number =>
+ export const getEmptyDecodeable = (ast: AST.AST): boolean =>
+   getAnnotation<boolean>(ast, AnnotationEmptyDecodeable) ?? false
+ 
++/**
++ * @since 1.0.0
++ * @category annotations
++ */
++export const getSSE = (ast: AST.AST): boolean => getAnnotation<boolean>(ast, AnnotationSSE) ?? false
++
++/**
++ * Marks a schema as describing server-sent events.
++ *
++ * @since 1.0.0
++ * @category annotations
++ */
++export const withSSE = <S extends Schema.Schema.Any>(self: S): S => self.annotations({ [AnnotationSSE]: true }) as S
++
+ /**
+  * @since 1.0.0
+  * @category annotations
+diff --git a/packages/platform/src/OpenApi.ts b/packages/platform/src/OpenApi.ts
+index 5bb7b371c..dce030e51 100644
+--- a/packages/platform/src/OpenApi.ts
++++ b/packages/platform/src/OpenApi.ts
+@@ -339,7 +339,8 @@ export const fromApi = <Id extends string, Groups extends HttpApiGroup.Any, E, R
+           readonly ast: Option.Option<AST.AST>
+           readonly description: Option.Option<string>
+         }>,
+-        defaultDescription: () => string
++        defaultDescription: () => string,
++        isSuccess = false
+       ) {
+         for (const [status, { ast, description }] of map) {
+           if (op.responses[status]) continue
+@@ -349,9 +350,11 @@ export const fromApi = <Id extends string, Groups extends HttpApiGroup.Any, E, R
+           ast.pipe(
+             Option.filter((ast) => !HttpApiSchema.getEmptyDecodeable(ast)),
+             Option.map((ast) => {
+-              const encoding = HttpApiSchema.getEncoding(ast)
++              const contentType = isSuccess && (endpoint.isSSE || HttpApiSchema.getSSE(ast))
++                ? "text/event-stream"
++                : HttpApiSchema.getEncoding(ast).contentType
+               op.responses[status].content = {
+-                [encoding.contentType]: {
++                [contentType]: {
+                   schema: processAST(ast)
+                 }
+               }
+@@ -417,7 +420,7 @@ export const fromApi = <Id extends string, Groups extends HttpApiGroup.Any, E, R
+       processParameters(endpoint.headersSchema, "header")
+       processParameters(endpoint.urlParamsSchema, "query")
+ 
+-      processResponseMap(successes, () => "Success")
++      processResponseMap(successes, () => "Success", true)
+       processResponseMap(errors, () => "Error")
+ 
+       const path = endpoint.path.replace(/:(\w+)\??/g, "{$1}")
+@@ -615,6 +618,7 @@ export type OpenAPISpecResponses = Record<number, OpenApiSpecResponse>
+  */
+ export type OpenApiSpecContentType =
+   | "application/json"
++  | "text/event-stream"
+   | "application/xml"
+   | "application/x-www-form-urlencoded"
+   | "multipart/form-data"
+diff --git a/packages/platform/src/index.ts b/packages/platform/src/index.ts
+index 06f07dafb..b9b73aedd 100644
+--- a/packages/platform/src/index.ts
++++ b/packages/platform/src/index.ts
+@@ -83,6 +83,11 @@ export * as HttpApiGroup from "./HttpApiGroup.js"
+  */
+ export * as HttpApiMiddleware from "./HttpApiMiddleware.js"
+ 
++/**
++ * @since 1.0.0
++ */
++export * as HttpApiSSE from "./HttpApiSSE.js"
++
+ /**
+  * @since 1.0.0
+  */
+diff --git a/packages/platform/test/HttpApiSSE.test.ts b/packages/platform/test/HttpApiSSE.test.ts
+new file mode 100644
+index 000000000..45ae61487
+--- /dev/null
++++ b/packages/platform/test/HttpApiSSE.test.ts
+@@ -0,0 +1,144 @@
++import { HttpApiEndpoint, HttpApiSchema, HttpApiSSE, HttpClientResponse } from "@effect/platform"
++import { assert, describe, it } from "@effect/vitest"
++import { Chunk, Effect, Schema, Stream } from "effect"
++
++class Started extends Schema.TaggedClass<Started>()("Started", { id: Schema.Number }) {}
++class Stopped extends Schema.TaggedClass<Stopped>()("Stopped", { reason: Schema.String }) {}
++const Event = Schema.Union(Started, Stopped)
++const Plain = Schema.Struct({ n: Schema.Number })
++
++const responseOf = (chunks: ReadonlyArray<string>) =>
++  HttpClientResponse.fromWeb(
++    null as any,
++    new Response(
++      new ReadableStream({
++        start(controller) {
++          const encoder = new TextEncoder()
++          chunks.forEach((chunk) => controller.enqueue(encoder.encode(chunk)))
++          controller.close()
++        }
++      })
++    )
++  )
++
++describe("HttpApiSSE", () => {
++  it("formatMessage", () => {
++    assert.strictEqual(HttpApiSSE.formatMessage({ data: "a\nb" }), "data: a\ndata: b\n\n")
++    assert.strictEqual(
++      HttpApiSSE.formatMessage({ data: "x", event: "e", id: "1", retry: 5 }),
++      "event: e\nid: 1\nretry: 5\ndata: x\n\n"
++    )
++  })
++
++  it("formatDataMessage", () => {
++    assert.strictEqual(HttpApiSSE.formatDataMessage({ a: "1\n2" }), "data: {\"a\":\"1\\n2\"}\n\n")
++  })
++
++  it.effect("makeEventEncoder / makeEventDecoder round trip", () =>
++    Effect.gen(function*() {
++      const text = yield* HttpApiSSE.makeEventEncoder(Plain)({ n: 1 })
++      assert.strictEqual(text, "data: {\"n\":1}\n\n")
++      const value = yield* HttpApiSSE.makeEventDecoder(Plain)("{\"n\":2}")
++      assert.deepStrictEqual(value, { n: 2 })
++      const error = yield* Effect.flip(HttpApiSSE.makeEventDecoder(Plain)("{\"n\":\"x\"}"))
++      assert.strictEqual(error._tag, "ParseError")
++    }))
++
++  it.effect("union encoder sets event from _tag", () =>
++    Effect.gen(function*() {
++      const text = yield* HttpApiSSE.makeUnionEventEncoder(Event)(new Stopped({ reason: "done" }))
++      assert.strictEqual(text, "event: Stopped\ndata: {\"reason\":\"done\",\"_tag\":\"Stopped\"}\n\n")
++    }))
++
++  it.effect("union encoder falls back to data only for non-unions", () =>
++    Effect.gen(function*() {
++      const text = yield* HttpApiSSE.makeUnionEventEncoder(Plain)({ n: 3 })
++      assert.strictEqual(text, "data: {\"n\":3}\n\n")
++    }))
++
++  it.effect("union encoder handles suspended and transformed members", () =>
++    Effect.gen(function*() {
++      const Wrapped = Schema.Union(
++        Schema.suspend(() => Started),
++        Schema.transform(Stopped, Stopped, { decode: (a) => a, encode: (a) => a })
++      )
++      const encode = HttpApiSSE.makeUnionEventEncoder(Wrapped)
++      assert.include(yield* encode(new Started({ id: 1 })), "event: Started\n")
++      const decode = HttpApiSSE.makeUnionEventDecoder(Wrapped)
++      const value = yield* decode({ data: "{\"_tag\":\"Stopped\",\"reason\":\"r\"}", event: "Stopped" })
++      assert.deepStrictEqual(value, new Stopped({ reason: "r" }))
++    }))
++
++  it.effect("union decoder decodes messages and falls back for non-unions", () =>
++    Effect.gen(function*() {
++      const value = yield* HttpApiSSE.makeUnionEventDecoder(Event)({
++        data: "{\"_tag\":\"Started\",\"id\":7}",
++        event: "Started"
++      })
++      assert.deepStrictEqual(value, new Started({ id: 7 }))
++      const unknownEvent = yield* HttpApiSSE.makeUnionEventDecoder(Event)({
++        data: "{\"_tag\":\"Started\",\"id\":8}",
++        event: "Other"
++      })
++      assert.deepStrictEqual(unknownEvent, new Started({ id: 8 }))
++      const plain = yield* HttpApiSSE.makeUnionEventDecoder(Plain)({ data: "{\"n\":1}", event: "ignored" })
++      assert.deepStrictEqual(plain, { n: 1 })
++    }))
++
++  it.effect("fromStream encodes to bytes", () =>
++    Effect.gen(function*() {
++      const chunks = yield* HttpApiSSE.fromStream(Stream.make({ n: 1 }, { n: 2 }), HttpApiSSE.makeEventEncoder(Plain))
++        .pipe(Stream.decodeText(), Stream.runCollect)
++      assert.deepStrictEqual(Chunk.toReadonlyArray(chunks), ["data: {\"n\":1}\n\n", "data: {\"n\":2}\n\n"])
++    }))
++
++  it("toResponse sets SSE headers", () => {
++    const response = HttpApiSSE.toResponse(Stream.make({ n: 1 }), HttpApiSSE.makeEventEncoder(Plain))
++    assert.strictEqual(response.headers["content-type"], "text/event-stream")
++    assert.strictEqual(response.headers["cache-control"], "no-cache")
++    assert.strictEqual(response.headers["connection"], "keep-alive")
++  })
++
++  it.effect("toStream buffers partial chunks across boundaries", () =>
++    Effect.gen(function*() {
++      const response = responseOf([
++        "event: Started\ndata: {\"_tag\":\"Sta",
++        "rted\",\"id\":1}\n",
++        "\n: comment\n\nevent: Stopped\r\ndata: {\"_tag\":\"Stopped\",",
++        "\"reason\":\"x\"}\r\n\r\ndata: {\"_tag\":\"Started\""
++      ])
++      const values = yield* HttpApiSSE.toStream(response, HttpApiSSE.makeUnionEventDecoder(Event)).pipe(
++        Stream.runCollect
++      )
++      assert.deepStrictEqual(Chunk.toReadonlyArray(values), [new Started({ id: 1 }), new Stopped({ reason: "x" })])
++    }))
++
++  it.effect("toStream joins multi-line data", () =>
++    Effect.gen(function*() {
++      const response = responseOf(["data: {\"n\":\ndata: 1}\n\n"])
++      const values = yield* HttpApiSSE.toStream(response, HttpApiSSE.makeEventDecoder(Plain)).pipe(Stream.runCollect)
++      assert.deepStrictEqual(Chunk.toReadonlyArray(values), [{ n: 1 }])
++    }))
++})
++
++describe("HttpApiEndpoint.sse", () => {
++  it("only sse() marks an endpoint", () => {
++    assert.isTrue(HttpApiEndpoint.isSSE(HttpApiEndpoint.sse("events", "/events")))
++    assert.isTrue(HttpApiEndpoint.isSSE(HttpApiEndpoint.sse("events")`/events`))
++    assert.isFalse(HttpApiEndpoint.isSSE(HttpApiEndpoint.get("events", "/events")))
++    assert.isFalse(
++      HttpApiEndpoint.isSSE(HttpApiEndpoint.get("events", "/events").addSuccess(HttpApiSchema.withSSE(Event)))
++    )
++    assert.isFalse(HttpApiEndpoint.isSSE({}))
++  })
++
++  it("sse flag survives builder methods", () => {
++    const endpoint = HttpApiEndpoint.sse("events", "/events").addSuccess(Event).prefix("/api")
++    assert.isTrue(HttpApiEndpoint.isSSE(endpoint))
++  })
++
++  it("withSSE / getSSE", () => {
++    assert.isTrue(HttpApiSchema.getSSE(HttpApiSchema.withSSE(Event).ast))
++    assert.isFalse(HttpApiSchema.getSSE(Event.ast))
++  })
++})

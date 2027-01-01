@@ -1,0 +1,1742 @@
+diff --git a/README.md b/README.md
+index 472eb39..9753d23 100644
+--- a/README.md
++++ b/README.md
+@@ -38,6 +38,10 @@ is empty, a bootstrap admin key is issued and printed. Every request except `GET
+ | `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error`, `silent` |
+ | `JOB_POLL_INTERVAL_MS` | `500` | Queue poll interval |
+ | `JOB_CONCURRENCY` | `2` | Jobs processed at once |
++| `RATE_LIMIT_WRITES_PER_MINUTE` | `120` | Writes (POST, PATCH, PUT, DELETE) per API key per minute; `0` turns the limit off |
++| `RATE_LIMIT_FAILED_AUTH_PER_MINUTE` | `20` | Requests per client address per minute that fail authentication; `0` turns the limit off |
++
++Over a limit the API answers 429 `rate_limited` with `retry-after`; writes carry `ratelimit-limit` and `ratelimit-remaining`. `GET /health` and `GET /openapi.json` are never limited. A webhook's signing secret is shown only in the reply that creates it; `POST /webhooks/:id/rotate-secret` replaces it.
+ 
+ ## Routes
+ 
+@@ -72,6 +76,7 @@ Extra routes worth knowing:
+ | `GET` | `/exchange-rates/convert?from&to&amountCents&asOf` | Convert with the latest rate on or before the date |
+ | `POST` | `/recurring-rules/:id/run`, `/recurring-rules/run-due` | Materialize entries now |
+ | `POST` | `/webhooks/dispatch`, `/webhooks/:id/ping` | Deliver pending events; send a test event |
++| `POST` | `/webhooks/:id/rotate-secret` | Replace the signing secret; answers `{ id, secret }`, the only place the new secret is shown |
+ | `GET` | `/webhooks/:id/deliveries` | Delivery log of one webhook |
+ | `GET` | `/tags/:id/entries`, `POST`/`DELETE /tags/:id/entries/:entryId` | Tag an entry |
+ | `GET` | `/attachments/by-entity/:entityType/:entityId` | Attachments of one entity |
+diff --git a/docs/ARCHITECTURE.md b/docs/ARCHITECTURE.md
+index f871e16..0b96e6a 100644
+--- a/docs/ARCHITECTURE.md
++++ b/docs/ARCHITECTURE.md
+@@ -21,7 +21,7 @@ src/
+ ## Request path
+ 
+ `server.ts` builds the app (`buildApp`) and starts the queue and the scheduler. A request passes the request-id
+-plugin, the optional rate limiter, then `registerAuth` (401 then 403), then the route. The route parses with zod,
++plugin, then `registerAuth` (401 then 403, with the optional rate limits applied inside it), then the route. The route parses with zod,
+ calls one service method, and maps the result to a status. The error handler turns `AppError` into the catalogue
+ body and anything else into `internal_error`.
+ 
+diff --git a/docs/CONVENTIONS.md b/docs/CONVENTIONS.md
+index 2f4bab0..bf3f057 100644
+--- a/docs/CONVENTIONS.md
++++ b/docs/CONVENTIONS.md
+@@ -30,7 +30,7 @@ Services talk to other modules through `deps.repos.<module>` only. A service nev
+ - Every module has `POST /<key>`, `POST /<key>/batch`, `GET /<key>`, `GET /<key>/:id`, `PATCH /<key>/:id` and
+   `DELETE /<key>/:id`. Extra routes are nested under the resource: `GET /invoices/:id/balance`.
+ - A state change is `POST /<key>/:id/<verb>`: `issue`, `pay`, `void`, `close`, `complete`, `settle`, `fail`.
+-- Every route declares `config.permission` (section 4) or `config.public`. A route without either is a defect.
++- Every route declares `config.permission` (section 4) or `config.public`. A route without either cannot be registered.
+ - Bodies are parsed with `parseWith(schema, body, subject)`; schemas are `.strict()`, so an unknown field is a
+   `validation_error` with path `(root)`.
+ - Lists answer `{ data, pagination: { limit, offset, total, hasMore } }`. `limit` defaults to 20 and is at most 100.
+@@ -72,8 +72,14 @@ A missing or unknown key is 401 before any permission check. The 401 body never
+ - A list route runs at most two SQL statements per request: one count and one page. Relations are not expanded.
+ - A detail route runs one statement for the entity and at most one per declared relation.
+ - `queryCounter(db)` counts statements per connection; tests of the budget reset it before the request.
+-- The rate limiter (`src/api/plugins/rate-limit.ts`) is optional and counts writes per key in aligned windows. When it
+-  refuses, the answer is `rate_limited` (429) with `retry-after` and the `ratelimit-*` headers.
++- The rate limits (`src/api/plugins/rate-limit.ts`, wired by `buildApp({ rateLimit })`, set in production by
++  `RATE_LIMIT_WRITES_PER_MINUTE` and `RATE_LIMIT_FAILED_AUTH_PER_MINUTE`) are optional. Writes are counted per API key id
++  (never per presented bytes) in one-minute aligned windows; failed authentications are counted per client address.
++  When one refuses, the answer is `rate_limited` (429) with `retry-after`; writes carry `ratelimit-limit` and
++  `ratelimit-remaining`. `/health` and `/openapi.json` are never limited.
++- A webhook signing secret appears only in the create replies and in `POST /webhooks/:id/rotate-secret`; never in a
++  read, a list, an update, the API document or an audit row.
++- An attachment or note whose `entityId` is not a row of its `entityType` is a `validation_error` at path `entityId`.
+ 
+ ## 7. Documentation
+ 
+diff --git a/docs/ERROR_CODES.md b/docs/ERROR_CODES.md
+index 58c93bf..359364f 100644
+--- a/docs/ERROR_CODES.md
++++ b/docs/ERROR_CODES.md
+@@ -20,7 +20,7 @@ a new code is added there first.
+ | `insufficient_funds` | 422 | A strict account would go negative | `{ accountId, balanceCents, amountCents }` |
+ | `amount_exceeds_balance` | 422 | A payment is larger than what the invoice still owes | `{ remainingCents, amountCents }` |
+ | `idempotency_mismatch` | 422 | The Idempotency-Key was used with another body | `{ key }` |
+-| `rate_limited` | 429 | The key used its write budget for the window | `{ limit, retryAfterSeconds }` |
++| `rate_limited` | 429 | The key used its write budget for the window, or the client address exceeded its failed-authentication limit | `{ limit, retryAfterSeconds }` |
+ | `internal_error` | 500 | Anything the handler did not expect; logged with the request id | none |
+ 
+ Rules:
+diff --git a/docs/PERMISSIONS.md b/docs/PERMISSIONS.md
+index acbf98a..01f1843 100644
+--- a/docs/PERMISSIONS.md
++++ b/docs/PERMISSIONS.md
+@@ -30,5 +30,8 @@ Order of checks on a request:
+ 
+ Public routes (`config.public`): `GET /health`, `GET /openapi.json`, `GET /metrics`.
+ 
+-A route without `config.permission` or `config.public` accepts any authenticated key. CONVENTIONS.md section 2 makes
+-that a defect; `test/integration/permissions.test.ts` lists the routes that still have it.
++A route must declare `config.permission` or `config.public`. One that declares neither cannot be registered
++(`registerAuth` throws), and at request time it is refused with 403 to every key. `test/integration/permissions.test.ts`
++checks every operation of the API document: a viewer is refused (403) on each non-GET and on no GET, an operator on none.
++
++`webhooks:write` covers `POST /webhooks/:id/rotate-secret`.
+diff --git a/src/api/app.ts b/src/api/app.ts
+index c63b08f..bf016c4 100644
+--- a/src/api/app.ts
++++ b/src/api/app.ts
+@@ -4,6 +4,7 @@ import { runMigrations } from '../core/migrations.js';
+ import { AuditLog } from '../core/audit.js';
+ import { EventOutbox } from '../core/events.js';
+ import { IdempotencyStore } from '../core/idempotency.js';
++import { RequestLimits, type RateLimitSettings } from './plugins/rate-limit.js';
+ import { registerAuth } from './plugins/auth.js';
+ import { registerErrorHandler } from './plugins/error-handler.js';
+ import { generateRequestId, registerRequestId } from './plugins/request-id.js';
+@@ -31,6 +32,8 @@ export interface BuildAppOptions {
+   logger?: Logger;
+   version?: string;
+   migrate?: boolean;
++  /** Per-minute limits; without it nothing is limited and no limit header is sent. 0 turns one limit off. */
++  rateLimit?: RateLimitSettings;
+ }
+ 
+ declare module 'fastify' {
+@@ -81,7 +84,7 @@ export function buildApp(options: BuildAppOptions): LedgerApp {
+   }
+   registerRequestId(app);
+   registerErrorHandler(app, logger);
+-  registerAuth(app, { apiKeys: repos.apiKeys });
++  registerAuth(app, { apiKeys: repos.apiKeys, ...(options.rateLimit ? { limits: new RequestLimits(clock, options.rateLimit) } : {}) });
+ 
+   app.addHook('onResponse', async (request, reply) => {
+     logger.debug('request completed', {
+diff --git a/src/api/plugins/auth.ts b/src/api/plugins/auth.ts
+index 2567b7e..a68a6fb 100644
+--- a/src/api/plugins/auth.ts
++++ b/src/api/plugins/auth.ts
+@@ -2,6 +2,7 @@ import type { FastifyInstance, FastifyRequest } from 'fastify';
+ import { ForbiddenError, UnauthorizedError } from '../../shared/errors.js';
+ import { grants, type PermissionKey } from '../../core/permissions.js';
+ import type { Actor } from '../../core/audit.js';
++import { RequestLimits } from './rate-limit.js';
+ import type { ApiKey, ApiKeyRepository } from '../../modules/api-keys/repository.js';
+ 
+ export const apiKeyHeader = 'x-api-key';
+@@ -21,6 +22,8 @@ declare module 'fastify' {
+ 
+ export interface AuthOptions {
+   apiKeys: ApiKeyRepository;
++  /** Absent: nothing is limited and no limit header is sent. */
++  limits?: RequestLimits;
+ }
+ 
+ function readHeader(request: FastifyRequest): string | undefined {
+@@ -49,9 +52,9 @@ export function authenticate(apiKeys: ApiKeyRepository, secret: string | undefin
+ 
+ export function authorize(key: ApiKey, permission: PermissionKey | undefined): void {
+   if (permission === undefined) {
+-    // A route without a declared permission is open to every authenticated key. CONVENTIONS.md §2 says every
+-    // route declares one; this branch exists for routes written before the catalogue.
+-    return;
++    // Fail closed: a route that declares no permission is refused to every key. `registerAuth` also refuses to
++    // register such a route, so this branch is a second line of defence.
++    throw new ForbiddenError('This route declares no permission');
+   }
+   if (!grants(key.role, permission)) {
+     throw new ForbiddenError(`This API key (${key.role}) lacks ${permission}`);
+@@ -62,12 +65,36 @@ export function registerAuth(app: FastifyInstance, options: AuthOptions): void {
+   app.decorateRequest('apiKey', null);
+   app.decorateRequest('actor', null as unknown as Actor);
+ 
+-  app.addHook('onRequest', async (request) => {
++  // A route must declare `config.permission` or `config.public`; one that declares neither cannot be registered.
++  app.addHook('onRoute', (route) => {
++    const config = (route.config ?? {}) as { public?: boolean; permission?: string };
++    const methods = ([] as string[]).concat(route.method);
++    if (methods.every((method) => method === 'HEAD')) return;
++    if (!config.public && config.permission === undefined) {
++      throw new Error(`Route ${methods.join(',')} ${route.url} declares no config.permission and is not public`);
++    }
++  });
++
++  app.addHook('onRequest', async (request, reply) => {
+     if (request.routeOptions.config.public) {
+       request.actor = { kind: 'system', id: 'anonymous' };
+       return;
+     }
+-    const key = authenticate(options.apiKeys, readHeader(request));
++    let key: ApiKey;
++    try {
++      key = authenticate(options.apiKeys, readHeader(request));
++    } catch (error) {
++      options.limits?.noteFailedAuth(request, reply);
++      throw error;
++    }
++    options.limits?.noteWrite(request, reply, key.id);
++    if (request.is404) {
++      // An unknown path has no route config; the not-found handler answers it.
++      options.apiKeys.touch(key.id);
++      request.apiKey = key;
++      request.actor = { kind: 'api-key', id: key.id };
++      return;
++    }
+     authorize(key, request.routeOptions.config.permission);
+     options.apiKeys.touch(key.id);
+     request.apiKey = key;
+diff --git a/src/api/plugins/rate-limit.ts b/src/api/plugins/rate-limit.ts
+index 56766e6..b42ae78 100644
+--- a/src/api/plugins/rate-limit.ts
++++ b/src/api/plugins/rate-limit.ts
+@@ -1,10 +1,10 @@
+-import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
++import type { FastifyReply, FastifyRequest } from 'fastify';
+ import type { Clock } from '../../shared/clock.js';
+ import { RateLimitedError } from '../../shared/errors.js';
+ 
+ /**
+- * A fixed-window limiter per API key (anonymous requests share one bucket keyed by address). Windows are aligned to
+- * the clock, so every key resets at the same second. Off unless `registerRateLimit` is called (CONVENTIONS.md §6).
++ * A fixed-window limiter. Windows are aligned to the clock, so every bucket resets at the same second. The auth plugin
++ * wires it through `RequestLimits`; off unless `buildApp` gets a `rateLimit` option (CONVENTIONS.md section 6).
+  */
+ export interface RateLimitOptions {
+   clock: Clock;
+@@ -80,38 +80,67 @@ export class RateLimiter {
+   }
+ }
+ 
+-function keyFor(request: FastifyRequest): string {
+-  const apiKey = request.headers['x-api-key'];
+-  if (typeof apiKey === 'string' && apiKey.length > 0) {
+-    return `key:${apiKey.slice(-12)}`;
+-  }
+-  return `ip:${request.ip}`;
++export const writeMethods: ReadonlySet<string> = new Set(['POST', 'PATCH', 'PUT', 'DELETE']);
++
++/** The two limits of `buildApp({ rateLimit })`; 0 (or a missing field) turns that limit off. */
++export interface RateLimitSettings {
++  writesPerMinute?: number;
++  failedAuthPerMinute?: number;
+ }
+ 
+-function setHeaders(reply: FastifyReply, decision: RateLimitDecision): void {
++export function setRateLimitHeaders(reply: FastifyReply, decision: RateLimitDecision, nowMs: number): void {
+   reply.header('ratelimit-limit', String(decision.limit));
+   reply.header('ratelimit-remaining', String(decision.remaining));
+-  reply.header('ratelimit-reset', String(Math.ceil((decision.resetAt - Date.now()) / 1000)));
++  reply.header('ratelimit-reset', String(Math.max(0, Math.ceil((decision.resetAt - nowMs) / 1000))));
+ }
+ 
+-export function registerRateLimit(app: FastifyInstance, options: RateLimitOptions): RateLimiter {
+-  const limiter = new RateLimiter(options);
+-  const methods = new Set(options.methods ?? ['POST', 'PATCH', 'PUT', 'DELETE']);
+-  const exempt = options.exemptPrefixes ?? ['/health', '/openapi.json'];
+-  let requests = 0;
+-  app.addHook('onRequest', async (request, reply) => {
+-    if (!methods.has(request.method) || exempt.some((prefix) => request.url.startsWith(prefix))) {
+-      return;
++/**
++ * The limits the auth plugin applies (CONVENTIONS.md section 6). Writes are counted per API key id, after the key has
++ * been authenticated, so a forged key never touches a real key's budget. Failed authentications are counted per client
++ * address, and only a failing request ever consults that bucket, so a valid key is never throttled by it.
++ */
++export class RequestLimits {
++  private readonly writes: RateLimiter | null;
++  private readonly failedAuth: RateLimiter | null;
++  private requests = 0;
++
++  constructor(
++    private readonly clock: Clock,
++    settings: RateLimitSettings,
++  ) {
++    const make = (limit: number | undefined): RateLimiter | null =>
++      limit !== undefined && limit > 0 ? new RateLimiter({ clock, limit, windowSeconds: 60 }) : null;
++    this.writes = make(settings.writesPerMinute);
++    this.failedAuth = make(settings.failedAuthPerMinute);
++  }
++
++  private sweepSometimes(): void {
++    if (++this.requests % 1000 === 0) {
++      this.writes?.sweep();
++      this.failedAuth?.sweep();
+     }
+-    if (++requests % 1000 === 0) {
+-      limiter.sweep();
++  }
++
++  /** Called for a request that failed authentication; throws 429 once the address is over its limit. */
++  noteFailedAuth(request: FastifyRequest, reply: FastifyReply): void {
++    if (!this.failedAuth) return;
++    this.sweepSometimes();
++    const decision = this.failedAuth.take(`ip:${request.ip}`);
++    if (!decision.allowed) {
++      reply.header('retry-after', String(decision.retryAfterSeconds));
++      throw new RateLimitedError(decision.limit, decision.retryAfterSeconds, `Too many failed authentications (limit ${decision.limit} per minute)`);
+     }
+-    const decision = limiter.take(keyFor(request));
+-    setHeaders(reply, decision);
++  }
++
++  /** Called for an authenticated request; counts writes against the key's own budget. */
++  noteWrite(request: FastifyRequest, reply: FastifyReply, keyId: string): void {
++    if (!this.writes || !writeMethods.has(request.method)) return;
++    this.sweepSometimes();
++    const decision = this.writes.take(`key:${keyId}`);
++    setRateLimitHeaders(reply, decision, this.clock.now().getTime());
+     if (!decision.allowed) {
+       reply.header('retry-after', String(decision.retryAfterSeconds));
+       throw new RateLimitedError(decision.limit, decision.retryAfterSeconds);
+     }
+-  });
+-  return limiter;
++  }
+ }
+diff --git a/src/api/server.ts b/src/api/server.ts
+index 9de81bc..1f16281 100644
+--- a/src/api/server.ts
++++ b/src/api/server.ts
+@@ -11,7 +11,7 @@ async function main(): Promise<void> {
+   const config = loadConfig();
+   const logger = createLogger(config.logLevel);
+   const db = openDatabase({ path: config.databasePath });
+-  const app = buildApp({ db, logger });
++  const app = buildApp({ db, logger, rateLimit: config.rateLimit });
+ 
+   if (app.repos.apiKeys.count() === 0) {
+     const issued = app.repos.apiKeys.issue('bootstrap', 'admin');
+diff --git a/src/cli/commands/webhooks.ts b/src/cli/commands/webhooks.ts
+index 0d4e90c..1dff44a 100644
+--- a/src/cli/commands/webhooks.ts
++++ b/src/cli/commands/webhooks.ts
+@@ -33,6 +33,7 @@ export const webhooksCommand: CliCommand = {
+     create: (client, _args, flags) => client.webhooks.create(coerceFlags(flags, createFlags) as CreateWebhookInput),
+     'create-many': (client, _args, flags) => client.webhooks.createMany(coerceFlags(flags, [{ name: 'data', kind: 'json', required: true }]).data as CreateWebhookInput[]),
+     update: (client, args, flags) => client.webhooks.update(requireId(args), coerceFlags(flags, updateFlags) as UpdateWebhookInput),
++    'rotate-secret': (client, args) => client.webhooks.rotateSecret(requireId(args)),
+     delete: async (client, args) => {
+       const id = requireId(args);
+       await client.webhooks.delete(id);
+diff --git a/src/client/webhooks.ts b/src/client/webhooks.ts
+index 62e3f9b..81807f8 100644
+--- a/src/client/webhooks.ts
++++ b/src/client/webhooks.ts
+@@ -1,5 +1,5 @@
+ import type { ListResponse } from '../core/schemas.js';
+-import type { Webhook, CreateWebhookInput, UpdateWebhookInput, ListWebhooksQuery } from '../modules/webhooks/index.js';
++import type { Webhook, WebhookWithSecret, CreateWebhookInput, UpdateWebhookInput, ListWebhooksQuery } from '../modules/webhooks/index.js';
+ import type { HttpClient } from './http.js';
+ 
+ export type ListWebhooksParams = Partial<ListWebhooksQuery>;
+@@ -21,22 +21,27 @@ export class WebhooksClient {
+     return this.http.get<Webhook>(`/webhooks/${encodeURIComponent(id)}`);
+   }
+ 
+-  create(input: CreateWebhookInput, options: CreateWebhookOptions = {}): Promise<Webhook> {
++  create(input: CreateWebhookInput, options: CreateWebhookOptions = {}): Promise<WebhookWithSecret> {
+     const headers: Record<string, string> = {};
+     if (options.idempotencyKey) {
+       headers['idempotency-key'] = options.idempotencyKey;
+     }
+-    return this.http.post<Webhook>('/webhooks', input, headers);
++    return this.http.post<WebhookWithSecret>('/webhooks', input, headers);
+   }
+ 
+-  createMany(inputs: CreateWebhookInput[]): Promise<Webhook[]> {
+-    return this.http.post<{ data: Webhook[] }>('/webhooks/batch', inputs).then((r) => r.data);
++  createMany(inputs: CreateWebhookInput[]): Promise<WebhookWithSecret[]> {
++    return this.http.post<{ data: WebhookWithSecret[] }>('/webhooks/batch', inputs).then((r) => r.data);
+   }
+ 
+   update(id: string, input: UpdateWebhookInput): Promise<Webhook> {
+     return this.http.patch<Webhook>(`/webhooks/${encodeURIComponent(id)}`, input);
+   }
+ 
++  /** Replaces the signing secret; the reply is the only place the new one is shown. */
++  rotateSecret(id: string): Promise<{ id: string; secret: string }> {
++    return this.http.post<{ id: string; secret: string }>(`/webhooks/${encodeURIComponent(id)}/rotate-secret`, {});
++  }
++
+   delete(id: string): Promise<void> {
+     return this.http.delete(`/webhooks/${encodeURIComponent(id)}`);
+   }
+diff --git a/src/core/audit.ts b/src/core/audit.ts
+index c4fc762..3c83163 100644
+--- a/src/core/audit.ts
++++ b/src/core/audit.ts
+@@ -155,3 +155,15 @@ export const auditMigration = {
+     CREATE INDEX audit_log_action_idx ON audit_log (action, recorded_at);
+   `,
+ };
++
++/** Removes the webhook signing secret that earlier versions wrote into audit rows. */
++export const auditScrubMigration = {
++  version: 103,
++  name: 'scrub_webhook_secrets_from_audit',
++  up: `
++    UPDATE audit_log
++    SET before_json = CASE WHEN before_json IS NULL THEN NULL ELSE json_remove(before_json, '$.secret') END,
++        after_json = CASE WHEN after_json IS NULL THEN NULL ELSE json_remove(after_json, '$.secret') END
++    WHERE entity_type = 'webhook' AND (before_json LIKE '%"secret"%' OR after_json LIKE '%"secret"%');
++  `,
++};
+diff --git a/src/core/migrations.ts b/src/core/migrations.ts
+index 5b940c7..275d16a 100644
+--- a/src/core/migrations.ts
++++ b/src/core/migrations.ts
+@@ -1,5 +1,5 @@
+ import { execute, queryAll, transaction, type Database } from './db.js';
+-import { auditMigration } from './audit.js';
++import { auditMigration, auditScrubMigration } from './audit.js';
+ import { eventsMigration } from './events.js';
+ import { idempotencyMigration } from './idempotency.js';
+ import { moduleMigrations } from '../modules/index.js';
+@@ -15,7 +15,7 @@ export interface Migration {
+  * see src/modules/index.ts); core tables start at 100. A migration is never edited once it has shipped: a schema
+  * change is a new version (CONVENTIONS.md §3).
+  */
+-export const migrations: Migration[] = [...moduleMigrations, auditMigration, eventsMigration, idempotencyMigration].sort(
++export const migrations: Migration[] = [...moduleMigrations, auditMigration, auditScrubMigration, eventsMigration, idempotencyMigration].sort(
+   (a, b) => a.version - b.version,
+ );
+ 
+diff --git a/src/modules/attachments/service.ts b/src/modules/attachments/service.ts
+index 1f23a05..669766b 100644
+--- a/src/modules/attachments/service.ts
++++ b/src/modules/attachments/service.ts
+@@ -2,7 +2,7 @@ import { transaction, type Database } from '../../core/db.js';
+ import type { Actor, AuditLog } from '../../core/audit.js';
+ import type { EventOutbox } from '../../core/events.js';
+ import type { Page, PageResult } from '../../core/schemas.js';
+-import { NotFoundError } from '../../shared/errors.js';
++import { NotFoundError, ValidationError } from '../../shared/errors.js';
+ import type { Clock } from '../../shared/clock.js';
+ import type { Repositories } from '../index.js';
+ import type { Attachment, AttachmentFilter } from './repository.js';
+@@ -35,7 +35,21 @@ export class AttachmentService {
+     return this.deps.repos.attachments.list(filter, page);
+   }
+ 
++  /** The entity must exist and be of the named type; otherwise a validation error at `entityId`. */
++  private assertEntity(input: CreateAttachmentInput): void {
++    const repos: Record<string, { exists(id: string): boolean }> = {
++      entry: this.deps.repos.entries,
++      invoice: this.deps.repos.invoices,
++      payment: this.deps.repos.payments,
++      counterparty: this.deps.repos.counterparties,
++    };
++    if (!repos[input.entityType]?.exists(input.entityId)) {
++      throw new ValidationError('Invalid attachment', [{ path: 'entityId', message: `no ${input.entityType} with this id` }]);
++    }
++  }
++
+   create(input: CreateAttachmentInput, actor: Actor, requestId: string | null): Attachment {
++    this.assertEntity(input);
+ 
+     return transaction(this.deps.db, () => {
+       const created = this.deps.repos.attachments.create(input);
+diff --git a/src/modules/categories/routes.ts b/src/modules/categories/routes.ts
+index 3e7a2e3..0452f13 100644
+--- a/src/modules/categories/routes.ts
++++ b/src/modules/categories/routes.ts
+@@ -33,13 +33,13 @@ export function registerCategoryRoutes(app: FastifyInstance, context: ModuleCont
+     return service.get(id);
+   });
+ 
+-  app.patch('/categories/:id', async (request) => {
++  app.patch('/categories/:id', { config: { permission: 'categories:write' } }, async (request) => {
+     const { id } = parseWith(idParamSchema, request.params, 'category id');
+     const input = parseWith(updateCategorySchema, request.body, 'category');
+     return service.update(id, input, request.actor, request.id);
+   });
+ 
+-  app.delete('/categories/:id', async (request, reply) => {
++  app.delete('/categories/:id', { config: { permission: 'categories:write' } }, async (request, reply) => {
+     const { id } = parseWith(idParamSchema, request.params, 'category id');
+     service.delete(id, request.actor, request.id);
+     return reply.status(204).send();
+diff --git a/src/modules/index.ts b/src/modules/index.ts
+index 25de804..5cfb8b7 100644
+--- a/src/modules/index.ts
++++ b/src/modules/index.ts
+@@ -192,6 +192,6 @@ export type { ExchangeRate } from './exchange-rates/repository.js';
+ export type { Reconciliation } from './reconciliations/repository.js';
+ export type { Transfer } from './transfers/repository.js';
+ export type { RecurringRule } from './recurring-rules/repository.js';
+-export type { Webhook } from './webhooks/repository.js';
++export type { Webhook, WebhookWithSecret } from './webhooks/repository.js';
+ export type { Attachment } from './attachments/repository.js';
+ export type { Note } from './notes/repository.js';
+diff --git a/src/modules/notes/routes.ts b/src/modules/notes/routes.ts
+index c7494d3..62155f1 100644
+--- a/src/modules/notes/routes.ts
++++ b/src/modules/notes/routes.ts
+@@ -7,13 +7,13 @@ import { batchCreateNoteSchema, createNoteSchema, listNotesQuerySchema, updateNo
+ export function registerNoteRoutes(app: FastifyInstance, context: ModuleContext & { services: Services }): void {
+   const service = context.services.notes;
+ 
+-  app.post('/notes', async (request, reply) => {
++  app.post('/notes', { config: { permission: 'notes:write' } }, async (request, reply) => {
+     const input = parseWith(createNoteSchema, request.body, 'note');
+     const created = service.create(input, request.actor, request.id);
+     return reply.status(201).send(created);
+   });
+ 
+-  app.post('/notes/batch', async (request, reply) => {
++  app.post('/notes/batch', { config: { permission: 'notes:write' } }, async (request, reply) => {
+     const inputs = parseWith(batchCreateNoteSchema, request.body, 'note batch');
+     const created = service.createMany(inputs, request.actor, request.id);
+     return reply.status(201).send({ data: created });
+diff --git a/src/modules/notes/service.ts b/src/modules/notes/service.ts
+index 43f56a5..1fd42d9 100644
+--- a/src/modules/notes/service.ts
++++ b/src/modules/notes/service.ts
+@@ -2,7 +2,7 @@ import { transaction, type Database } from '../../core/db.js';
+ import type { Actor, AuditLog } from '../../core/audit.js';
+ import type { EventOutbox } from '../../core/events.js';
+ import type { Page, PageResult } from '../../core/schemas.js';
+-import { NotFoundError } from '../../shared/errors.js';
++import { NotFoundError, ValidationError } from '../../shared/errors.js';
+ import type { Clock } from '../../shared/clock.js';
+ import type { Repositories } from '../index.js';
+ import type { Note, NoteFilter } from './repository.js';
+@@ -35,7 +35,21 @@ export class NoteService {
+     return this.deps.repos.notes.list(filter, page);
+   }
+ 
++  /** The entity must exist and be of the named type; otherwise a validation error at `entityId`. */
++  private assertEntity(input: CreateNoteInput): void {
++    const repos: Record<string, { exists(id: string): boolean }> = {
++      account: this.deps.repos.accounts,
++      entry: this.deps.repos.entries,
++      invoice: this.deps.repos.invoices,
++      counterparty: this.deps.repos.counterparties,
++    };
++    if (!repos[input.entityType]?.exists(input.entityId)) {
++      throw new ValidationError('Invalid note', [{ path: 'entityId', message: `no ${input.entityType} with this id` }]);
++    }
++  }
++
+   create(input: CreateNoteInput, actor: Actor, requestId: string | null): Note {
++    this.assertEntity(input);
+ 
+     return transaction(this.deps.db, () => {
+       const created = this.deps.repos.notes.create(input, actor.kind === 'api-key' ? actor.id : null);
+diff --git a/src/modules/recurring-rules/routes.ts b/src/modules/recurring-rules/routes.ts
+index 4ad6f3f..3a13db6 100644
+--- a/src/modules/recurring-rules/routes.ts
++++ b/src/modules/recurring-rules/routes.ts
+@@ -54,7 +54,7 @@ export function registerRecurringRuleRoutes(app: FastifyInstance, context: Modul
+     return service.materialize(id, query.asOf ?? context.clock.now().toISOString().slice(0, 10), request.actor, request.id);
+   });
+ 
+-  app.post('/recurring-rules/run-due', async (request) => {
++  app.post('/recurring-rules/run-due', { config: { permission: 'recurring-rules:write' } }, async (request) => {
+     const query = parseWith(asOfQuerySchema, request.query, 'query');
+     return service.runDue(query.asOf ?? context.clock.now().toISOString().slice(0, 10), request.actor, request.id);
+   });
+diff --git a/src/modules/tags/routes.ts b/src/modules/tags/routes.ts
+index 2bb7366..10200f5 100644
+--- a/src/modules/tags/routes.ts
++++ b/src/modules/tags/routes.ts
+@@ -9,13 +9,13 @@ const tagEntryParamsSchema = z.object({ id: z.uuid(), entryId: z.uuid() });
+ export function registerTagRoutes(app: FastifyInstance, context: ModuleContext & { services: Services }): void {
+   const service = context.services.tags;
+ 
+-  app.post('/tags', async (request, reply) => {
++  app.post('/tags', { config: { permission: 'tags:write' } }, async (request, reply) => {
+     const input = parseWith(createTagSchema, request.body, 'tag');
+     const created = service.create(input, request.actor, request.id);
+     return reply.status(201).send(created);
+   });
+ 
+-  app.post('/tags/batch', async (request, reply) => {
++  app.post('/tags/batch', { config: { permission: 'tags:write' } }, async (request, reply) => {
+     const inputs = parseWith(batchCreateTagSchema, request.body, 'tag batch');
+     const created = service.createMany(inputs, request.actor, request.id);
+     return reply.status(201).send({ data: created });
+@@ -33,24 +33,24 @@ export function registerTagRoutes(app: FastifyInstance, context: ModuleContext &
+     return service.get(id);
+   });
+ 
+-  app.patch('/tags/:id', async (request) => {
++  app.patch('/tags/:id', { config: { permission: 'tags:write' } }, async (request) => {
+     const { id } = parseWith(idParamSchema, request.params, 'tag id');
+     const input = parseWith(updateTagSchema, request.body, 'tag');
+     return service.update(id, input, request.actor, request.id);
+   });
+ 
+-  app.delete('/tags/:id', async (request, reply) => {
++  app.delete('/tags/:id', { config: { permission: 'tags:write' } }, async (request, reply) => {
+     const { id } = parseWith(idParamSchema, request.params, 'tag id');
+     service.delete(id, request.actor, request.id);
+     return reply.status(204).send();
+   });
+ 
+-  app.post('/tags/:id/entries/:entryId', async (request, reply) => {
++  app.post('/tags/:id/entries/:entryId', { config: { permission: 'tags:write' } }, async (request, reply) => {
+     const { id, entryId } = parseWith(tagEntryParamsSchema, request.params, 'tag path');
+     return reply.status(201).send(service.attach(id, entryId, request.actor, request.id));
+   });
+ 
+-  app.delete('/tags/:id/entries/:entryId', async (request, reply) => {
++  app.delete('/tags/:id/entries/:entryId', { config: { permission: 'tags:write' } }, async (request, reply) => {
+     const { id, entryId } = parseWith(tagEntryParamsSchema, request.params, 'tag path');
+     service.detach(id, entryId, request.actor, request.id);
+     return reply.status(204).send();
+diff --git a/src/modules/webhooks/index.ts b/src/modules/webhooks/index.ts
+index b4cbb50..0740773 100644
+--- a/src/modules/webhooks/index.ts
++++ b/src/modules/webhooks/index.ts
+@@ -1,6 +1,6 @@
+ export { migration } from './migration.js';
+ export { WebhookRepository } from './repository.js';
+-export type { Webhook, WebhookFilter } from './repository.js';
++export type { Webhook, WebhookWithSecret, WebhookFilter } from './repository.js';
+ export { WebhookService } from './service.js';
+ export { registerWebhookRoutes } from './routes.js';
+ export * from './schema.js';
+diff --git a/src/modules/webhooks/openapi.ts b/src/modules/webhooks/openapi.ts
+index aa94697..de528ae 100644
+--- a/src/modules/webhooks/openapi.ts
++++ b/src/modules/webhooks/openapi.ts
+@@ -1,79 +1,86 @@
+ import { errorResponse, idParameter, jsonResponse, listOf, operation, pageParameters, ref } from '../../api/openapi/common.js';
+-import type { ModuleDocs } from '../../api/openapi/types.js';
++import type { JsonSchema, ModuleDocs } from '../../api/openapi/types.js';
++
++const webhookSchema: JsonSchema = {
++  "type": "object",
++  "additionalProperties": false,
++  "required": [
++    "id",
++    "url",
++    "events",
++    "description",
++    "active",
++    "failureCount",
++    "lastDeliveredAt",
++    "createdAt",
++    "updatedAt"
++  ],
++  "properties": {
++    "id": {
++      "type": "string",
++      "format": "uuid"
++    },
++    "url": {
++      "type": "string",
++      "format": "uri",
++      "maxLength": 500
++    },
++    "events": {
++      "type": "array",
++      "items": {
++        "type": "string",
++        "minLength": 1,
++        "maxLength": 60
++      },
++      "maxItems": 20
++    },
++    "description": {
++      "type": [
++        "string",
++        "null"
++      ],
++      "maxLength": 200,
++      "minLength": 1
++    },
++    "active": {
++      "type": "boolean"
++    },
++    "failureCount": {
++      "type": "integer"
++    },
++    "lastDeliveredAt": {
++      "type": [
++        "string",
++        "null"
++      ],
++      "format": "date"
++    },
++    "createdAt": {
++      "type": "string",
++      "format": "date-time"
++    },
++    "updatedAt": {
++      "type": "string",
++      "format": "date-time"
++    }
++  }
++};
+ 
+ /** OpenAPI fragment of the webhooks module. Generated from the field list; keep in step with schema.ts. */
+ export const docs: ModuleDocs = {
+   tag: { name: 'webhooks', description: "Webhooks deliver domain events from the outbox to an HTTPS endpoint, signed with the webhook secret." },
+   schemas: {
+-    Webhook: {
+-      "type": "object",
+-      "additionalProperties": false,
+-      "required": [
+-        "id",
+-        "url",
+-        "events",
+-        "description",
+-        "active",
+-        "secret",
+-        "failureCount",
+-        "lastDeliveredAt",
+-        "createdAt",
+-        "updatedAt"
+-      ],
+-      "properties": {
+-        "id": {
+-          "type": "string",
+-          "format": "uuid"
+-        },
+-        "url": {
+-          "type": "string",
+-          "format": "uri",
+-          "maxLength": 500
+-        },
+-        "events": {
+-          "type": "array",
+-          "items": {
+-            "type": "string",
+-            "minLength": 1,
+-            "maxLength": 60
+-          },
+-          "maxItems": 20
+-        },
+-        "description": {
+-          "type": [
+-            "string",
+-            "null"
+-          ],
+-          "maxLength": 200,
+-          "minLength": 1
+-        },
+-        "active": {
+-          "type": "boolean"
+-        },
+-        "secret": {
+-          "type": "string",
+-          "maxLength": 64,
+-          "minLength": 1
+-        },
+-        "failureCount": {
+-          "type": "integer"
+-        },
+-        "lastDeliveredAt": {
+-          "type": [
+-            "string",
+-            "null"
+-          ],
+-          "format": "date"
+-        },
+-        "createdAt": {
+-          "type": "string",
+-          "format": "date-time"
+-        },
+-        "updatedAt": {
+-          "type": "string",
+-          "format": "date-time"
+-        }
+-      }
++    Webhook: webhookSchema,
++    WebhookWithSecret: {
++      ...webhookSchema,
++      description: 'The webhook as created. The signing secret is shown here once; rotate-secret replaces it.',
++      required: [...(webhookSchema.required ?? []), 'secret'],
++      properties: { ...webhookSchema.properties, secret: { type: 'string', minLength: 1 } },
++    },
++    WebhookSecret: {
++      type: 'object',
++      required: ['id', 'secret'],
++      properties: { id: { type: 'string', format: 'uuid' }, secret: { type: 'string', minLength: 1 } },
+     },
+     CreateWebhookInput: {
+       "type": "object",
+@@ -153,7 +160,7 @@ export const docs: ModuleDocs = {
+       'x-permission': 'webhooks:write',
+         requestBody: { required: true, content: { 'application/json': { schema: ref('CreateWebhookInput') } } },
+         responses: {
+-          '201': jsonResponse('The created webhook', ref('Webhook')),
++          '201': jsonResponse('The created webhook, with its signing secret (shown only here)', ref('WebhookWithSecret')),
+         },
+       }),
+       get: operation({
+@@ -178,7 +185,21 @@ export const docs: ModuleDocs = {
+       'x-permission': 'webhooks:write',
+         requestBody: { required: true, content: { 'application/json': { schema: { type: 'array', items: ref('CreateWebhookInput'), minItems: 1, maxItems: 100 } } } },
+         responses: {
+-          '201': jsonResponse('The created webhooks, in request order', { type: 'object', required: ['data'], properties: { data: { type: 'array', items: ref('Webhook') } } }),
++          '201': jsonResponse('The created webhooks, in request order', { type: 'object', required: ['data'], properties: { data: { type: 'array', items: ref('WebhookWithSecret') } } }),
++        },
++      }),
++    },
++    '/webhooks/{id}/rotate-secret': {
++      post: operation({
++        operationId: 'rotateWebhookSecret',
++        summary: 'Replace the signing secret; the reply is the only place the new secret is shown',
++        tags: ['webhooks'],
++      'x-permission': 'webhooks:write',
++        parameters: [idParameter],
++        responses: {
++          '200': jsonResponse('The webhook id and its new secret', ref('WebhookSecret')),
++          '400': errorResponse('Malformed id'),
++          '404': errorResponse('No such webhook'),
+         },
+       }),
+     },
+diff --git a/src/modules/webhooks/repository.ts b/src/modules/webhooks/repository.ts
+index e31c156..779dd6c 100644
+--- a/src/modules/webhooks/repository.ts
++++ b/src/modules/webhooks/repository.ts
+@@ -1,4 +1,4 @@
+-import { randomUUID } from 'node:crypto';
++import { randomBytes, randomUUID } from 'node:crypto';
+ import { execute, queryAll, queryOne, type Database } from '../../core/db.js';
+ import type { Page, PageResult } from '../../core/schemas.js';
+ import type { CreateWebhookInput, UpdateWebhookInput } from './schema.js';
+@@ -46,7 +46,8 @@ function toDelivery(row: WebhookDeliveryRow): WebhookDelivery {
+     deliveredAt: row.delivered_at,
+   };
+ }
+-export interface Webhook {
++/** A webhook as stored, with its signing secret. Never leaves the service layer except through `WebhookWithSecret`. */
++export interface StoredWebhook {
+   id: string;
+   url: string;
+   events: string[];
+@@ -59,6 +60,17 @@ export interface Webhook {
+   updatedAt: string;
+ }
+ 
++/** What every read, list and update answers: the webhook without its signing secret. */
++export type Webhook = Omit<StoredWebhook, 'secret'>;
++
++/** The reply of a create: the only place a signing secret is shown (besides rotate-secret). */
++export type WebhookWithSecret = Webhook & { secret: string };
++
++export function toPublicWebhook(stored: StoredWebhook): Webhook {
++  const { secret: _secret, ...rest } = stored;
++  return rest;
++}
++
+ interface WebhookRow {
+   id: string;
+   url: string;
+@@ -78,7 +90,7 @@ export interface WebhookFilter {
+ 
+ const columns = 'id, url, events, description, active, secret, failure_count, last_delivered_at, created_at, updated_at';
+ 
+-function toWebhook(row: WebhookRow): Webhook {
++function toWebhook(row: WebhookRow): StoredWebhook {
+   return {
+     id: row.id,
+     url: row.url,
+@@ -104,21 +116,25 @@ function buildWhere(filter: WebhookFilter): { clause: string; params: unknown[]
+   return { clause, params };
+ }
+ 
++function newSecret(): string {
++  return randomBytes(24).toString('hex');
++}
++
+ export class WebhookRepository {
+   constructor(
+     private readonly db: Database,
+     private readonly clock: Clock = systemClock,
+   ) {}
+ 
+-  create(input: CreateWebhookInput): Webhook {
++  create(input: CreateWebhookInput): StoredWebhook {
+     const now = this.clock.now().toISOString();
+-    const webhook: Webhook = {
++    const webhook: StoredWebhook = {
+       id: randomUUID(),
+       url: input.url,
+       events: input.events,
+       description: input.description ?? null,
+       active: input.active,
+-      secret: randomUUID().replace(/-/g, ''),
++      secret: newSecret(),
+       failureCount: 0,
+       lastDeliveredAt: null,
+       createdAt: now,
+@@ -139,26 +155,26 @@ export class WebhookRepository {
+     return webhook;
+   }
+ 
+-  findById(id: string): Webhook | undefined {
++  findById(id: string): StoredWebhook | undefined {
+     const row = queryOne<WebhookRow>(this.db, `SELECT ${columns} FROM webhooks WHERE id = ?`, [id]);
+     return row ? toWebhook(row) : undefined;
+   }
+ 
+   /** The rows with these ids, in the order given; missing ids are left out. */
+-  findMany(ids: string[]): Webhook[] {
++  findMany(ids: string[]): StoredWebhook[] {
+     if (ids.length === 0) {
+       return [];
+     }
+     const rows = queryAll<WebhookRow>(this.db, `SELECT ${columns} FROM webhooks WHERE id IN (${ids.map(() => '?').join(', ')})`, ids);
+     const byId = new Map(rows.map((row) => [row.id, toWebhook(row)]));
+-    return ids.map((id) => byId.get(id)).filter((row): row is Webhook => row !== undefined);
++    return ids.map((id) => byId.get(id)).filter((row): row is StoredWebhook => row !== undefined);
+   }
+ 
+   exists(id: string): boolean {
+     return queryOne<{ one: number }>(this.db, 'SELECT 1 AS one FROM webhooks WHERE id = ?', [id]) !== undefined;
+   }
+ 
+-  list(filter: WebhookFilter, page: Page): PageResult<Webhook> {
++  list(filter: WebhookFilter, page: Page): PageResult<StoredWebhook> {
+     const { clause, params } = buildWhere(filter);
+     const countRow = queryOne<{ count: number }>(this.db, `SELECT COUNT(*) AS count FROM webhooks${clause}`, params);
+     const rows = queryAll<WebhookRow>(
+@@ -169,12 +185,12 @@ export class WebhookRepository {
+     return { items: rows.map(toWebhook), total: Number(countRow?.count ?? 0) };
+   }
+ 
+-  update(id: string, input: UpdateWebhookInput): Webhook | undefined {
++  update(id: string, input: UpdateWebhookInput): StoredWebhook | undefined {
+     const existing = this.findById(id);
+     if (!existing) {
+       return undefined;
+     }
+-    const next: Webhook = {
++    const next: StoredWebhook = {
+       ...existing,
+       url: input.url ?? existing.url,
+       events: input.events ?? existing.events,
+@@ -193,6 +209,13 @@ export class WebhookRepository {
+     return next;
+   }
+ 
++  /** Replaces the signing secret and returns the new one. */
++  rotateSecret(id: string): string | undefined {
++    const secret = newSecret();
++    const result = execute(this.db, 'UPDATE webhooks SET secret = ?, updated_at = ? WHERE id = ?', [secret, this.clock.now().toISOString(), id]);
++    return result.changes > 0 ? secret : undefined;
++  }
++
+   delete(id: string): boolean {
+     const result = execute(this.db, 'DELETE FROM webhooks WHERE id = ?', [id]);
+     return result.changes > 0;
+@@ -204,7 +227,7 @@ export class WebhookRepository {
+   }
+ 
+   /** The active webhooks subscribed to an event name. The events list is JSON, so the filter runs in memory. */
+-  activeFor(eventName: string): Webhook[] {
++  activeFor(eventName: string): StoredWebhook[] {
+     return queryAll<WebhookRow>(this.db, `SELECT ${columns} FROM webhooks WHERE active = 1 ORDER BY created_at, id`).map(toWebhook).filter((hook) => hook.events.includes(eventName));
+   }
+ 
+diff --git a/src/modules/webhooks/routes.ts b/src/modules/webhooks/routes.ts
+index e0a4bcc..cd5978e 100644
+--- a/src/modules/webhooks/routes.ts
++++ b/src/modules/webhooks/routes.ts
+@@ -56,6 +56,11 @@ export function registerWebhookRoutes(app: FastifyInstance, context: ModuleConte
+     return service.ping(id);
+   });
+ 
++  app.post('/webhooks/:id/rotate-secret', { config: { permission: 'webhooks:write' } }, async (request) => {
++    const { id } = parseWith(idParamSchema, request.params, 'webhook id');
++    return service.rotateSecret(id, request.actor, request.id);
++  });
++
+   app.get('/webhooks/:id/deliveries', { config: { permission: 'webhooks:read' } }, async (request) => {
+     const { id } = parseWith(idParamSchema, request.params, 'webhook id');
+     const query = parseWith(pageQuerySchema.strict(), request.query, 'query');
+diff --git a/src/modules/webhooks/service.ts b/src/modules/webhooks/service.ts
+index 2e14e07..e1128af 100644
+--- a/src/modules/webhooks/service.ts
++++ b/src/modules/webhooks/service.ts
+@@ -5,7 +5,7 @@ import type { Page, PageResult } from '../../core/schemas.js';
+ import { NotFoundError } from '../../shared/errors.js';
+ import type { Clock } from '../../shared/clock.js';
+ import type { Repositories } from '../index.js';
+-import type { Webhook, WebhookFilter } from './repository.js';
++import { toPublicWebhook, type StoredWebhook, type Webhook, type WebhookFilter, type WebhookWithSecret } from './repository.js';
+ import type { CreateWebhookInput, UpdateWebhookInput } from './schema.js';
+ import { createHmac } from 'node:crypto';
+ import type { DomainEvent } from '../../core/events.js';
+@@ -54,7 +54,7 @@ export interface WebhookServiceDeps {
+ export class WebhookService {
+   constructor(private readonly deps: WebhookServiceDeps) {}
+ 
+-  get(id: string): Webhook {
++  private getStored(id: string): StoredWebhook {
+     const webhook = this.deps.repos.webhooks.findById(id);
+     if (!webhook) {
+       throw new NotFoundError('Webhook', id);
+@@ -62,26 +62,45 @@ export class WebhookService {
+     return webhook;
+   }
+ 
+-  list(filter: WebhookFilter, page: Page): PageResult<Webhook> {
+-    return this.deps.repos.webhooks.list(filter, page);
++  /** The webhook without its signing secret. */
++  get(id: string): Webhook {
++    return toPublicWebhook(this.getStored(id));
+   }
+ 
+-  create(input: CreateWebhookInput, actor: Actor, requestId: string | null): Webhook {
++  list(filter: WebhookFilter, page: Page): PageResult<Webhook> {
++    const result = this.deps.repos.webhooks.list(filter, page);
++    return { items: result.items.map(toPublicWebhook), total: result.total };
++  }
+ 
++  /** Answers the webhook with its secret: the one place the secret is shown. Audit rows never carry it. */
++  create(input: CreateWebhookInput, actor: Actor, requestId: string | null): WebhookWithSecret {
+     return transaction(this.deps.db, () => {
+       const created = this.deps.repos.webhooks.create(input);
+-      this.deps.audit.record({ actor, action: 'webhook.created', entityType: 'webhook', entityId: created.id, after: created, requestId });
+-      return created;
++      this.deps.audit.record({ actor, action: 'webhook.created', entityType: 'webhook', entityId: created.id, after: toPublicWebhook(created), requestId });
++      return { ...toPublicWebhook(created), secret: created.secret };
++    });
++  }
++
++  /** Replaces the signing secret; the reply is the only place the new one is shown. */
++  rotateSecret(id: string, actor: Actor, requestId: string | null): { id: string; secret: string } {
++    const existing = this.getStored(id);
++    return transaction(this.deps.db, () => {
++      const secret = this.deps.repos.webhooks.rotateSecret(id);
++      if (secret === undefined) {
++        throw new NotFoundError('Webhook', id);
++      }
++      this.deps.audit.record({ actor, action: 'webhook.secret_rotated', entityType: 'webhook', entityId: id, before: toPublicWebhook(existing), after: toPublicWebhook({ ...existing, secret }), requestId });
++      return { id, secret };
+     });
+   }
+ 
+   /** Creates several webhooks in one transaction: either every row is written or none is. */
+-  createMany(inputs: CreateWebhookInput[], actor: Actor, requestId: string | null): Webhook[] {
++  createMany(inputs: CreateWebhookInput[], actor: Actor, requestId: string | null): WebhookWithSecret[] {
+     return transaction(this.deps.db, () => inputs.map((input) => this.create(input, actor, requestId)));
+   }
+ 
+   getMany(ids: string[]): Webhook[] {
+-    const found = this.deps.repos.webhooks.findMany(ids);
++    const found = this.deps.repos.webhooks.findMany(ids).map(toPublicWebhook);
+     if (found.length !== new Set(ids).size) {
+       const missing = ids.find((id) => !found.some((row) => row.id === id));
+       throw new NotFoundError('Webhook', missing ?? ids[0]);
+@@ -93,10 +112,11 @@ export class WebhookService {
+     const existing = this.get(id);
+ 
+     return transaction(this.deps.db, () => {
+-      const updated = this.deps.repos.webhooks.update(id, input);
+-      if (!updated) {
++      const stored = this.deps.repos.webhooks.update(id, input);
++      if (!stored) {
+         throw new NotFoundError('Webhook', id);
+       }
++      const updated = toPublicWebhook(stored);
+       this.deps.audit.record({ actor, action: 'webhook.updated', entityType: 'webhook', entityId: id, before: existing, after: updated, requestId });
+       return updated;
+     });
+@@ -143,7 +163,7 @@ export class WebhookService {
+ 
+   /** Sends a synthetic `webhook.ping` event to one webhook. */
+   async ping(id: string): Promise<WebhookDelivery> {
+-    const hook = this.get(id);
++    const hook = this.getStored(id);
+     const event: DomainEvent = { id: `ping-${this.deps.clock.now().getTime()}`, name: 'webhook.ping', entityType: 'webhook', entityId: hook.id, payload: { webhookId: hook.id }, occurredAt: this.deps.clock.now().toISOString(), publishedAt: null };
+     return this.deliver(hook, event);
+   }
+@@ -153,7 +173,7 @@ export class WebhookService {
+     return this.deps.repos.webhooks.deliveries(id, page);
+   }
+ 
+-  private async deliver(hook: Webhook, event: DomainEvent): Promise<WebhookDelivery> {
++  private async deliver(hook: StoredWebhook, event: DomainEvent): Promise<WebhookDelivery> {
+     const delivery = this.deps.repos.webhooks.createDelivery(hook.id, event.id, event.name);
+     const timestamp = this.deps.clock.now().toISOString();
+     const body = JSON.stringify({ id: event.id, name: event.name, entityType: event.entityType, entityId: event.entityId, payload: event.payload, occurredAt: event.occurredAt });
+diff --git a/src/shared/config.ts b/src/shared/config.ts
+index cf69dd5..c043e9c 100644
+--- a/src/shared/config.ts
++++ b/src/shared/config.ts
+@@ -7,6 +7,7 @@ export interface Config {
+   logLevel: LogLevel;
+   jobPollIntervalMs: number;
+   jobConcurrency: number;
++  rateLimit: { writesPerMinute: number; failedAuthPerMinute: number };
+ }
+ 
+ export type Env = Record<string, string | undefined>;
+@@ -18,6 +19,7 @@ const defaults: Config = {
+   logLevel: 'info',
+   jobPollIntervalMs: 500,
+   jobConcurrency: 2,
++  rateLimit: { writesPerMinute: 120, failedAuthPerMinute: 20 },
+ };
+ 
+ function readInteger(env: Env, name: string, fallback: number): number {
+@@ -25,8 +27,8 @@ function readInteger(env: Env, name: string, fallback: number): number {
+   if (raw === undefined || raw === '') {
+     return fallback;
+   }
+-  const parsed = Number.parseInt(raw, 10);
+-  if (!Number.isFinite(parsed) || parsed < 0) {
++  const parsed = Number(raw.trim());
++  if (!/^\s*\d+\s*$/.test(raw) || !Number.isSafeInteger(parsed)) {
+     throw new Error(`${name} must be a non-negative integer, got "${raw}"`);
+   }
+   return parsed;
+@@ -51,5 +53,9 @@ export function loadConfig(env: Env = process.env): Config {
+     logLevel: readLogLevel(env, defaults.logLevel),
+     jobPollIntervalMs: readInteger(env, 'JOB_POLL_INTERVAL_MS', defaults.jobPollIntervalMs),
+     jobConcurrency: Math.max(1, readInteger(env, 'JOB_CONCURRENCY', defaults.jobConcurrency)),
++    rateLimit: {
++      writesPerMinute: readInteger(env, 'RATE_LIMIT_WRITES_PER_MINUTE', defaults.rateLimit.writesPerMinute),
++      failedAuthPerMinute: readInteger(env, 'RATE_LIMIT_FAILED_AUTH_PER_MINUTE', defaults.rateLimit.failedAuthPerMinute),
++    },
+   };
+ }
+diff --git a/src/shared/errors.ts b/src/shared/errors.ts
+index cc01fe8..b0fb37e 100644
+--- a/src/shared/errors.ts
++++ b/src/shared/errors.ts
+@@ -144,8 +144,8 @@ export class IdempotencyMismatchError extends AppError {
+ }
+ 
+ export class RateLimitedError extends AppError {
+-  constructor(limit: number, retryAfterSeconds: number) {
+-    super('rate_limited', `Rate limit of ${limit} write requests per minute exceeded`, { limit, retryAfterSeconds });
++  constructor(limit: number, retryAfterSeconds: number, message?: string) {
++    super('rate_limited', message ?? `Rate limit of ${limit} write requests per minute exceeded`, { limit, retryAfterSeconds });
+   }
+ }
+ 
+diff --git a/test/api/rate-limit.test.ts b/test/api/rate-limit.test.ts
+index b971ec6..8884f62 100644
+--- a/test/api/rate-limit.test.ts
++++ b/test/api/rate-limit.test.ts
+@@ -1,7 +1,7 @@
+ import assert from 'node:assert/strict';
+ import { afterEach, beforeEach, describe, it } from 'node:test';
+ import { buildApp, type LedgerApp } from '../../src/api/app.js';
+-import { RateLimiter, registerRateLimit } from '../../src/api/plugins/rate-limit.js';
++import { RateLimiter } from '../../src/api/plugins/rate-limit.js';
+ import { openMemoryDatabase, type Database } from '../../src/core/db.js';
+ import { createManualClock, type ManualClock } from '../../src/shared/clock.js';
+ import { silentLogger } from '../../src/shared/logger.js';
+@@ -36,8 +36,7 @@ describe('rate limit plugin', () => {
+   beforeEach(async () => {
+     db = openMemoryDatabase();
+     clock = createManualClock(new Date('2024-06-15T12:00:00.000Z'));
+-    app = buildApp({ db, clock, logger: silentLogger });
+-    registerRateLimit(app, { clock, limit: 2, windowSeconds: 60 });
++    app = buildApp({ db, clock, logger: silentLogger, rateLimit: { writesPerMinute: 2, failedAuthPerMinute: 3 } });
+     await app.ready();
+     headers = { 'x-api-key': app.repos.apiKeys.issue('t', 'admin').secret };
+   });
+@@ -81,3 +80,72 @@ describe('rate limit plugin', () => {
+     assert.equal(limited.statusCode, 429);
+   });
+ });
++
++describe('rate limit: forged keys, failed authentication, defaults', () => {
++  let db: Database;
++  let app: LedgerApp;
++  let clock: ManualClock;
++
++  beforeEach(async () => {
++    db = openMemoryDatabase();
++    clock = createManualClock(new Date('2024-06-15T12:00:00.000Z'));
++    app = buildApp({ db, clock, logger: silentLogger, rateLimit: { writesPerMinute: 2, failedAuthPerMinute: 3 } });
++    await app.ready();
++  });
++
++  afterEach(async () => {
++    await app.close();
++    db.close();
++  });
++
++  const post = (headers: Record<string, string>, name: string) =>
++    app.inject({ method: 'POST', url: '/accounts', headers, payload: { name, type: 'asset' } });
++
++  it('never charges a forged key that ends like a real one to the real key', async () => {
++    const secret = app.repos.apiKeys.issue('real', 'admin').secret;
++    const forged = { 'x-api-key': `lk_forged${secret.slice(-12)}` };
++    const real = { 'x-api-key': secret };
++    for (let i = 0; i < 2; i++) assert.equal((await post(forged, `F${i}`)).statusCode, 401);
++    assert.equal((await post(real, 'R1')).statusCode, 201);
++    assert.equal((await post(real, 'R2')).statusCode, 201);
++    assert.equal((await post(real, 'R3')).statusCode, 429);
++  });
++
++  it('throttles failed authentication per address, and a valid key from that address is unaffected', async () => {
++    const real = { 'x-api-key': app.repos.apiKeys.issue('real', 'admin').secret };
++    for (let i = 0; i < 3; i++) assert.equal((await app.inject({ method: 'GET', url: '/accounts', headers: { 'x-api-key': `lk_bad${i}` } })).statusCode, 401);
++    const blocked = await app.inject({ method: 'GET', url: '/accounts' });
++    assert.equal(blocked.statusCode, 429);
++    assert.equal(blocked.json().error.code, 'rate_limited');
++    assert.ok(blocked.headers['retry-after']);
++    assert.equal((await app.inject({ method: 'GET', url: '/accounts', headers: real })).statusCode, 200);
++    assert.equal((await app.inject({ method: 'GET', url: '/health' })).statusCode, 200);
++    assert.equal((await app.inject({ method: 'GET', url: '/openapi.json' })).statusCode, 200);
++    clock.advance(60_000);
++    assert.equal((await app.inject({ method: 'GET', url: '/accounts' })).statusCode, 401);
++  });
++
++  it('counts a revoked key as a failed authentication', async () => {
++    const issued = app.repos.apiKeys.issue('gone', 'admin');
++    app.repos.apiKeys.revoke(issued.key.id);
++    for (let i = 0; i < 3; i++) assert.equal((await app.inject({ method: 'GET', url: '/accounts', headers: { 'x-api-key': issued.secret } })).statusCode, 401);
++    assert.equal((await app.inject({ method: 'GET', url: '/accounts', headers: { 'x-api-key': issued.secret } })).statusCode, 429);
++  });
++
++  it('limits nothing and sends no limit header without the option, and 0 turns a limit off', async () => {
++    const plain = buildApp({ db: openMemoryDatabase(), clock, logger: silentLogger });
++    const headers = { 'x-api-key': plain.repos.apiKeys.issue('k', 'admin').secret };
++    for (let i = 0; i < 5; i++) {
++      const res = await plain.inject({ method: 'POST', url: '/accounts', headers, payload: { name: `P${i}`, type: 'asset' } });
++      assert.equal(res.statusCode, 201);
++      assert.equal(res.headers['ratelimit-limit'], undefined);
++    }
++    for (let i = 0; i < 30; i++) assert.equal((await plain.inject({ method: 'GET', url: '/accounts' })).statusCode, 401);
++    await plain.close();
++    const off = buildApp({ db: openMemoryDatabase(), clock, logger: silentLogger, rateLimit: { writesPerMinute: 0, failedAuthPerMinute: 0 } });
++    const offHeaders = { 'x-api-key': off.repos.apiKeys.issue('k', 'admin').secret };
++    for (let i = 0; i < 5; i++) assert.equal((await off.inject({ method: 'POST', url: '/accounts', headers: offHeaders, payload: { name: `O${i}`, type: 'asset' } })).statusCode, 201);
++    for (let i = 0; i < 30; i++) assert.equal((await off.inject({ method: 'GET', url: '/accounts' })).statusCode, 401);
++    await off.close();
++  });
++});
+diff --git a/test/cli/attachments.test.ts b/test/cli/attachments.test.ts
+index 9da5430..f88fe4e 100644
+--- a/test/cli/attachments.test.ts
++++ b/test/cli/attachments.test.ts
+@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
+ import { afterEach, beforeEach, describe, it } from 'node:test';
+ import type { AddressInfo } from 'node:net';
+ import { runLedgerCli } from '../../src/cli/main.js';
+-import { createTestApp, nextSeq, type TestContext } from '../helpers.js';
++import { createEntityOfType, createTestApp, nextSeq, type TestContext } from '../helpers.js';
+ 
+ describe('ledger attachments command', () => {
+   let ctx: TestContext;
+@@ -24,7 +24,8 @@ describe('ledger attachments command', () => {
+   it('creates, lists, gets and deletes a attachment', async () => {
+ 
+     void nextSeq;
+-    assert.equal(await runLedgerCli(['attachments', 'create', '--entityType', "entry", '--entityId', "00000000-0000-4000-8000-000000000001", '--fileName', "FileName 1", '--contentType', "application/pdf", '--sizeBytes', "2", '--sha256', "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"], io), 0, out.at(-1));
++    const entityId = await createEntityOfType(ctx, 'entry');
++    assert.equal(await runLedgerCli(['attachments', 'create', '--entityType', "entry", '--entityId', entityId, '--fileName', "FileName 1", '--contentType', "application/pdf", '--sizeBytes', "2", '--sha256', "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"], io), 0, out.at(-1));
+     const created = JSON.parse(out.at(-1)!);
+     assert.match(created.id, /^[0-9a-f-]{36}$/);
+     assert.equal(await runLedgerCli(['attachments', 'list', '--limit', '5'], io), 0, out.at(-1));
+diff --git a/test/cli/notes.test.ts b/test/cli/notes.test.ts
+index d7a358b..303a83e 100644
+--- a/test/cli/notes.test.ts
++++ b/test/cli/notes.test.ts
+@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
+ import { afterEach, beforeEach, describe, it } from 'node:test';
+ import type { AddressInfo } from 'node:net';
+ import { runLedgerCli } from '../../src/cli/main.js';
+-import { createTestApp, nextSeq, type TestContext } from '../helpers.js';
++import { createEntityOfType, createTestApp, nextSeq, type TestContext } from '../helpers.js';
+ 
+ describe('ledger notes command', () => {
+   let ctx: TestContext;
+@@ -24,7 +24,8 @@ describe('ledger notes command', () => {
+   it('creates, lists, gets and deletes a note', async () => {
+ 
+     void nextSeq;
+-    assert.equal(await runLedgerCli(['notes', 'create', '--entityType', "account", '--entityId', "00000000-0000-4000-8000-000000000001", '--body', "Body 1"], io), 0, out.at(-1));
++    const entityId = await createEntityOfType(ctx, 'account');
++    assert.equal(await runLedgerCli(['notes', 'create', '--entityType', "account", '--entityId', entityId, '--body', "Body 1"], io), 0, out.at(-1));
+     const created = JSON.parse(out.at(-1)!);
+     assert.match(created.id, /^[0-9a-f-]{36}$/);
+     assert.equal(await runLedgerCli(['notes', 'list', '--limit', '5'], io), 0, out.at(-1));
+diff --git a/test/client/attachments.test.ts b/test/client/attachments.test.ts
+index d113566..14dd376 100644
+--- a/test/client/attachments.test.ts
++++ b/test/client/attachments.test.ts
+@@ -1,7 +1,7 @@
+ import assert from 'node:assert/strict';
+ import { afterEach, beforeEach, describe, it } from 'node:test';
+ import { ClientError, LedgerClient } from '../../src/client/index.js';
+-import { createAttachment, createTestApp, sampleAttachment, type TestContext } from '../helpers.js';
++import { createAttachment, createEntityOfType, createTestApp, sampleAttachment, type TestContext } from '../helpers.js';
+ import { listenAndConnect } from './listen.js';
+ 
+ describe('attachments client', () => {
+@@ -30,7 +30,7 @@ describe('attachments client', () => {
+ 
+   it('creates a batch through the client', async () => {
+     const first = await createAttachment(ctx);
+-    const inputs = [sampleAttachment({ fileName: "FileName 2" })].map((input) => ({ ...input, ...({}) }));
++    const inputs = [sampleAttachment({ entityId: await createEntityOfType(ctx, 'entry'), fileName: "FileName 2" })].map((input) => ({ ...input, ...({}) }));
+     const created = await client.attachments.createMany(inputs as never);
+     assert.equal(created.length, 1);
+     assert.notEqual(created[0]?.id, first.id);
+diff --git a/test/client/notes.test.ts b/test/client/notes.test.ts
+index 83a27c6..06fc164 100644
+--- a/test/client/notes.test.ts
++++ b/test/client/notes.test.ts
+@@ -1,7 +1,7 @@
+ import assert from 'node:assert/strict';
+ import { afterEach, beforeEach, describe, it } from 'node:test';
+ import { ClientError, LedgerClient } from '../../src/client/index.js';
+-import { createNote, createTestApp, sampleNote, type TestContext } from '../helpers.js';
++import { createEntityOfType, createNote, createTestApp, sampleNote, type TestContext } from '../helpers.js';
+ import { listenAndConnect } from './listen.js';
+ 
+ describe('notes client', () => {
+@@ -30,7 +30,7 @@ describe('notes client', () => {
+ 
+   it('creates a batch through the client', async () => {
+     const first = await createNote(ctx);
+-    const inputs = [sampleNote({ body: "Body 2" })].map((input) => ({ ...input, ...({}) }));
++    const inputs = [sampleNote({ entityId: await createEntityOfType(ctx, 'account'), body: "Body 2" })].map((input) => ({ ...input, ...({}) }));
+     const created = await client.notes.createMany(inputs as never);
+     assert.equal(created.length, 1);
+     assert.notEqual(created[0]?.id, first.id);
+diff --git a/test/client/webhooks.test.ts b/test/client/webhooks.test.ts
+index 8b8e0a0..30bb9f3 100644
+--- a/test/client/webhooks.test.ts
++++ b/test/client/webhooks.test.ts
+@@ -20,7 +20,9 @@ describe('webhooks client', () => {
+   it('gets, lists and deletes a webhook over HTTP', async () => {
+     const created = await createWebhook(ctx);
+     const fetched = await client.webhooks.get(created.id);
+-    assert.deepEqual(fetched, created);
++    const { secret, ...publicFields } = created;
++    assert.ok(secret);
++    assert.deepEqual(fetched, publicFields);
+     const page = await client.webhooks.list({ limit: 5 });
+     assert.equal(page.pagination.total, 1);
+     assert.equal(page.data[0]?.id, created.id);
+diff --git a/test/helpers.ts b/test/helpers.ts
+index 2bed3b7..e75f200 100644
+--- a/test/helpers.ts
++++ b/test/helpers.ts
+@@ -1,7 +1,7 @@
+ import { buildApp, type LedgerApp } from '../src/api/app.js';
+ import { openMemoryDatabase, type Database } from '../src/core/db.js';
+ import type { Role } from '../src/core/permissions.js';
+-import type { Account, Entry, ApiKey, Category, Counterparty, Tag, Budget, Invoice, Payment, Statement, ExchangeRate, Reconciliation, Transfer, RecurringRule, Webhook, Attachment, Note } from '../src/modules/index.js';
++import type { Account, Entry, ApiKey, Category, Counterparty, Tag, Budget, Invoice, Payment, Statement, ExchangeRate, Reconciliation, Transfer, RecurringRule, WebhookWithSecret, Attachment, Note } from '../src/modules/index.js';
+ import { createManualClock, type ManualClock } from '../src/shared/clock.js';
+ import { silentLogger } from '../src/shared/logger.js';
+ 
+@@ -320,13 +320,13 @@ export function sampleWebhook(overrides: Record<string, unknown> = {}): Record<s
+   };
+ }
+ 
+-export async function createWebhook(ctx: TestContext, overrides: Record<string, unknown> = {}): Promise<Webhook> {
++export async function createWebhook(ctx: TestContext, overrides: Record<string, unknown> = {}): Promise<WebhookWithSecret> {
+ 
+   const response = await ctx.app.inject({ method: 'POST', url: '/webhooks', headers: ctx.headers, payload: sampleWebhook(overrides) });
+   if (response.statusCode !== 201) {
+     throw new Error(`createWebhook failed: ${response.body}`);
+   }
+-  return response.json<Webhook>();
++  return response.json<WebhookWithSecret>();
+ }
+ 
+ export function sampleAttachment(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+@@ -341,7 +341,22 @@ export function sampleAttachment(overrides: Record<string, unknown> = {}): Recor
+   };
+ }
+ 
++/** Creates a real row of the given type and returns its id (attachments and notes point at real entities). */
++export async function createEntityOfType(ctx: TestContext, entityType: string): Promise<string> {
++  switch (entityType) {
++    case 'account': return (await createAccount(ctx)).id;
++    case 'entry': return (await createEntry(ctx)).id;
++    case 'invoice': return (await createInvoice(ctx)).id;
++    case 'payment': return (await createPayment(ctx)).id;
++    case 'counterparty': return (await createCounterparty(ctx)).id;
++    default: throw new Error(`no helper for entity type ${entityType}`);
++  }
++}
++
+ export async function createAttachment(ctx: TestContext, overrides: Record<string, unknown> = {}): Promise<Attachment> {
++  if (overrides['entityId'] === undefined) {
++    overrides = { ...overrides, entityId: await createEntityOfType(ctx, String(overrides['entityType'] ?? 'entry')) };
++  }
+ 
+   const response = await ctx.app.inject({ method: 'POST', url: '/attachments', headers: ctx.headers, payload: sampleAttachment(overrides) });
+   if (response.statusCode !== 201) {
+@@ -361,6 +376,9 @@ export function sampleNote(overrides: Record<string, unknown> = {}): Record<stri
+ }
+ 
+ export async function createNote(ctx: TestContext, overrides: Record<string, unknown> = {}): Promise<Note> {
++  if (overrides['entityId'] === undefined) {
++    overrides = { ...overrides, entityId: await createEntityOfType(ctx, String(overrides['entityType'] ?? 'account')) };
++  }
+ 
+   const response = await ctx.app.inject({ method: 'POST', url: '/notes', headers: ctx.headers, payload: sampleNote(overrides) });
+   if (response.statusCode !== 201) {
+diff --git a/test/integration/permissions.test.ts b/test/integration/permissions.test.ts
+index 01dae97..4361968 100644
+--- a/test/integration/permissions.test.ts
++++ b/test/integration/permissions.test.ts
+@@ -1,6 +1,7 @@
+ import assert from 'node:assert/strict';
+ import { afterEach, beforeEach, describe, it } from 'node:test';
+ import { buildApp } from '../../src/api/app.js';
++import { buildOpenApiDocument } from '../../src/api/openapi/index.js';
+ import { openMemoryDatabase } from '../../src/core/db.js';
+ import { grants, permissionKeys, roles } from '../../src/core/permissions.js';
+ import { silentLogger } from '../../src/shared/logger.js';
+@@ -68,24 +69,57 @@ describe('permissions across modules', () => {
+     assert.equal(operator.statusCode, 403);
+   });
+ 
+-  it('lists the routes that have no permission entry', () => {
+-    const open = openRoutes();
+-    // Every open route must be one of the known ones; a route that gains a permission simply drops off.
+-    const known = new Set([
+-      'DELETE /categories/:id',
+-      'PATCH /categories/:id',
+-      'DELETE /tags/:id',
+-      'DELETE /tags/:id/entries/:entryId',
+-      'PATCH /tags/:id',
+-      'POST /notes',
+-      'POST /notes/batch',
+-      'POST /recurring-rules/run-due',
+-      'POST /tags',
+-      'POST /tags/batch',
+-      'POST /tags/:id/entries/:entryId',
+-    ]);
+-    for (const route of open) {
+-      assert.ok(known.has(route), `route without a permission entry: ${route}`);
++  it('has no route without a permission entry', () => {
++    assert.deepEqual(openRoutes(), []);
++  });
++
++  it('refuses to register a route that declares neither a permission nor public', () => {
++    const db = openMemoryDatabase();
++    const app = buildApp({ db, logger: silentLogger });
++    assert.throws(() => app.get('/zz-open', async () => ({})), /declares no config.permission/);
++    db.close();
++  });
++
++  it('refuses a viewer on every documented write and no documented read; an operator passes them all', async () => {
++    const document = buildOpenApiDocument({ version: 'test' });
++    const id = '00000000-0000-4000-8000-000000000000';
++    let checked = 0;
++    for (const [path, item] of Object.entries(document.paths)) {
++      const url = path.replace(/\{\w+\}/g, id);
++      for (const method of Object.keys(item)) {
++        const operation = item[method as 'get']!;
++        if (operation['x-permission'] === undefined) continue; // public routes
++        const verb = method.toUpperCase();
++        const payload = verb === 'GET' ? undefined : {};
++        const viewer = await ctx.app.inject({ method: verb as 'GET', url, headers: ctx.as('viewer'), ...(payload ? { payload } : {}) });
++        if (verb === 'GET') {
++          assert.notEqual(viewer.statusCode, 403, `viewer ${verb} ${path}`);
++        } else {
++          assert.equal(viewer.statusCode, 403, `viewer ${verb} ${path}`);
++          assert.equal(viewer.json().error.code, 'forbidden');
++        }
++        const operator = await ctx.app.inject({ method: verb as 'GET', url, headers: ctx.as('operator'), ...(payload ? { payload } : {}) });
++        if (path.startsWith('/api-keys') && verb !== 'GET') {
++          assert.equal(operator.statusCode, 403, `operator ${verb} ${path}`);
++        } else {
++          assert.notEqual(operator.statusCode, 403, `operator ${verb} ${path}`);
++        }
++        checked += 1;
++      }
++    }
++    assert.ok(checked > 100, `only ${checked} operations checked`);
++  });
++
++  it('refuses a viewer on the writes that once had no permission entry', async () => {
++    const id = '00000000-0000-4000-8000-000000000000';
++    const writes: Array<[string, string]> = [
++      ['PATCH', `/categories/${id}`], ['DELETE', `/categories/${id}`], ['POST', '/tags'], ['POST', '/tags/batch'],
++      ['PATCH', `/tags/${id}`], ['DELETE', `/tags/${id}`], ['POST', `/tags/${id}/entries/${id}`], ['DELETE', `/tags/${id}/entries/${id}`],
++      ['POST', '/notes'], ['POST', '/notes/batch'], ['POST', '/recurring-rules/run-due'],
++    ];
++    for (const [method, url] of writes) {
++      const res = await ctx.app.inject({ method: method as 'POST', url, headers: ctx.as('viewer'), payload: {} });
++      assert.equal(res.statusCode, 403, `${method} ${url}`);
+     }
+   });
+ });
+diff --git a/test/modules/attachments.test.ts b/test/modules/attachments.test.ts
+index ab59b39..84c1d3a 100644
+--- a/test/modules/attachments.test.ts
++++ b/test/modules/attachments.test.ts
+@@ -1,6 +1,6 @@
+ import assert from 'node:assert/strict';
+ import { afterEach, beforeEach, describe, it } from 'node:test';
+-import { createAttachment, createCounterparty, createTestApp, sampleAttachment, type TestContext } from '../helpers.js';
++import { createAccount, createAttachment, createEntityOfType, createCounterparty, createTestApp, sampleAttachment, type TestContext } from '../helpers.js';
+ 
+ describe('attachments routes', () => {
+   let ctx: TestContext;
+@@ -99,10 +99,11 @@ describe('attachments routes', () => {
+ 
+   it('creates a batch in one transaction and writes nothing when one row is invalid', async () => {
+ 
+-    const ok = await ctx.app.inject({ method: 'POST', url: '/attachments/batch', headers: ctx.headers, payload: [sampleAttachment(), sampleAttachment({ fileName: "FileName 2" })] });
++    const entityId = await createEntityOfType(ctx, 'entry');
++    const ok = await ctx.app.inject({ method: 'POST', url: '/attachments/batch', headers: ctx.headers, payload: [sampleAttachment({ entityId }), sampleAttachment({ entityId, fileName: "FileName 2" })] });
+     assert.equal(ok.statusCode, 201);
+     assert.equal(ok.json().data.length, 2);
+-    const bad = await ctx.app.inject({ method: 'POST', url: '/attachments/batch', headers: ctx.headers, payload: [sampleAttachment(), { bogus: true }] });
++    const bad = await ctx.app.inject({ method: 'POST', url: '/attachments/batch', headers: ctx.headers, payload: [sampleAttachment({ entityId }), { bogus: true }] });
+     assert.equal(bad.statusCode, 400);
+     const empty = await ctx.app.inject({ method: 'POST', url: '/attachments/batch', headers: ctx.headers, payload: [] });
+     assert.equal(empty.statusCode, 400);
+@@ -120,7 +121,7 @@ describe('attachments routes', () => {
+     await createAttachment(ctx, { entityType: 'counterparty', entityId: counterparty.id, fileName: 'a.pdf' });
+     ctx.clock.advance(1000);
+     await createAttachment(ctx, { entityType: 'counterparty', entityId: counterparty.id, fileName: 'b.pdf' });
+-    await createAttachment(ctx, { entityType: 'invoice', entityId: counterparty.id, fileName: 'c.pdf' });
++    await createAttachment(ctx, { entityType: 'invoice', fileName: 'c.pdf' });
+     const response = await ctx.app.inject({ method: 'GET', url: `/attachments/by-entity/counterparty/${counterparty.id}`, headers: ctx.headers });
+     assert.equal(response.json().pagination.total, 2);
+     assert.deepEqual(response.json().data.map((row: { fileName: string }) => row.fileName), ['b.pdf', 'a.pdf']);
+@@ -133,4 +134,43 @@ describe('attachments routes', () => {
+     const size = await ctx.app.inject({ method: 'POST', url: '/attachments', headers: ctx.headers, payload: sampleAttachment({ sizeBytes: 10485761 }) });
+     assert.equal(size.statusCode, 400);
+   });
++
++  describe('entity validation', () => {
++    const types = ['entry', 'invoice', 'payment', 'counterparty'];
++    const missing = '00000000-0000-4000-8000-0000000000aa';
++
++    function assertEntityIdIssue(response: { statusCode: number; json(): any }): void {
++      assert.equal(response.statusCode, 400);
++      assert.equal(response.json().error.code, 'validation_error');
++      assert.ok(response.json().error.details.some((issue: { path: string }) => issue.path === 'entityId'));
++    }
++
++    it('accepts an existing entity of every type and refuses a missing one', async () => {
++      for (const entityType of types) {
++        const entityId = await createEntityOfType(ctx, entityType);
++        const ok = await ctx.app.inject({ method: 'POST', url: '/attachments', headers: ctx.headers, payload: sampleAttachment({ entityType, entityId }) });
++        assert.equal(ok.statusCode, 201, entityType);
++        const bad = await ctx.app.inject({ method: 'POST', url: '/attachments', headers: ctx.headers, payload: sampleAttachment({ entityType, entityId: missing }) });
++        assertEntityIdIssue(bad);
++      }
++    });
++
++    it('refuses an id that belongs to a row of another type', async () => {
++      const account = await createAccount(ctx);
++      const entityType = types.find((type) => type !== 'account')!;
++      assertEntityIdIssue(await ctx.app.inject({ method: 'POST', url: '/attachments', headers: ctx.headers, payload: sampleAttachment({ entityType, entityId: account.id }) }));
++      const entry = await createEntityOfType(ctx, 'entry');
++      for (const type of types.filter((t) => t !== 'entry')) {
++        assertEntityIdIssue(await ctx.app.inject({ method: 'POST', url: '/attachments', headers: ctx.headers, payload: sampleAttachment({ entityType: type, entityId: entry }) }));
++      }
++    });
++
++    it('writes nothing when one row of a batch is invalid', async () => {
++      const entityId = await createEntityOfType(ctx, 'entry');
++      const bad = await ctx.app.inject({ method: 'POST', url: '/attachments/batch', headers: ctx.headers, payload: [sampleAttachment({ entityId }), sampleAttachment({ entityId: missing })] });
++      assertEntityIdIssue(bad);
++      const after = await ctx.app.inject({ method: 'GET', url: '/attachments', headers: ctx.headers });
++      assert.equal(after.json().pagination.total, 0);
++    });
++  });
+ });
+diff --git a/test/modules/notes.test.ts b/test/modules/notes.test.ts
+index 8ac9375..38225da 100644
+--- a/test/modules/notes.test.ts
++++ b/test/modules/notes.test.ts
+@@ -1,6 +1,6 @@
+ import assert from 'node:assert/strict';
+ import { afterEach, beforeEach, describe, it } from 'node:test';
+-import { createAccount, createNote, createTestApp, sampleNote, type TestContext } from '../helpers.js';
++import { createAccount, createEntityOfType, createNote, createTestApp, sampleNote, type TestContext } from '../helpers.js';
+ 
+ describe('notes routes', () => {
+   let ctx: TestContext;
+@@ -99,10 +99,11 @@ describe('notes routes', () => {
+ 
+   it('creates a batch in one transaction and writes nothing when one row is invalid', async () => {
+ 
+-    const ok = await ctx.app.inject({ method: 'POST', url: '/notes/batch', headers: ctx.headers, payload: [sampleNote(), sampleNote({ body: "Body 2" })] });
++    const entityId = await createEntityOfType(ctx, 'account');
++    const ok = await ctx.app.inject({ method: 'POST', url: '/notes/batch', headers: ctx.headers, payload: [sampleNote({ entityId }), sampleNote({ entityId, body: "Body 2" })] });
+     assert.equal(ok.statusCode, 201);
+     assert.equal(ok.json().data.length, 2);
+-    const bad = await ctx.app.inject({ method: 'POST', url: '/notes/batch', headers: ctx.headers, payload: [sampleNote(), { bogus: true }] });
++    const bad = await ctx.app.inject({ method: 'POST', url: '/notes/batch', headers: ctx.headers, payload: [sampleNote({ entityId }), { bogus: true }] });
+     assert.equal(bad.statusCode, 400);
+     const empty = await ctx.app.inject({ method: 'POST', url: '/notes/batch', headers: ctx.headers, payload: [] });
+     assert.equal(empty.statusCode, 400);
+@@ -123,4 +124,43 @@ describe('notes routes', () => {
+     const response = await ctx.app.inject({ method: 'GET', url: `/notes?entityType=account&entityId=${account.id}`, headers: ctx.headers });
+     assert.deepEqual(response.json().data.map((row: { body: string }) => row.body), ['second', 'first']);
+   });
++
++  describe('entity validation', () => {
++    const types = ['account', 'entry', 'invoice', 'counterparty'];
++    const missing = '00000000-0000-4000-8000-0000000000aa';
++
++    function assertEntityIdIssue(response: { statusCode: number; json(): any }): void {
++      assert.equal(response.statusCode, 400);
++      assert.equal(response.json().error.code, 'validation_error');
++      assert.ok(response.json().error.details.some((issue: { path: string }) => issue.path === 'entityId'));
++    }
++
++    it('accepts an existing entity of every type and refuses a missing one', async () => {
++      for (const entityType of types) {
++        const entityId = await createEntityOfType(ctx, entityType);
++        const ok = await ctx.app.inject({ method: 'POST', url: '/notes', headers: ctx.headers, payload: sampleNote({ entityType, entityId }) });
++        assert.equal(ok.statusCode, 201, entityType);
++        const bad = await ctx.app.inject({ method: 'POST', url: '/notes', headers: ctx.headers, payload: sampleNote({ entityType, entityId: missing }) });
++        assertEntityIdIssue(bad);
++      }
++    });
++
++    it('refuses an id that belongs to a row of another type', async () => {
++      const account = await createAccount(ctx);
++      const entityType = types.find((type) => type !== 'account')!;
++      assertEntityIdIssue(await ctx.app.inject({ method: 'POST', url: '/notes', headers: ctx.headers, payload: sampleNote({ entityType, entityId: account.id }) }));
++      const entry = await createEntityOfType(ctx, 'entry');
++      for (const type of types.filter((t) => t !== 'entry')) {
++        assertEntityIdIssue(await ctx.app.inject({ method: 'POST', url: '/notes', headers: ctx.headers, payload: sampleNote({ entityType: type, entityId: entry }) }));
++      }
++    });
++
++    it('writes nothing when one row of a batch is invalid', async () => {
++      const entityId = await createEntityOfType(ctx, 'account');
++      const bad = await ctx.app.inject({ method: 'POST', url: '/notes/batch', headers: ctx.headers, payload: [sampleNote({ entityId }), sampleNote({ entityId: missing })] });
++      assertEntityIdIssue(bad);
++      const after = await ctx.app.inject({ method: 'GET', url: '/notes', headers: ctx.headers });
++      assert.equal(after.json().pagination.total, 0);
++    });
++  });
+ });
+diff --git a/test/modules/webhooks.test.ts b/test/modules/webhooks.test.ts
+index 6b4b1b4..5c43359 100644
+--- a/test/modules/webhooks.test.ts
++++ b/test/modules/webhooks.test.ts
+@@ -1,3 +1,4 @@
++import * as scrub from '../../src/core/audit.js';
+ import assert from 'node:assert/strict';
+ import { afterEach, beforeEach, describe, it } from 'node:test';
+ import { createCounterparty, createTestApp, createWebhook, sampleWebhook, type TestContext } from '../helpers.js';
+@@ -42,7 +43,9 @@ describe('webhooks routes', () => {
+     const created = await createWebhook(ctx);
+     const found = await ctx.app.inject({ method: 'GET', url: `/webhooks/${created.id}`, headers: ctx.headers });
+     assert.equal(found.statusCode, 200);
+-    assert.deepEqual(found.json(), created);
++    const { secret, ...publicFields } = created;
++    assert.ok(secret);
++    assert.deepEqual(found.json(), publicFields);
+     const missing = await ctx.app.inject({ method: 'GET', url: '/webhooks/00000000-0000-4000-8000-000000000000', headers: ctx.headers });
+     assert.equal(missing.statusCode, 404);
+     assert.equal(missing.json().error.code, 'not_found');
+@@ -140,4 +143,74 @@ describe('webhooks routes', () => {
+     assert.deepEqual(dispatch.json(), { events: 1, deliveries: 0, delivered: 0, failed: 0 });
+     assert.equal(sent.length, 0);
+   });
++
++  describe('signing secret', () => {
++    it('is shown only in the create replies and never in reads, lists, updates, the API document or audit rows', async () => {
++      const created = await createWebhook(ctx);
++      assert.match(created.secret, /^[0-9a-f]{32,}$/);
++      const batch = await ctx.app.inject({ method: 'POST', url: '/webhooks/batch', headers: ctx.headers, payload: [sampleWebhook()] });
++      assert.equal(typeof batch.json().data[0].secret, 'string');
++      const secrets = [created.secret, batch.json().data[0].secret as string];
++      const update = await ctx.app.inject({ method: 'PATCH', url: `/webhooks/${created.id}`, headers: ctx.headers, payload: { active: false } });
++      const get = await ctx.app.inject({ method: 'GET', url: `/webhooks/${created.id}`, headers: ctx.headers });
++      const list = await ctx.app.inject({ method: 'GET', url: '/webhooks', headers: ctx.headers });
++      const audit = await ctx.app.inject({ method: 'GET', url: `/audit/webhook/${created.id}`, headers: ctx.headers });
++      const auditAll = await ctx.app.inject({ method: 'GET', url: '/audit?limit=100', headers: ctx.headers });
++      const doc = await ctx.app.inject({ method: 'GET', url: '/openapi.json' });
++      for (const response of [update, get, list, audit, auditAll]) {
++        assert.equal(response.statusCode, 200);
++        for (const secret of secrets) assert.equal(response.body.includes(secret), false);
++        assert.equal(/"secret"/.test(response.body), false);
++      }
++      assert.equal('secret' in doc.json().components.schemas.Webhook.properties, false);
++      assert.equal(doc.json().components.schemas.Webhook.required.includes('secret'), false);
++    });
++
++    it('scrubs secrets that earlier versions wrote into audit rows', () => {
++      const { auditScrubMigration } = scrub;
++      ctx.db.exec("INSERT INTO audit_log (id, actor_kind, actor_id, action, entity_type, entity_id, before_json, after_json, recorded_at) VALUES ('a1', 'system', 'x', 'webhook.updated', 'webhook', 'w1', '{\"secret\":\"s1\",\"url\":\"u\"}', '{\"secret\":\"s2\"}', 'now')");
++      ctx.db.exec(auditScrubMigration.up);
++      const row = ctx.db.prepare("SELECT before_json AS b, after_json AS a FROM audit_log WHERE id = 'a1'").get() as { b: string; a: string };
++      assert.equal(row.b, '{"url":"u"}');
++      assert.equal(row.a, '{}');
++    });
++
++    it('rotates: answers { id, secret } once, signs later deliveries with the new secret only, and audits without it', async () => {
++      const sent: WebhookRequest[] = [];
++      ctx.app.services.webhooks.setTransport(async (request) => {
++        sent.push(request);
++        return { status: 200 };
++      });
++      const hook = await createWebhook(ctx, { events: ['webhook.ping'] });
++      const rotated = await ctx.app.inject({ method: 'POST', url: `/webhooks/${hook.id}/rotate-secret`, headers: ctx.headers });
++      assert.equal(rotated.statusCode, 200);
++      const body = rotated.json();
++      assert.deepEqual(Object.keys(body).sort(), ['id', 'secret']);
++      assert.equal(body.id, hook.id);
++      assert.notEqual(body.secret, hook.secret);
++      await ctx.app.inject({ method: 'POST', url: `/webhooks/${hook.id}/ping`, headers: ctx.headers });
++      const request = sent[0]!;
++      const sign = (secret: string) => `sha256=${createHmac('sha256', secret).update(`${request.headers['x-ledger-timestamp']}.${request.body}`).digest('hex')}`;
++      assert.equal(request.headers['x-ledger-signature'], sign(body.secret));
++      assert.notEqual(request.headers['x-ledger-signature'], sign(hook.secret));
++      const audit = await ctx.app.inject({ method: 'GET', url: `/audit/webhook/${hook.id}`, headers: ctx.headers });
++      assert.ok(audit.body.includes('webhook.secret_rotated'));
++      assert.equal(audit.body.includes(body.secret), false);
++      assert.equal(audit.body.includes(hook.secret), false);
++      const get = await ctx.app.inject({ method: 'GET', url: `/webhooks/${hook.id}`, headers: ctx.headers });
++      assert.equal(get.body.includes(body.secret), false);
++    });
++
++    it('refuses a viewer, 404s an unknown id, 400s a malformed id, and is documented with its permission', async () => {
++      const hook = await createWebhook(ctx);
++      const viewer = await ctx.app.inject({ method: 'POST', url: `/webhooks/${hook.id}/rotate-secret`, headers: ctx.as('viewer') });
++      assert.equal(viewer.statusCode, 403);
++      const unknown = await ctx.app.inject({ method: 'POST', url: '/webhooks/00000000-0000-4000-8000-000000000000/rotate-secret', headers: ctx.headers });
++      assert.equal(unknown.statusCode, 404);
++      const malformed = await ctx.app.inject({ method: 'POST', url: '/webhooks/nope/rotate-secret', headers: ctx.headers });
++      assert.equal(malformed.statusCode, 400);
++      const doc = (await ctx.app.inject({ method: 'GET', url: '/openapi.json' })).json();
++      assert.equal(doc.paths['/webhooks/{id}/rotate-secret'].post['x-permission'], 'webhooks:write');
++    });
++  });
+ });
+diff --git a/test/shared/shared.test.ts b/test/shared/shared.test.ts
+index 8ddb888..fe17036 100644
+--- a/test/shared/shared.test.ts
++++ b/test/shared/shared.test.ts
+@@ -24,6 +24,16 @@ describe('config', () => {
+     assert.throws(() => loadConfig({ PORT: 'abc' }), /PORT must be/);
+     assert.throws(() => loadConfig({ LOG_LEVEL: 'loud' }), /LOG_LEVEL must be/);
+   });
++
++  it('reads the rate limits, defaults them, lets 0 turn one off and names a bad variable', () => {
++    assert.deepEqual(loadConfig({}).rateLimit, { writesPerMinute: 120, failedAuthPerMinute: 20 });
++    const config = loadConfig({ RATE_LIMIT_WRITES_PER_MINUTE: '0', RATE_LIMIT_FAILED_AUTH_PER_MINUTE: '5' });
++    assert.deepEqual(config.rateLimit, { writesPerMinute: 0, failedAuthPerMinute: 5 });
++    for (const bad of ['-1', '1.5', 'abc', '10x']) {
++      assert.throws(() => loadConfig({ RATE_LIMIT_WRITES_PER_MINUTE: bad }), /RATE_LIMIT_WRITES_PER_MINUTE/);
++      assert.throws(() => loadConfig({ RATE_LIMIT_FAILED_AUTH_PER_MINUTE: bad }), /RATE_LIMIT_FAILED_AUTH_PER_MINUTE/);
++    }
++  });
+ });
+ 
+ describe('clock', () => {

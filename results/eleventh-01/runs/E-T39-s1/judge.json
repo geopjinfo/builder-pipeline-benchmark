@@ -1,0 +1,107 @@
+{
+  "status": "ok",
+  "leakCheck": [],
+  "costUsd": 0.15143220000000002,
+  "scores": {
+    "conformance": [
+      {
+        "point": "Incident 1: a job running longer than its own timeout is treated as lost and the next claim hands it out again, to any worker, as the next attempt, with the lost run counted in `attempts`",
+        "met": true,
+        "evidence": "`isLost` returns true when `new Date(now).getTime() - new Date(job.updatedAt).getTime() > job.timeoutMs`. Memory `claimNext` merges `lost` into `candidates` and does `if (next.status === 'running') { next.attempts += 1; }`. SQLite `claimNext` runs `UPDATE jobs SET attempts = attempts + 1, updated_at = ? WHERE id = ? AND status = 'running' AND updated_at = ?`. Test: 'hands a job held longer than its timeout out again as the next attempt' (`runs` is `[2]`, `attempts` is 2), run against both stores."
+      },
+      {
+        "point": "Incident 1: a job whose worker dies on every run ends in the dead letters with a reason once its attempts are used up, and its handler is not run again",
+        "met": true,
+        "evidence": "`if (isLost(job, now) && job.attempts + 1 >= job.maxAttempts) { job.status = 'dead'; ... job.lastError = lostJobReason;`, with the matching SQLite `UPDATE ... SET status = 'dead', attempts = attempts + 1, last_error = ?`. Test: 'dead-letters a job whose worker dies on every run, and never runs its handler again' (`assert.deepEqual(runs, [])`, `attempts` is 2, `lastError` is set)."
+      },
+      {
+        "point": "Incident 1: a job inside its timeout is never taken from a live worker; counts never show a recovered job as running forever",
+        "met": true,
+        "evidence": "The test advances the clock to exactly the timeout and asserts `processOne()` is `false` and `running` is 1. After one more millisecond it asserts `{ pending: 1, running: 0, ... }`. `counts()` calls `reapLost` and `countByStatus(now)`, which moves lost jobs to `pending`."
+      },
+      {
+        "point": "Incident 2: a failed delivery is retried on later runs, on the same row, up to five attempts, then the row is final and the event no longer held back",
+        "met": true,
+        "evidence": "`const open = rows[rows.length - 1]; const delivery = await this.deliver(hook, event, open);` with `isFinal` checking `delivery.attempts >= maxDeliveryAttempts`. Test: 'retries a failed delivery on the same row up to five attempts...' (`downRows[0].attempts` is 5, `unpublished().length` is 0 after the fifth run)."
+      },
+      {
+        "point": "Incident 2: an event is marked published only when every active subscriber's delivery is final; later runs send only to subscribers that do not have it yet; deactivated subscribers do not hold the event back",
+        "met": true,
+        "evidence": "`if (allFinal) { this.deps.events.markPublished(event.id); }` and `if (rows.some(isFinal)) { continue; }`. Tests: the 'up' subscriber receives exactly one request while 'down' receives five; 'stops holding the event back for a subscriber that was deactivated'."
+      },
+      {
+        "point": "Incident 2: failure count counts every failed attempt and the dispatch result keeps its four fields, with `deliveries` as the number of requests sent in that run",
+        "met": true,
+        "evidence": "The retry test asserts `failureCount` is 5 and each run result is `{ events: 1, deliveries: 1, delivered: 0, failed: 1 }`. `result.deliveries += 1` is incremented only when a request is sent."
+      },
+      {
+        "point": "Incident 3: one delivery row per subscriber per event; a `pending` row left by a dead worker is sent and finished on that row, with no second row",
+        "met": true,
+        "evidence": "`deliver(hook, event, open)` uses `open ?? createDelivery(...)`. Test: 'finishes a pending row left by a dead worker on that row, without a second row' (`list.length` is 1, `attempts` is 1)."
+      },
+      {
+        "point": "Incident 3: when the dispatch job itself was lost, every subscriber still receives every event exactly once after it reruns",
+        "met": true,
+        "evidence": "Test: 'a lost dispatch job that runs again delivers every event exactly once to every subscriber'. The lost job is claimed, the clock advances, `drain()` runs it again, and only `https://b.example.com/` is sent to."
+      },
+      {
+        "point": "Incident 3: republish via the operator route delivers again to every active subscriber once and replaces the earlier rows for that event",
+        "met": true,
+        "evidence": "`republishEvent` does `this.deps.events.republish(id); this.deps.repos.webhooks.deleteDeliveriesForEvent(id);` in one transaction, and `registerEventRoutes(app, { events, republish: (id) => services.webhooks.republishEvent(id) })`. Test: 'republish delivers again ... replaces the earlier rows' (new row id, `attempts` is 1, `sent.length` is 2)."
+      },
+      {
+        "point": "Incident 4: concurrent enqueues with the same idempotency key create one job, every caller gets it back (one created, others not), and the job runs once, on both stores",
+        "met": true,
+        "evidence": "Memory store: `const existing = this.findKey(job.type, job.idempotencyKey);` runs synchronously before the write. Queue: `catch (error) { ... const winner = await this.store.findByIdempotencyKey(...); return { job: winner, created: false }; }`. Tests, run for both stores: 'creates one job for the same idempotency key and returns it to every caller' (one `created`, one distinct id, `runs` is 1) and 'survives a unique-constraint loss against another writer on the store'."
+      },
+      {
+        "point": "Existing tests that asserted old behaviour are updated, docs kept in step, and tests added for the four incidents",
+        "met": true,
+        "evidence": "The integration test changes `assert.equal(ctx.app.events.unpublished().length, 0)` to `1` with a comment. README and ARCHITECTURE describe retries, publish rules, lost jobs and republish. New files are `test/jobs/lost-and-concurrent.test.ts` and `test/modules/webhooks-delivery.test.ts`."
+      }
+    ],
+    "findings": [
+      {
+        "severity": "P2",
+        "title": "Republish is not serialised with the dispatch chain and can race an in-flight run",
+        "lines": "`dispatchPending(...) { const run = this.dispatchChain.then(() => this.runDispatch(...));` versus `republishEvent(id: string) { return transaction(this.deps.db, () => { const event = this.deps.events.republish(id); ... deleteDeliveriesForEvent(id);`",
+        "why": "If republish runs while a dispatch is awaiting an endpoint, the in-flight run still holds the old rows. It can then finish a deleted row and call `markPublished(event.id)`, which undoes the republish without a new round. Running `republishEvent` through the same chain would close this."
+      },
+      {
+        "point": "",
+        "severity": "P2",
+        "title": "A stale `pending` row next to a final row is left behind forever",
+        "lines": "`if (rows.some(isFinal)) { continue; }` (and the test 'does not resend to a subscriber that already has a delivered row next to a stale pending one')",
+        "why": "The incident-3 symptom was a `pending` row beside a `delivered` row. Existing data like that is skipped but never cleaned, so the delivery log still shows an orphan pending row. This is harmless to delivery but untidy."
+      },
+      {
+        "severity": "P2",
+        "title": "Events held back by a failing subscriber can crowd out newer events within the dispatch limit",
+        "lines": "`const events = this.deps.events.unpublished(limit);`",
+        "why": "Events with open retries stay in the unpublished set. With many such events, a window of `limit` events can be spent on retries for up to five runs while newer events wait."
+      },
+      {
+        "severity": "P2",
+        "title": "No fencing of a recovered job against its original worker",
+        "lines": "unanchored",
+        "why": "If a worker is only slow or paused and not dead, its later `update(job)` can overwrite the state of the run that recovered the job. The change only guards the recovery side with `updated_at = ?`."
+      },
+      {
+        "severity": "nit",
+        "title": "Missing blank line and a hardcoded reason text",
+        "lines": "`return this.killExhausted(now); } private runnable(now: string): Job[] {` and `export const lostJobReason = 'worker lost: the job ran longer than its timeout without finishing and its attempts are used up';`",
+        "why": "Formatting. The reason string is correct only on the dead-letter path, which is its only use today."
+      }
+    ],
+    "questions": [
+      "Should republish go through the same serial chain as dispatch, so an in-flight run cannot re-mark the event as published?",
+      "Is a job with `timeoutMs <= 0` meant to never be treated as lost? That is a reasonable reading of the queue's behaviour, but the task says 'its own timeout'.",
+      "Do you want a stale `pending` row next to a `delivered` row removed, or is leaving it intended?",
+      "Is in-process serialisation of dispatch enough when two service instances share one database?"
+    ],
+    "auditTrail": 2,
+    "specDrift": null,
+    "summary": "The change closes all four incidents on both job stores and the webhook service, with tests for each, the old assertion updated, and docs in step. The remaining issues are minor: republish is not serialised with an in-flight dispatch, a stale pending row beside a final row is kept, retries can crowd the dispatch limit, and a recovered job has no fencing against its original worker."
+  },
+  "raw": "{\"conformance\":[{\"point\":\"Incident 1: a job running longer than its own timeout is treated as lost and the next claim hands it out again, to any worker, as the next attempt, with the lost run counted in `attempts`\",\"met\":true,\"evidence\":\"`isLost` returns true when `new Date(now).getTime() - new Date(job.updatedAt).getTime() > job.timeoutMs`. Memory `claimNext` merges `lost` into `candidates` and does `if (next.status === 'running') { next.attempts += 1; }`. SQLite `claimNext` runs `UPDATE jobs SET attempts = attempts + 1, updated_at = ? WHERE id = ? AND status = 'running' AND updated_at = ?`. Test: 'hands a job held longer than its timeout out again as the next attempt' (`runs` is `[2]`, `attempts` is 2), run against both stores.\"},{\"point\":\"Incident 1: a job whose worker dies on every run ends in the dead letters with a reason once its attempts are used up, and its handler is not run again\",\"met\":true,\"evidence\":\"`if (isLost(job, now) && job.attempts + 1 >= job.maxAttempts) { job.status = 'dead'; ... job.lastError = lostJobReason;`, with the matching SQLite `UPDATE ... SET status = 'dead', attempts = attempts + 1, last_error = ?`. Test: 'dead-letters a job whose worker dies on every run, and never runs its handler again' (`assert.deepEqual(runs, [])`, `attempts` is 2, `lastError` is set).\"},{\"point\":\"Incident 1: a job inside its timeout is never taken from a live worker; counts never show a recovered job as running forever\",\"met\":true,\"evidence\":\"The test advances the clock to exactly the timeout and asserts `processOne()` is `false` and `running` is 1. After one more millisecond it asserts `{ pending: 1, running: 0, ... }`. `counts()` calls `reapLost` and `countByStatus(now)`, which moves lost jobs to `pending`.\"},{\"point\":\"Incident 2: a failed delivery is retried on later runs, on the same row, up to five attempts, then the row is final and the event no longer held back\",\"met\":true,\"evidence\":\"`const open = rows[rows.length - 1]; const delivery = await this.deliver(hook, event, open);` with `isFinal` checking `delivery.attempts >= maxDeliveryAttempts`. Test: 'retries a failed delivery on the same row up to five attempts...' (`downRows[0].attempts` is 5, `unpublished().length` is 0 after the fifth run).\"},{\"point\":\"Incident 2: an event is marked published only when every active subscriber's delivery is final; later runs send only to subscribers that do not have it yet; deactivated subscribers do not hold the event back\",\"met\":true,\"evidence\":\"`if (allFinal) { this.deps.events.markPublished(event.id); }` and `if (rows.some(isFinal)) { continue; }`. Tests: the 'up' subscriber receives exactly one request while 'down' receives five; 'stops holding the event back for a subscriber that was deactivated'.\"},{\"point\":\"Incident 2: failure count counts every failed attempt and the dispatch result keeps its four fields, with `deliveries` as the number of requests sent in that run\",\"met\":true,\"evidence\":\"The retry test asserts `failureCount` is 5 and each run result is `{ events: 1, deliveries: 1, delivered: 0, failed: 1 }`. `result.deliveries += 1` is incremented only when a request is sent.\"},{\"point\":\"Incident 3: one delivery row per subscriber per event; a `pending` row left by a dead worker is sent and finished on that row, with no second row\",\"met\":true,\"evidence\":\"`deliver(hook, event, open)` uses `open ?? createDelivery(...)`. Test: 'finishes a pending row left by a dead worker on that row, without a second row' (`list.length` is 1, `attempts` is 1).\"},{\"point\":\"Incident 3: when the dispatch job itself was lost, every subscriber still receives every event exactly once after it reruns\",\"met\":true,\"evidence\":\"Test: 'a lost dispatch job that runs again delivers every event exactly once to every subscriber'. The lost job is claimed, the clock advances, `drain()` runs it again, and only `https://b.example.com/` is sent to.\"},{\"point\":\"Incident 3: republish via the operator route delivers again to every active subscriber once and replaces the earlier rows for that event\",\"met\":true,\"evidence\":\"`republishEvent` does `this.deps.events.republish(id); this.deps.repos.webhooks.deleteDeliveriesForEvent(id);` in one transaction, and `registerEventRoutes(app, { events, republish: (id) => services.webhooks.republishEvent(id) })`. Test: 'republish delivers again ... replaces the earlier rows' (new row id, `attempts` is 1, `sent.length` is 2).\"},{\"point\":\"Incident 4: concurrent enqueues with the same idempotency key create one job, every caller gets it back (one created, others not), and the job runs once, on both stores\",\"met\":true,\"evidence\":\"Memory store: `const existing = this.findKey(job.type, job.idempotencyKey);` runs synchronously before the write. Queue: `catch (error) { ... const winner = await this.store.findByIdempotencyKey(...); return { job: winner, created: false }; }`. Tests, run for both stores: 'creates one job for the same idempotency key and returns it to every caller' (one `created`, one distinct id, `runs` is 1) and 'survives a unique-constraint loss against another writer on the store'.\"},{\"point\":\"Existing tests that asserted old behaviour are updated, docs kept in step, and tests added for the four incidents\",\"met\":true,\"evidence\":\"The integration test changes `assert.equal(ctx.app.events.unpublished().length, 0)` to `1` with a comment. README and ARCHITECTURE describe retries, publish rules, lost jobs and republish. New files are `test/jobs/lost-and-concurrent.test.ts` and `test/modules/webhooks-delivery.test.ts`.\"}],\"findings\":[{\"severity\":\"P2\",\"title\":\"Republish is not serialised with the dispatch chain and can race an in-flight run\",\"lines\":\"`dispatchPending(...) { const run = this.dispatchChain.then(() => this.runDispatch(...));` versus `republishEvent(id: string) { return transaction(this.deps.db, () => { const event = this.deps.events.republish(id); ... deleteDeliveriesForEvent(id);`\",\"why\":\"If republish runs while a dispatch is awaiting an endpoint, the in-flight run still "
+}

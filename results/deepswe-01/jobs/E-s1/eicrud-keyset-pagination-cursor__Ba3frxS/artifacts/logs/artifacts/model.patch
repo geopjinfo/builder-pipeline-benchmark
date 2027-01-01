@@ -1,0 +1,533 @@
+diff --git a/client/CrudClient.ts b/client/CrudClient.ts
+index fb41dd4..9ff2038 100644
+--- a/client/CrudClient.ts
++++ b/client/CrudClient.ts
+@@ -362,6 +362,7 @@ export class CrudClient<T> {
+     if (
+       res?.limit > 0 &&
+       (!options.limit || res.limit < options.limit) &&
++      !options.cursor &&
+       res.total > res.limit
+     ) {
+       let offset = res.limit;
+@@ -381,6 +382,7 @@ export class CrudClient<T> {
+           copts?.progressCallBack || this.config.defaultProgressCallBack;
+         callBack?.(offset, total, 'limit');
+         res.data.push(...newRes.data);
++        res.nextCursor = newRes.nextCursor;
+         offset += res.limit;
+       }
+       res.limit = total;
+diff --git a/core/crud/crud.authorization.service.ts b/core/crud/crud.authorization.service.ts
+index 25b2187..90ba109 100644
+--- a/core/crud/crud.authorization.service.ts
++++ b/core/crud/crud.authorization.service.ts
+@@ -32,6 +32,7 @@ import { CrudOptions } from './model/CrudOptions';
+ const SKIPPABLE_OPTIONS = [
+   'limit',
+   'offset',
++  'cursor',
+   'orderBy',
+   'fields',
+   'mockRole',
+diff --git a/core/crud/crud.service.ts b/core/crud/crud.service.ts
+index 17aead4..70e2409 100644
+--- a/core/crud/crud.service.ts
++++ b/core/crud/crud.service.ts
+@@ -44,6 +44,12 @@ import {
+ import { CrudOptions } from '.';
+ import { CrudErrors } from '@eicrud/shared/CrudErrors';
+ import { truncate } from 'fs';
++import {
++  buildKeysetWhere,
++  decodeCursor,
++  encodeCursor,
++  getSortEntries,
++} from './cursor';
+ 
+ const NAMES_REGEX = /([^\s,]+)/g;
+ const COMMENTS_REGEX = /((\/\/.*$)|(\/\*[\s\S]*?\*\/))/gm;
+@@ -557,6 +563,7 @@ export class CrudService<T extends CrudEntity> {
+     inheritance?: Inheritance,
+   ): Promise<FindResponseDto<T>> {
+     const opParams = this.getOpParams(opOptions, ctx);
++    this.checkCursorOptions(opParams.options);
+     try {
+       if (!opParams.options?.skipServiceHooks) {
+         entity = await this.beforeReadHook(entity, ctx);
+@@ -571,7 +578,9 @@ export class CrudService<T extends CrudEntity> {
+       const em = opParams.em || this.entityManager.fork();
+       const opts = this.getReadOptions(ctx, opParams);
+       let result: FindResponseDto<T>;
+-      if (opts.limit) {
++      if (opts.orderBy && (opts.limit || opts.cursor)) {
++        result = await this.findKeyset(em, entity, opts);
++      } else if (opts.limit) {
+         const res = await em.findAndCount(this.entity, entity, opts as any);
+         result = { data: res[0], total: res[1], limit: opts.limit };
+       } else {
+@@ -593,6 +602,120 @@ export class CrudService<T extends CrudEntity> {
+     }
+   }
+ 
++  protected checkCursorOptions(options?: CrudOptions) {
++    if (options?.cursor === undefined || options?.cursor === null) {
++      return;
++    }
++    if (!options.orderBy) {
++      throw new BadRequestException(CrudErrors.CURSOR_REQUIRES_ORDER_BY.str());
++    }
++    if (options.offset !== undefined && options.offset !== null) {
++      throw new BadRequestException(
++        CrudErrors.CURSOR_AND_OFFSET_EXCLUSIVE.str(),
++      );
++    }
++  }
++
++  /**
++   * Keyset (cursor) pagination: fetches one more item than the limit to know
++   * whether a next page exists, and builds nextCursor from the last returned item.
++   */
++  protected async findKeyset(
++    em: EntityManager,
++    entity: Partial<T>,
++    options: CrudOptions,
++  ): Promise<FindResponseDto<T>> {
++    const idField = this.crudConfig.id_field;
++    const { cursor, ...opts } = options as any;
++    const entries = getSortEntries(opts.orderBy, idField);
++    // Always sort by ID last so ordering is total and keyset paging is stable.
++    opts.orderBy = entries.map((e) => ({ [e.field]: e.dir }));
++    const hasCursor = cursor !== undefined && cursor !== null;
++
++    let where: any = entity;
++    if (hasCursor) {
++      const values = decodeCursor(cursor, entries, idField);
++      const keyset = buildKeysetWhere(this.castCursorValues(values), entries);
++      where = Object.keys(entity || {}).length
++        ? { $and: [entity, keyset] }
++        : keyset;
++    }
++
++    // Sort fields and ID are needed to build the cursor, even if the
++    // request restricts fields; they are removed again afterwards.
++    const needed = [...new Set([...entries.map((e) => e.field), idField])];
++    const added: string[] = [];
++    if (opts.limit) {
++      if (opts.fields?.length) {
++        for (const f of needed) {
++          if (!opts.fields.includes(f)) {
++            opts.fields = [...opts.fields, f];
++            added.push(f);
++          }
++        }
++      }
++      if (opts.exclude?.length) {
++        const kept = opts.exclude.filter((f) => !needed.includes(f));
++        for (const f of opts.exclude) {
++          if (!kept.includes(f)) {
++            added.push(f);
++          }
++        }
++        opts.exclude = kept;
++      }
++    }
++
++    if (!opts.limit) {
++      const data = await em.find(this.entity, where, opts);
++      return { data };
++    }
++
++    const limit = opts.limit;
++    const [rows, total] = await Promise.all([
++      em.find(this.entity, where, { ...opts, limit: limit + 1 }),
++      em.count(this.entity, entity),
++    ]);
++    const hasMore = rows.length > limit;
++    const data = hasMore ? rows.slice(0, limit) : rows;
++    const result: FindResponseDto<T> = { data, total, limit };
++    if (hasMore && data.length) {
++      result.nextCursor = encodeCursor(data[data.length - 1], entries, idField);
++    }
++    if (added.length) {
++      for (const item of data) {
++        for (const f of new Set(added)) {
++          delete item[f];
++        }
++      }
++    }
++    return result;
++  }
++
++  /** Restores types lost in JSON (dates, DB ids) on cursor values. */
++  protected castCursorValues(values: Record<string, any>) {
++    const meta = this.entityManager.getMetadata().get(this.entity.name);
++    const out: Record<string, any> = {};
++    for (const key of Object.keys(values)) {
++      const prop = meta.properties[key];
++      let val = values[key];
++      if (prop) {
++        const type = String(prop.runtimeType || prop.type || '').toLowerCase();
++        if (prop.primary || prop.kind !== ReferenceKind.SCALAR) {
++          val = this.dbAdapter.checkId(val);
++        } else if (type === 'date' || type === 'datetime') {
++          val = new Date(val);
++          if (isNaN(val.getTime())) {
++            throw new BadRequestException(
++              CrudErrors.INVALID_CURSOR.str({ reason: `bad value for ${key}` }),
++            );
++          }
++        }
++      }
++      out[key] = val;
++    }
++    return out;
++  }
++
+   async $findIds(
+     entity: Partial<T>,
+     ctx: CrudContext<T>,
+diff --git a/core/crud/cursor.ts b/core/crud/cursor.ts
+new file mode 100644
+index 0000000..5e13bef
+--- /dev/null
++++ b/core/crud/cursor.ts
+@@ -0,0 +1,138 @@
++import { BadRequestException } from '@nestjs/common';
++import { CrudErrors } from '@eicrud/shared/CrudErrors';
++
++export type SortDir = 'asc' | 'desc';
++export interface SortEntry {
++  field: string;
++  dir: SortDir;
++}
++
++export const CURSOR_SORT_KEY = '__sort';
++
++function invalid(reason: string) {
++  return new BadRequestException(CrudErrors.INVALID_CURSOR.str({ reason }));
++}
++
++function normalizeDir(value: any): SortDir {
++  if (typeof value === 'number') {
++    return value < 0 ? 'desc' : 'asc';
++  }
++  if (typeof value === 'string') {
++    const v = value.toLowerCase();
++    if (v === '-1' || v.startsWith('desc')) {
++      return 'desc';
++    }
++    return 'asc';
++  }
++  throw new BadRequestException('Invalid orderBy direction.');
++}
++
++/**
++ * Flattens an orderBy option to an ordered list of (field, direction),
++ * dropping repeated fields (the first occurrence wins, as in a DB ORDER BY),
++ * then appends the ID field as a tie-breaker if it is not already sorted on.
++ */
++export function getSortEntries(orderBy: any, idField: string): SortEntry[] {
++  const list = Array.isArray(orderBy) ? orderBy : [orderBy];
++  const entries: SortEntry[] = [];
++  for (const item of list) {
++    if (!item || typeof item !== 'object') {
++      throw new BadRequestException('Invalid orderBy.');
++    }
++    for (const field of Object.keys(item)) {
++      const val = item[field];
++      if (val && typeof val === 'object') {
++        throw new BadRequestException(
++          'Nested orderBy is not supported with cursor pagination.',
++        );
++      }
++      if (!entries.some((e) => e.field === field)) {
++        entries.push({ field, dir: normalizeDir(val) });
++      }
++    }
++  }
++  if (!entries.some((e) => e.field === idField)) {
++    entries.push({ field: idField, dir: 'asc' });
++  }
++  return entries;
++}
++
++export function sortToString(entries: SortEntry[]): string {
++  return entries.map((e) => `${e.field}:${e.dir}`).join(',');
++}
++
++export function encodeCursor(
++  item: any,
++  entries: SortEntry[],
++  idField: string,
++): string {
++  const payload: Record<string, any> = {};
++  for (const e of entries) {
++    payload[e.field] = item[e.field];
++  }
++  payload[idField] = item[idField];
++  payload[CURSOR_SORT_KEY] = sortToString(entries);
++  return Buffer.from(JSON.stringify(payload), 'utf8').toString('base64');
++}
++
++/**
++ * Decodes and validates a cursor against the current request's sort.
++ * Throws BadRequestException on any problem.
++ */
++export function decodeCursor(
++  cursor: string,
++  entries: SortEntry[],
++  idField: string,
++): Record<string, any> {
++  if (
++    typeof cursor !== 'string' ||
++    !cursor.length ||
++    cursor.length % 4 !== 0 ||
++    !/^[A-Za-z0-9+/]*={0,2}$/.test(cursor)
++  ) {
++    throw invalid('not valid Base64');
++  }
++  let payload: any;
++  try {
++    payload = JSON.parse(Buffer.from(cursor, 'base64').toString('utf8'));
++  } catch (e) {
++    throw invalid('not valid JSON');
++  }
++  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
++    throw invalid('not a JSON object');
++  }
++  if (typeof payload[CURSOR_SORT_KEY] !== 'string') {
++    throw invalid(`missing ${CURSOR_SORT_KEY}`);
++  }
++  if (payload[CURSOR_SORT_KEY] !== sortToString(entries)) {
++    throw invalid('sort does not match the orderBy of this request');
++  }
++  if (payload[idField] === undefined || payload[idField] === null) {
++    throw invalid(`missing entity ID (${idField})`);
++  }
++  for (const e of entries) {
++    if (payload[e.field] === undefined || payload[e.field] === null) {
++      throw invalid(`missing value for ${e.field}`);
++    }
++  }
++  return payload;
++}
++
++/**
++ * Builds the keyset condition selecting the rows strictly after the cursor:
++ * OR over i of (f1 = v1 AND ... AND f(i-1) = v(i-1) AND fi >/< vi)
++ */
++export function buildKeysetWhere(
++  values: Record<string, any>,
++  entries: SortEntry[],
++): any {
++  const ors = entries.map((e, i) => {
++    const clause: Record<string, any> = {};
++    for (let j = 0; j < i; j++) {
++      clause[entries[j].field] = values[entries[j].field];
++    }
++    clause[e.field] = { [e.dir === 'asc' ? '$gt' : '$lt']: values[e.field] };
++    return clause;
++  });
++  return ors.length === 1 ? ors[0] : { $or: ors };
++}
+diff --git a/core/crud/model/CrudOptions.ts b/core/crud/model/CrudOptions.ts
+index cb1e5d4..f3a93fd 100644
+--- a/core/crud/model/CrudOptions.ts
++++ b/core/crud/model/CrudOptions.ts
+@@ -53,6 +53,11 @@ export class CrudOptions<T = any> implements ICrudOptions {
+   @IsInt()
+   offset?: number;
+ 
++  @IsOptional()
++  @IsString()
++  @$MaxSize(2000)
++  cursor?: string;
++
+   @IsOptional()
+   @IsObject({ each: true })
+   orderBy?: OrderByType<T>;
+diff --git a/docs/services/options.md b/docs/services/options.md
+index 1e49f84..e311e20 100644
+--- a/docs/services/options.md
++++ b/docs/services/options.md
+@@ -65,6 +65,9 @@ Allows for sorting query results on specific fields. Corresponds to [MikroOrm's
+ ### offset
+ Allows for skipping several results, to be used with `limit` to obtain paginated results. Corresponds to [MikroOrm's offset option](https://mikro-orm.io/docs/entity-manager#fetching-paginated-results){:target="_blank"}.
+ 
++### cursor
++Keyset pagination. Pass the `nextCursor` of a previous `$find` response to fetch the following page. Requires `orderBy` (the entity ID is always appended as a last tie-breaker) and cannot be combined with `offset`. A `nextCursor` is returned whenever `orderBy` and `limit` are set and more results exist; it is omitted on the last page. The cursor is a Base64-encoded JSON object holding the last item's sort-field values, its ID and a `__sort` key (e.g. `"price:asc,id:asc"`); it is rejected with a 400 if it is malformed, has no ID, or does not match the request's `orderBy`. Null sort values are not supported.
++
+ ### cached
+ Indicates if `findOne` results should be fetched from the cache.
+ !!! note
+diff --git a/shared/CrudErrors.ts b/shared/CrudErrors.ts
+index 80e254e..a7e5038 100644
+--- a/shared/CrudErrors.ts
++++ b/shared/CrudErrors.ts
+@@ -88,6 +88,18 @@ export class CrudErrors {
+     'Array ({problemField}) length is too big. Add a @$MaxArLength decorator on the field or increase defaultMaxArLength.',
+     24,
+   );
++  static readonly CURSOR_REQUIRES_ORDER_BY = new CrudError(
++    'The cursor option requires orderBy.',
++    25,
++  );
++  static readonly CURSOR_AND_OFFSET_EXCLUSIVE = new CrudError(
++    'The cursor and offset options cannot be used together.',
++    26,
++  );
++  static readonly INVALID_CURSOR = new CrudError(
++    'Invalid cursor: {reason}',
++    27,
++  );
+ }
+ 
+ export interface MaxBatchSizeExceededDto {
+diff --git a/shared/interfaces.ts b/shared/interfaces.ts
+index c6d74b7..63dcd66 100644
+--- a/shared/interfaces.ts
++++ b/shared/interfaces.ts
+@@ -28,6 +28,11 @@ export interface ICrudOptions<T = any> {
+   fields?: string[];
+   limit?: number;
+   offset?: number;
++  /**
++   * Opaque keyset cursor (from a previous response's nextCursor) to fetch the next page.
++   * Requires orderBy and cannot be combined with offset.
++   */
++  cursor?: string;
+   cached?: boolean;
+   allowIdOverride?: boolean;
+ 
+@@ -55,6 +60,8 @@ export interface FindResponseDto<T = any> {
+   data: T[];
+   total?: number;
+   limit?: number;
++  /** Present when more results exist (requires orderBy and limit). */
++  nextCursor?: string;
+ }
+ 
+ export interface PatchResponseDto<T = any> {
+diff --git a/test/core/core.orm.spec.ts b/test/core/core.orm.spec.ts
+index 49220cb..3116f67 100644
+--- a/test/core/core.orm.spec.ts
++++ b/test/core/core.orm.spec.ts
+@@ -706,4 +706,117 @@ describe('AppController', () => {
+       expect(res5[i].price).toBeGreaterThan(res5[i - 1].price);
+     }
+   });
++  it('Should paginate with cursor (keyset) options', async () => {
++    const user = users['Michael Doe'];
++
++    const call = async (options: any, expectedCode = 200) => {
++      const res = await app.inject({
++        method: 'GET',
++        url: '/crud/s/melon/many',
++        headers: { Cookie: `eicrud-jwt=${user.jwt};` },
++        query: {
++          query: JSON.stringify({ owner: user.id }),
++          options: JSON.stringify(options),
++        },
++      });
++      expect(res.statusCode).toBe(expectedCode);
++      return res.json();
++    };
++
++    const walk = async (orderBy: any, limit: number) => {
++      const all = [];
++      let options: any = { orderBy, limit };
++      let pages = 0;
++      for (;;) {
++        const res = await call(options);
++        pages++;
++        all.push(...res.data);
++        if (!res.nextCursor) {
++          expect(res.data.length).toBeGreaterThan(0);
++          break;
++        }
++        expect(res.data.length).toBe(limit);
++        options = { orderBy, limit, cursor: res.nextCursor };
++      }
++      return { all, pages };
++    };
++
++    // limit divides the total evenly: no trailing cursor on the last page
++    const full = await call({ orderBy: { price: 'asc' }, limit: user.melons });
++    expect(full.data.length).toBe(user.melons);
++    expect(full.nextCursor).toBeUndefined();
++
++    const first = await call({ orderBy: { price: 'asc' }, limit: 1 });
++    expect(first.nextCursor).toBeDefined();
++    const decoded = JSON.parse(
++      Buffer.from(first.nextCursor, 'base64').toString(),
++    );
++    expect(decoded.__sort).toBe('price:asc,id:asc');
++    expect(decoded.price).toBe(first.data[0].price);
++    expect(decoded.id).toBe(first.data[0].id);
++
++    // single column, both directions
++    for (const dir of ['asc', 'desc']) {
++      const { all, pages } = await walk({ price: dir }, 1);
++      expect(pages).toBe(user.melons);
++      expect(all.length).toBe(user.melons);
++      const prices = all.map((m) => m.price);
++      const sorted = [...prices].sort((a, b) => (dir == 'asc' ? a - b : b - a));
++      expect(prices).toEqual(sorted);
++    }
++
++    // all sizes tie: the ID tie-breaker must still visit every row once
++    for (const dir of ['asc', 'desc']) {
++      const { all } = await walk([{ size: dir }], 3);
++      expect(all.length).toBe(user.melons);
++      expect(new Set(all.map((m) => m.id)).size).toBe(user.melons);
++    }
++
++    // multi column, mixed directions
++    const multi = await walk([{ size: 'asc' }, { price: 'desc' }], 3);
++    expect(multi.all.map((m) => m.price)).toEqual(
++      [...multi.all.map((m) => m.price)].sort((a, b) => b - a),
++    );
++    expect(multi.all.length).toBe(user.melons);
++
++    // fields restriction still yields a cursor, without leaking extra fields
++    const restricted = await call({
++      orderBy: { price: 'asc' },
++      limit: 1,
++      fields: ['name'],
++    });
++    expect(restricted.nextCursor).toBeDefined();
++    expect(restricted.data[0].price).toBeUndefined();
++    const next = await call({
++      orderBy: { price: 'asc' },
++      limit: 1,
++      cursor: restricted.nextCursor,
++    });
++    expect(next.data[0].price).toBe(first.data[0].price + 1);
++
++    // 400s
++    const cursor = first.nextCursor;
++    const b64 = (o) => Buffer.from(JSON.stringify(o)).toString('base64');
++    await call({ limit: 1, cursor }, 400);
++    await call({ orderBy: { price: 'asc' }, limit: 1, cursor, offset: 1 }, 400);
++    await call({ orderBy: { price: 'asc' }, limit: 1, cursor: '%%%' }, 400);
++    await call({ orderBy: { price: 'asc' }, limit: 1, cursor: 'abcd' }, 400);
++    await call(
++      { orderBy: { price: 'asc' }, limit: 1, cursor: b64('not an object') },
++      400,
++    );
++    await call({ orderBy: { price: 'desc' }, limit: 1, cursor }, 400);
++    await call({ orderBy: { size: 'asc' }, limit: 1, cursor }, 400);
++    await call({ orderBy: [{ price: 'asc' }, { size: 'asc' }], cursor }, 400);
++    await call(
++      {
++        orderBy: { price: 'asc' },
++        limit: 1,
++        cursor: b64({ price: 1, __sort: 'price:asc,id:asc' }),
++      },
++      400,
++    );
++    // accepted with the matching sort
++    await call({ orderBy: { price: 'asc' }, limit: 1, cursor });
++  });
+ });

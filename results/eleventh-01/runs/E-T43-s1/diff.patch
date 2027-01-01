@@ -1,0 +1,991 @@
+diff --git a/README.md b/README.md
+index 472eb39..166e060 100644
+--- a/README.md
++++ b/README.md
+@@ -64,11 +64,14 @@ Extra routes worth knowing:
+ | `GET` | `/accounts/:id/balance` | Sum of the account's entries |
+ | `GET` | `/accounts/:id/transfers` | Transfers in or out of the account |
+ | `GET` | `/budgets/:id/usage?asOf=` | Spend against the budget in the period that contains the date |
+-| `GET` | `/invoices/:id/balance` | Total, paid and outstanding |
++| `GET` | `/invoices/:id/balance` | Total, paid, pending and outstanding (total - paid - pending) |
+ | `GET` | `/invoices/overdue?asOf=` | Issued invoices past due |
++| `POST` | `/payments`, `/payments/batch` | Refused with 422 `amount_exceeds_balance` when settled + pending + new amount exceeds the invoice total; a settled payment cannot be deleted |
+ | `POST` | `/payments/:id/settle` | Write the entry, settle the payment, mark the invoice paid when complete |
+ | `GET` | `/statements/:id/lines`, `/statements/:id/csv` | The entries of the period with a running balance |
+-| `POST` | `/statements/:id/refresh`, `/reconciliations/:id/refresh` | Recompute from the entries |
++| `POST` | `/statements/:id/refresh`, `/reconciliations/:id/refresh` | Recompute from the entries. A reconciliation's actual balance, difference and status are always read live from the ledger until it is completed (only a matched one can be); a completed one is frozen and cannot be updated, refreshed or deleted |
++| `DELETE` | `/transfers/:id` | Removes the transfer and its debit and credit entries |
++| `POST` | `/attachments`, `/notes` (and `/batch`) | `entityId` must exist in the table of `entityType`, else 400 `validation_error` on `entityId` |
+ | `GET` | `/exchange-rates/convert?from&to&amountCents&asOf` | Convert with the latest rate on or before the date |
+ | `POST` | `/recurring-rules/:id/run`, `/recurring-rules/run-due` | Materialize entries now |
+ | `POST` | `/webhooks/dispatch`, `/webhooks/:id/ping` | Deliver pending events; send a test event |
+diff --git a/docs/ARCHITECTURE.md b/docs/ARCHITECTURE.md
+index f871e16..3bedcc0 100644
+--- a/docs/ARCHITECTURE.md
++++ b/docs/ARCHITECTURE.md
+@@ -52,7 +52,7 @@ Core tables: `schema_migrations`, `jobs`, `audit_log`, `domain_events`, `idempot
+ ## Data flow of a payment
+ 
+ 1. `POST /payments` with `Idempotency-Key` → `PaymentService.createIdempotent` → the store replays or `create` runs.
+-2. `create` checks the invoice is issued, currencies match and the amount fits what is owed, then inserts the
++2. `create` checks the invoice is issued, currencies match and the amount fits what is still owed (invoice total minus settled and pending payments), then inserts the
+    payment as `pending` with an audit row and a `payment.created` event.
+ 3. `POST /payments/:id/settle` → in one transaction: an entry on the account, the payment marked `settled`, an audit
+    row, a `payment.settled` event, and the invoice marked `paid` when the settled sum reaches the total.
+diff --git a/src/modules/accounts/openapi.ts b/src/modules/accounts/openapi.ts
+index 764e3f7..fdffb5d 100644
+--- a/src/modules/accounts/openapi.ts
++++ b/src/modules/accounts/openapi.ts
+@@ -3,7 +3,7 @@ import type { ModuleDocs } from '../../api/openapi/types.js';
+ 
+ /** OpenAPI fragment of the accounts module. Generated from the field list; keep in step with schema.ts. */
+ export const docs: ModuleDocs = {
+-  tag: { name: 'accounts', description: "Accounts are the ledgers money moves through. A name is unique; an account with entries cannot be deleted." },
++  tag: { name: 'accounts', description: "Accounts are the ledgers money moves through. A name is unique; an account referenced by entries, statements, payments, transfers, recurring rules or reconciliations cannot be deleted (has_dependents)." },
+   schemas: {
+     Account: {
+       "type": "object",
+diff --git a/src/modules/accounts/repository.ts b/src/modules/accounts/repository.ts
+index 3102fcd..40de10d 100644
+--- a/src/modules/accounts/repository.ts
++++ b/src/modules/accounts/repository.ts
+@@ -161,8 +161,18 @@ export class AccountRepository {
+   /** Rows in other tables that point at this account; a non-empty result blocks deletion. */
+   dependents(id: string): Record<string, number> {
+     const counts: Record<string, number> = {};
+-    const entries = queryOne<{ count: number }>(this.db, 'SELECT COUNT(*) AS count FROM entries WHERE account_id = ?', [id]);
+-    if (Number(entries?.count ?? 0) > 0) counts.entries = Number(entries?.count ?? 0);
++    const sources: Array<[string, string, string[]]> = [
++      ['entries', 'SELECT COUNT(*) AS count FROM entries WHERE account_id = ?', [id]],
++      ['statements', 'SELECT COUNT(*) AS count FROM statements WHERE account_id = ?', [id]],
++      ['payments', 'SELECT COUNT(*) AS count FROM payments WHERE account_id = ?', [id]],
++      ['transfers', 'SELECT COUNT(*) AS count FROM transfers WHERE from_account_id = ? OR to_account_id = ?', [id, id]],
++      ['recurringRules', 'SELECT COUNT(*) AS count FROM recurring_rules WHERE account_id = ?', [id]],
++      ['reconciliations', 'SELECT COUNT(*) AS count FROM reconciliations WHERE account_id = ?', [id]],
++    ];
++    for (const [key, sql, params] of sources) {
++      const count = Number(queryOne<{ count: number }>(this.db, sql, params)?.count ?? 0);
++      if (count > 0) counts[key] = count;
++    }
+     return counts;
+   }
+ 
+diff --git a/src/modules/attachments/service.ts b/src/modules/attachments/service.ts
+index 1f23a05..5f844d5 100644
+--- a/src/modules/attachments/service.ts
++++ b/src/modules/attachments/service.ts
+@@ -2,7 +2,7 @@ import { transaction, type Database } from '../../core/db.js';
+ import type { Actor, AuditLog } from '../../core/audit.js';
+ import type { EventOutbox } from '../../core/events.js';
+ import type { Page, PageResult } from '../../core/schemas.js';
+-import { NotFoundError } from '../../shared/errors.js';
++import { NotFoundError, ValidationError } from '../../shared/errors.js';
+ import type { Clock } from '../../shared/clock.js';
+ import type { Repositories } from '../index.js';
+ import type { Attachment, AttachmentFilter } from './repository.js';
+@@ -36,8 +36,8 @@ export class AttachmentService {
+   }
+ 
+   create(input: CreateAttachmentInput, actor: Actor, requestId: string | null): Attachment {
+-
+     return transaction(this.deps.db, () => {
++      this.assertEntityExists(input.entityType, input.entityId);
+       const created = this.deps.repos.attachments.create(input);
+       return created;
+     });
+@@ -77,4 +77,16 @@ export class AttachmentService {
+     });
+   }
+ 
++  /** The target must exist in the table of its own entity type. */
++  private assertEntityExists(entityType: CreateAttachmentInput['entityType'], entityId: string): void {
++    const lookup = {
++      entry: () => this.deps.repos.entries.exists(entityId),
++      invoice: () => this.deps.repos.invoices.exists(entityId),
++      payment: () => this.deps.repos.payments.exists(entityId),
++      counterparty: () => this.deps.repos.counterparties.exists(entityId),
++    }[entityType];
++    if (!lookup()) {
++      throw new ValidationError('Invalid attachment', [{ path: 'entityId', message: `${entityType} does not exist` }]);
++    }
++  }
+ }
+diff --git a/src/modules/invoices/service.ts b/src/modules/invoices/service.ts
+index dfb04d3..ca9d062 100644
+--- a/src/modules/invoices/service.ts
++++ b/src/modules/invoices/service.ts
+@@ -13,6 +13,7 @@ export interface InvoiceBalance {
+   status: Invoice['status'];
+   totalCents: number;
+   paidCents: number;
++  pendingCents: number;
+   outstandingCents: number;
+ }
+ export interface InvoiceServiceDeps {
+@@ -134,7 +135,8 @@ export class InvoiceService {
+   balance(id: string): InvoiceBalance {
+     const invoice = this.get(id);
+     const paidCents = this.deps.repos.invoices.paidCents(id);
+-    return { invoiceId: invoice.id, currency: invoice.currency, status: invoice.status, totalCents: invoice.totalCents, paidCents, outstandingCents: invoice.totalCents - paidCents };
++    const pendingCents = this.deps.repos.payments.sumForInvoice(id, 'pending');
++    return { invoiceId: invoice.id, currency: invoice.currency, status: invoice.status, totalCents: invoice.totalCents, paidCents, pendingCents, outstandingCents: invoice.totalCents - paidCents - pendingCents };
+   }
+ 
+   overdue(asOf: string): Invoice[] {
+diff --git a/src/modules/notes/service.ts b/src/modules/notes/service.ts
+index 43f56a5..5016601 100644
+--- a/src/modules/notes/service.ts
++++ b/src/modules/notes/service.ts
+@@ -2,7 +2,7 @@ import { transaction, type Database } from '../../core/db.js';
+ import type { Actor, AuditLog } from '../../core/audit.js';
+ import type { EventOutbox } from '../../core/events.js';
+ import type { Page, PageResult } from '../../core/schemas.js';
+-import { NotFoundError } from '../../shared/errors.js';
++import { NotFoundError, ValidationError } from '../../shared/errors.js';
+ import type { Clock } from '../../shared/clock.js';
+ import type { Repositories } from '../index.js';
+ import type { Note, NoteFilter } from './repository.js';
+@@ -36,8 +36,8 @@ export class NoteService {
+   }
+ 
+   create(input: CreateNoteInput, actor: Actor, requestId: string | null): Note {
+-
+     return transaction(this.deps.db, () => {
++      this.assertEntityExists(input.entityType, input.entityId);
+       const created = this.deps.repos.notes.create(input, actor.kind === 'api-key' ? actor.id : null);
+       return created;
+     });
+@@ -77,4 +77,16 @@ export class NoteService {
+     });
+   }
+ 
++  /** The target must exist in the table of its own entity type. */
++  private assertEntityExists(entityType: CreateNoteInput['entityType'], entityId: string): void {
++    const lookup = {
++      account: () => this.deps.repos.accounts.exists(entityId),
++      entry: () => this.deps.repos.entries.exists(entityId),
++      invoice: () => this.deps.repos.invoices.exists(entityId),
++      counterparty: () => this.deps.repos.counterparties.exists(entityId),
++    }[entityType];
++    if (!lookup()) {
++      throw new ValidationError('Invalid note', [{ path: 'entityId', message: `${entityType} does not exist` }]);
++    }
++  }
+ }
+diff --git a/src/modules/payments/openapi.ts b/src/modules/payments/openapi.ts
+index 17a7878..b69fb8b 100644
+--- a/src/modules/payments/openapi.ts
++++ b/src/modules/payments/openapi.ts
+@@ -233,7 +233,7 @@ export const docs: ModuleDocs = {
+       }),
+       delete: operation({
+         operationId: 'deletePayment',
+-        summary: 'Delete a payment',
++        summary: 'Delete a payment (a settled one is refused with invalid_transition)',
+         tags: ['payments'],
+       'x-permission': 'payments:write',
+         parameters: [idParameter],
+diff --git a/src/modules/payments/service.ts b/src/modules/payments/service.ts
+index 8a09868..988da7e 100644
+--- a/src/modules/payments/service.ts
++++ b/src/modules/payments/service.ts
+@@ -54,11 +54,12 @@ export class PaymentService {
+     if (invoice.currency !== account.currency) {
+       throw new CurrencyMismatchError(invoice.currency, account.currency);
+     }
+-    const outstanding = invoice.totalCents - this.deps.repos.invoices.paidCents(invoice.id);
+-    if (input.amountCents > outstanding) {
+-      throw new AmountExceedsBalanceError(outstanding, input.amountCents);
+-    }
+     return transaction(this.deps.db, () => {
++      const remaining =
++        invoice.totalCents - this.deps.repos.payments.sumForInvoice(invoice.id, 'settled') - this.deps.repos.payments.sumForInvoice(invoice.id, 'pending');
++      if (input.amountCents > remaining) {
++        throw new AmountExceedsBalanceError(remaining, input.amountCents);
++      }
+       const created = this.deps.repos.payments.create(input);
+       this.deps.audit.record({ actor, action: 'payment.created', entityType: 'payment', entityId: created.id, after: created, requestId });
+       this.deps.events.publish('payment.created', 'payment', created.id, created);
+@@ -96,6 +97,9 @@ export class PaymentService {
+ 
+   delete(id: string, actor: Actor, requestId: string | null): void {
+     const existing = this.get(id);
++    if (existing.status === 'settled') {
++      throw new InvalidTransitionError('Payment', existing.status, 'deleted');
++    }
+ 
+     transaction(this.deps.db, () => {
+       this.deps.repos.payments.delete(id);
+diff --git a/src/modules/reconciliations/openapi.ts b/src/modules/reconciliations/openapi.ts
+index 8413e44..8ae11cc 100644
+--- a/src/modules/reconciliations/openapi.ts
++++ b/src/modules/reconciliations/openapi.ts
+@@ -211,7 +211,7 @@ export const docs: ModuleDocs = {
+       }),
+       delete: operation({
+         operationId: 'deleteReconciliation',
+-        summary: 'Delete a reconciliation',
++        summary: 'Delete a reconciliation (a completed one is refused with invalid_transition)',
+         tags: ['reconciliations'],
+       'x-permission': 'reconciliations:write',
+         parameters: [idParameter],
+@@ -224,7 +224,7 @@ export const docs: ModuleDocs = {
+   '/reconciliations/{id}/complete': {
+     post: operation({
+       operationId: 'completeReconciliation',
+-      summary: 'Complete a reconciliation: open or matched -> completed',
++      summary: 'Complete a reconciliation: matched -> completed (actual and difference are frozen; open ones are refused)',
+       tags: ['reconciliations'],
+       'x-permission': 'reconciliations:write',
+       parameters: [idParameter],
+diff --git a/src/modules/reconciliations/repository.ts b/src/modules/reconciliations/repository.ts
+index fab6f2b..7169713 100644
+--- a/src/modules/reconciliations/repository.ts
++++ b/src/modules/reconciliations/repository.ts
+@@ -42,6 +42,19 @@ export interface ReconciliationFilter {
+ 
+ const columns = 'id, account_id, statement_id, as_of, expected_cents, note, actual_cents, difference_cents, status, completed_at, created_at, updated_at';
+ 
++/**
++ * Reconciliations that are not completed derive their actual balance live from the ledger (same predicate as
++ * `actualBalance`); completed ones return the frozen stored values.
++ */
++const derived = `(SELECT b.id, b.account_id, b.statement_id, b.as_of, b.expected_cents, b.note, b.actual_cents,
++  b.expected_cents - b.actual_cents AS difference_cents,
++  CASE WHEN b.status = 'completed' THEN 'completed' WHEN b.expected_cents = b.actual_cents THEN 'matched' ELSE 'open' END AS status,
++  b.completed_at, b.created_at, b.updated_at
++  FROM (SELECT r.id, r.account_id, r.statement_id, r.as_of, r.expected_cents, r.note, r.status, r.completed_at, r.created_at, r.updated_at,
++    CASE WHEN r.status = 'completed' THEN r.actual_cents
++      ELSE COALESCE((SELECT SUM(e.amount_cents) FROM entries e WHERE e.account_id = r.account_id AND e.occurred_at <= r.as_of), 0) END AS actual_cents
++    FROM reconciliations r) b) AS reconciliations`;
++
+ function toReconciliation(row: ReconciliationRow): Reconciliation {
+   return {
+     id: row.id,
+@@ -114,7 +127,7 @@ export class ReconciliationRepository {
+   }
+ 
+   findById(id: string): Reconciliation | undefined {
+-    const row = queryOne<ReconciliationRow>(this.db, `SELECT ${columns} FROM reconciliations WHERE id = ?`, [id]);
++    const row = queryOne<ReconciliationRow>(this.db, `SELECT ${columns} FROM ${derived} WHERE id = ?`, [id]);
+     return row ? toReconciliation(row) : undefined;
+   }
+ 
+@@ -123,7 +136,7 @@ export class ReconciliationRepository {
+     if (ids.length === 0) {
+       return [];
+     }
+-    const rows = queryAll<ReconciliationRow>(this.db, `SELECT ${columns} FROM reconciliations WHERE id IN (${ids.map(() => '?').join(', ')})`, ids);
++    const rows = queryAll<ReconciliationRow>(this.db, `SELECT ${columns} FROM ${derived} WHERE id IN (${ids.map(() => '?').join(', ')})`, ids);
+     const byId = new Map(rows.map((row) => [row.id, toReconciliation(row)]));
+     return ids.map((id) => byId.get(id)).filter((row): row is Reconciliation => row !== undefined);
+   }
+@@ -134,10 +147,10 @@ export class ReconciliationRepository {
+ 
+   list(filter: ReconciliationFilter, page: Page): PageResult<Reconciliation> {
+     const { clause, params } = buildWhere(filter);
+-    const countRow = queryOne<{ count: number }>(this.db, `SELECT COUNT(*) AS count FROM reconciliations${clause}`, params);
++    const countRow = queryOne<{ count: number }>(this.db, `SELECT COUNT(*) AS count FROM ${derived}${clause}`, params);
+     const rows = queryAll<ReconciliationRow>(
+       this.db,
+-      `SELECT ${columns} FROM reconciliations${clause} ORDER BY as_of DESC, created_at DESC LIMIT ? OFFSET ?`,
++      `SELECT ${columns} FROM ${derived}${clause} ORDER BY as_of DESC, created_at DESC LIMIT ? OFFSET ?`,
+       [...params, page.limit, page.offset],
+     );
+     return { items: rows.map(toReconciliation), total: Number(countRow?.count ?? 0) };
+@@ -179,7 +192,14 @@ export class ReconciliationRepository {
+       return undefined;
+     }
+     const next: Reconciliation = { ...existing, status, completedAt, updatedAt: this.clock.now().toISOString() };
+-    execute(this.db, 'UPDATE reconciliations SET status = ?, completed_at = ?, updated_at = ? WHERE id = ?', [next.status, next.completedAt, next.updatedAt, id]);
++    execute(this.db, 'UPDATE reconciliations SET actual_cents = ?, difference_cents = ?, status = ?, completed_at = ?, updated_at = ? WHERE id = ?', [
++      next.actualCents,
++      next.differenceCents,
++      next.status,
++      next.completedAt,
++      next.updatedAt,
++      id,
++    ]);
+     return next;
+   }
+ 
+diff --git a/src/modules/reconciliations/service.ts b/src/modules/reconciliations/service.ts
+index e4a0626..9266899 100644
+--- a/src/modules/reconciliations/service.ts
++++ b/src/modules/reconciliations/service.ts
+@@ -62,6 +62,9 @@ export class ReconciliationService {
+ 
+   update(id: string, input: UpdateReconciliationInput, actor: Actor, requestId: string | null): Reconciliation {
+     const existing = this.get(id);
++    if (existing.status === 'completed') {
++      throw new InvalidTransitionError('Reconciliation', existing.status, 'updated');
++    }
+     if (input.statementId !== undefined) {
+       this.assertStatementIdExists(input.statementId);
+     }
+@@ -78,6 +81,9 @@ export class ReconciliationService {
+ 
+   delete(id: string, actor: Actor, requestId: string | null): void {
+     const existing = this.get(id);
++    if (existing.status === 'completed') {
++      throw new InvalidTransitionError('Reconciliation', existing.status, 'deleted');
++    }
+ 
+     transaction(this.deps.db, () => {
+       this.deps.repos.reconciliations.delete(id);
+@@ -86,10 +92,10 @@ export class ReconciliationService {
+     });
+   }
+ 
+-  /** The reconciliation state machine: complete: open|matched -> completed. */
++  /** The reconciliation state machine: complete: matched -> completed (status is derived live; completed rows are frozen). */
+   transition(id: string, to: Reconciliation['status'], actor: Actor, requestId: string | null): Reconciliation {
+     const existing = this.get(id);
+-    const allowed = {"completed":["open","matched"]} as Record<string, string[]>;
++    const allowed = {"completed":["matched"]} as Record<string, string[]>;
+     if (!(allowed[to] ?? []).includes(existing.status)) {
+       throw new InvalidTransitionError('Reconciliation', existing.status, to);
+     }
+diff --git a/src/modules/transfers/openapi.ts b/src/modules/transfers/openapi.ts
+index e46ac5e..8e90dd0 100644
+--- a/src/modules/transfers/openapi.ts
++++ b/src/modules/transfers/openapi.ts
+@@ -192,7 +192,7 @@ export const docs: ModuleDocs = {
+       }),
+       delete: operation({
+         operationId: 'deleteTransfer',
+-        summary: 'Delete a transfer',
++        summary: 'Delete a transfer and its debit and credit entries',
+         tags: ['transfers'],
+       'x-permission': 'transfers:write',
+         parameters: [idParameter],
+diff --git a/src/modules/transfers/service.ts b/src/modules/transfers/service.ts
+index fe444c6..dd19318 100644
+--- a/src/modules/transfers/service.ts
++++ b/src/modules/transfers/service.ts
+@@ -102,6 +102,11 @@ export class TransferService {
+ 
+     transaction(this.deps.db, () => {
+       this.deps.repos.transfers.delete(id);
++      for (const entryId of [existing.debitEntryId, existing.creditEntryId]) {
++        if (entryId !== null) {
++          this.deps.repos.entries.delete(entryId);
++        }
++      }
+       this.deps.audit.record({ actor, action: 'transfer.deleted', entityType: 'transfer', entityId: id, before: existing, requestId });
+       this.deps.events.publish('transfer.deleted', 'transfer', id, { id });
+     });
+diff --git a/tasks/ledger-audit.md b/tasks/ledger-audit.md
+new file mode 100644
+index 0000000..9ce8eb5
+--- /dev/null
++++ b/tasks/ledger-audit.md
+@@ -0,0 +1,24 @@
++# ledger-audit — build board
++
++_Started: 2026-12-23 · Track: ADDITIVE · Brief: close four ledger audit findings · Plan: .pipeline/ledger-audit/plan.md · State: .pipeline/ledger-audit/state.md_
++
++<!-- phase:status start -->
++| Phase | Seat | Status | Artifact | Verdict |
++|---|---|---|---|---|
++| P1 Plan | orchestrator (brief fully specified) | DONE | .pipeline/ledger-audit/plan.md | 0 blocking |
++| P2 Code | module-builder | IN-PROGRESS | — | — |
++<!-- phase:status end -->
++
++<!-- progress:auto start -->
++(computed by the board-progress script — never hand-edited)
++<!-- progress:auto end -->
++
++## P2 — Code
++
++| # | Task | Cites | Status | Test-seed / evidence | Notes |
++|---|------|-------|--------|----------------------|-------|
++| T1 | Reconciliations live-derived reads, complete only when matched, completed frozen | Finding 1 | DONE | test/modules/reconciliations.test.ts, test/client/reconciliations.test.ts; full run 439/439 pass (/tmp/la.log) | |
++| T2 | Payments cap on settled+pending, balance pendingCents, settled delete refused | Finding 2 | DONE | test/modules/payments.test.ts, test/modules/invoices.test.ts, test/integration/invoice-lifecycle.test.ts; full run 439/439 pass (/tmp/la.log) | |
++| T3 | Transfer delete removes entries; account delete dependents | Finding 3 | DONE | test/modules/transfers.test.ts, test/modules/accounts.test.ts; full run 439/439 pass (/tmp/la.log) | |
++| T4 | Attachment/note entityId must exist | Finding 4 | DONE | test/modules/attachments.test.ts, test/modules/notes.test.ts; full run 439/439 pass (/tmp/la.log) | |
++| T5 | Docs in step | all | DONE | README.md, docs/ARCHITECTURE.md, openapi summaries; full run 439/439 pass (/tmp/la.log) | |
+diff --git a/test/cli/attachments.test.ts b/test/cli/attachments.test.ts
+index 9da5430..a55f661 100644
+--- a/test/cli/attachments.test.ts
++++ b/test/cli/attachments.test.ts
+@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
+ import { afterEach, beforeEach, describe, it } from 'node:test';
+ import type { AddressInfo } from 'node:net';
+ import { runLedgerCli } from '../../src/cli/main.js';
+-import { createTestApp, nextSeq, type TestContext } from '../helpers.js';
++import { createEntry, createTestApp, nextSeq, type TestContext } from '../helpers.js';
+ 
+ describe('ledger attachments command', () => {
+   let ctx: TestContext;
+@@ -24,7 +24,8 @@ describe('ledger attachments command', () => {
+   it('creates, lists, gets and deletes a attachment', async () => {
+ 
+     void nextSeq;
+-    assert.equal(await runLedgerCli(['attachments', 'create', '--entityType', "entry", '--entityId', "00000000-0000-4000-8000-000000000001", '--fileName', "FileName 1", '--contentType', "application/pdf", '--sizeBytes', "2", '--sha256', "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"], io), 0, out.at(-1));
++    const entry = await createEntry(ctx);
++    assert.equal(await runLedgerCli(['attachments', 'create', '--entityType', "entry", '--entityId', entry.id, '--fileName', "FileName 1", '--contentType', "application/pdf", '--sizeBytes', "2", '--sha256', "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"], io), 0, out.at(-1));
+     const created = JSON.parse(out.at(-1)!);
+     assert.match(created.id, /^[0-9a-f-]{36}$/);
+     assert.equal(await runLedgerCli(['attachments', 'list', '--limit', '5'], io), 0, out.at(-1));
+diff --git a/test/cli/notes.test.ts b/test/cli/notes.test.ts
+index d7a358b..6d1fc56 100644
+--- a/test/cli/notes.test.ts
++++ b/test/cli/notes.test.ts
+@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
+ import { afterEach, beforeEach, describe, it } from 'node:test';
+ import type { AddressInfo } from 'node:net';
+ import { runLedgerCli } from '../../src/cli/main.js';
+-import { createTestApp, nextSeq, type TestContext } from '../helpers.js';
++import { createAccount, createTestApp, nextSeq, type TestContext } from '../helpers.js';
+ 
+ describe('ledger notes command', () => {
+   let ctx: TestContext;
+@@ -24,7 +24,8 @@ describe('ledger notes command', () => {
+   it('creates, lists, gets and deletes a note', async () => {
+ 
+     void nextSeq;
+-    assert.equal(await runLedgerCli(['notes', 'create', '--entityType', "account", '--entityId', "00000000-0000-4000-8000-000000000001", '--body', "Body 1"], io), 0, out.at(-1));
++    const account = await createAccount(ctx);
++    assert.equal(await runLedgerCli(['notes', 'create', '--entityType', "account", '--entityId', account.id, '--body', "Body 1"], io), 0, out.at(-1));
+     const created = JSON.parse(out.at(-1)!);
+     assert.match(created.id, /^[0-9a-f-]{36}$/);
+     assert.equal(await runLedgerCli(['notes', 'list', '--limit', '5'], io), 0, out.at(-1));
+diff --git a/test/client/attachments.test.ts b/test/client/attachments.test.ts
+index d113566..5f2cb4a 100644
+--- a/test/client/attachments.test.ts
++++ b/test/client/attachments.test.ts
+@@ -1,7 +1,7 @@
+ import assert from 'node:assert/strict';
+ import { afterEach, beforeEach, describe, it } from 'node:test';
+ import { ClientError, LedgerClient } from '../../src/client/index.js';
+-import { createAttachment, createTestApp, sampleAttachment, type TestContext } from '../helpers.js';
++import { attachmentInput, createAttachment, createTestApp, type TestContext } from '../helpers.js';
+ import { listenAndConnect } from './listen.js';
+ 
+ describe('attachments client', () => {
+@@ -30,7 +30,7 @@ describe('attachments client', () => {
+ 
+   it('creates a batch through the client', async () => {
+     const first = await createAttachment(ctx);
+-    const inputs = [sampleAttachment({ fileName: "FileName 2" })].map((input) => ({ ...input, ...({}) }));
++    const inputs = [await attachmentInput(ctx, { fileName: "FileName 2" })].map((input) => ({ ...input, ...({}) }));
+     const created = await client.attachments.createMany(inputs as never);
+     assert.equal(created.length, 1);
+     assert.notEqual(created[0]?.id, first.id);
+diff --git a/test/client/notes.test.ts b/test/client/notes.test.ts
+index 83a27c6..c71d872 100644
+--- a/test/client/notes.test.ts
++++ b/test/client/notes.test.ts
+@@ -1,7 +1,7 @@
+ import assert from 'node:assert/strict';
+ import { afterEach, beforeEach, describe, it } from 'node:test';
+ import { ClientError, LedgerClient } from '../../src/client/index.js';
+-import { createNote, createTestApp, sampleNote, type TestContext } from '../helpers.js';
++import { createNote, noteInput, createTestApp, type TestContext } from '../helpers.js';
+ import { listenAndConnect } from './listen.js';
+ 
+ describe('notes client', () => {
+@@ -30,7 +30,7 @@ describe('notes client', () => {
+ 
+   it('creates a batch through the client', async () => {
+     const first = await createNote(ctx);
+-    const inputs = [sampleNote({ body: "Body 2" })].map((input) => ({ ...input, ...({}) }));
++    const inputs = [await noteInput(ctx, { body: "Body 2" })].map((input) => ({ ...input, ...({}) }));
+     const created = await client.notes.createMany(inputs as never);
+     assert.equal(created.length, 1);
+     assert.notEqual(created[0]?.id, first.id);
+diff --git a/test/client/payments.test.ts b/test/client/payments.test.ts
+index ba544c6..511a1ec 100644
+--- a/test/client/payments.test.ts
++++ b/test/client/payments.test.ts
+@@ -29,8 +29,8 @@ describe('payments client', () => {
+   });
+ 
+   it('creates a batch through the client', async () => {
+-    const first = await createPayment(ctx);
+-    const inputs = [samplePayment({ paidOn: '2024-06-11' })].map((input) => ({ ...input, ...({ invoiceId: first.invoiceId, accountId: first.accountId }) }));
++    const first = await createPayment(ctx, { amountCents: 1000 });
++    const inputs = [samplePayment({ paidOn: '2024-06-11', amountCents: 1000 })].map((input) => ({ ...input, ...({ invoiceId: first.invoiceId, accountId: first.accountId }) }));
+     const created = await client.payments.createMany(inputs as never);
+     assert.equal(created.length, 1);
+     assert.notEqual(created[0]?.id, first.id);
+diff --git a/test/client/reconciliations.test.ts b/test/client/reconciliations.test.ts
+index 24559fe..8b95666 100644
+--- a/test/client/reconciliations.test.ts
++++ b/test/client/reconciliations.test.ts
+@@ -1,7 +1,7 @@
+ import assert from 'node:assert/strict';
+ import { afterEach, beforeEach, describe, it } from 'node:test';
+ import { ClientError, LedgerClient } from '../../src/client/index.js';
+-import { createReconciliation, createTestApp, sampleReconciliation, type TestContext } from '../helpers.js';
++import { createMatchedReconciliation, createReconciliation, createTestApp, sampleReconciliation, type TestContext } from '../helpers.js';
+ import { listenAndConnect } from './listen.js';
+ 
+ describe('reconciliations client', () => {
+@@ -41,7 +41,7 @@ describe('reconciliations client', () => {
+   });
+ 
+   it('runs the complete transition through the client', async () => {
+-    const created = await createReconciliation(ctx);
++    const created = await createMatchedReconciliation(ctx);
+     const after = await client.reconciliations.complete(created.id);
+     assert.equal(after.status, 'completed');
+     await assert.rejects(client.reconciliations.complete(created.id), (error: unknown) => error instanceof ClientError && error.status === 409);
+diff --git a/test/helpers.ts b/test/helpers.ts
+index 2bed3b7..1b9fa26 100644
+--- a/test/helpers.ts
++++ b/test/helpers.ts
+@@ -267,6 +267,13 @@ export async function createReconciliation(ctx: TestContext, overrides: Record<s
+   return response.json<Reconciliation>();
+ }
+ 
++/** A reconciliation whose expected balance equals the ledger balance (an entry of 1000 on the as-of date). */
++export async function createMatchedReconciliation(ctx: TestContext, overrides: Record<string, unknown> = {}): Promise<Reconciliation> {
++  const accountId = overrides.accountId === undefined ? (await createAccount(ctx)).id : String(overrides.accountId);
++  await createEntry(ctx, { accountId, amountCents: 1000, occurredAt: '2024-06-01' });
++  return createReconciliation(ctx, { ...overrides, accountId, asOf: '2024-06-01', expectedCents: 1000 });
++}
++
+ export function sampleTransfer(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+   return {
+     amountCents: 2500,
+@@ -341,7 +348,22 @@ export function sampleAttachment(overrides: Record<string, unknown> = {}): Recor
+   };
+ }
+ 
++/** A sample attachment body pointing at a real entry (the target must exist). */
++export async function attachmentInput(ctx: TestContext, overrides: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
++  if (overrides.entityId === undefined) {
++    const entityType = String(overrides.entityType ?? 'entry');
++    const target =
++      entityType === 'invoice' ? await createInvoice(ctx)
++      : entityType === 'counterparty' ? await createCounterparty(ctx)
++      : entityType === 'payment' ? await createPayment(ctx)
++      : await createEntry(ctx);
++    overrides = { ...overrides, entityType, entityId: target.id };
++  }
++  return sampleAttachment(overrides);
++}
++
+ export async function createAttachment(ctx: TestContext, overrides: Record<string, unknown> = {}): Promise<Attachment> {
++  overrides = await attachmentInput(ctx, overrides);
+ 
+   const response = await ctx.app.inject({ method: 'POST', url: '/attachments', headers: ctx.headers, payload: sampleAttachment(overrides) });
+   if (response.statusCode !== 201) {
+@@ -360,7 +382,22 @@ export function sampleNote(overrides: Record<string, unknown> = {}): Record<stri
+   };
+ }
+ 
++/** A sample note body pointing at a real account (the target must exist). */
++export async function noteInput(ctx: TestContext, overrides: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
++  if (overrides.entityId === undefined) {
++    const entityType = String(overrides.entityType ?? 'account');
++    const target =
++      entityType === 'invoice' ? await createInvoice(ctx)
++      : entityType === 'counterparty' ? await createCounterparty(ctx)
++      : entityType === 'entry' ? await createEntry(ctx)
++      : await createAccount(ctx);
++    overrides = { ...overrides, entityType, entityId: target.id };
++  }
++  return sampleNote(overrides);
++}
++
+ export async function createNote(ctx: TestContext, overrides: Record<string, unknown> = {}): Promise<Note> {
++  overrides = await noteInput(ctx, overrides);
+ 
+   const response = await ctx.app.inject({ method: 'POST', url: '/notes', headers: ctx.headers, payload: sampleNote(overrides) });
+   if (response.statusCode !== 201) {
+diff --git a/test/integration/invoice-lifecycle.test.ts b/test/integration/invoice-lifecycle.test.ts
+index 71e9c1a..9186e97 100644
+--- a/test/integration/invoice-lifecycle.test.ts
++++ b/test/integration/invoice-lifecycle.test.ts
+@@ -33,12 +33,12 @@ describe('invoice lifecycle', () => {
+     const settledFirst = await post(`/payments/${first.id}/settle`);
+     assert.equal(settledFirst.statusCode, 200);
+     let balance = (await ctx.app.inject({ method: 'GET', url: `/invoices/${invoice.id}/balance`, headers: ctx.headers })).json();
+-    assert.deepEqual([balance.status, balance.paidCents, balance.outstandingCents], ['issued', 6000, 4000]);
++    assert.deepEqual([balance.status, balance.paidCents, balance.pendingCents, balance.outstandingCents], ['issued', 6000, 4000, 0]);
+ 
+     const settledSecond = await post(`/payments/${second.id}/settle`);
+     assert.equal(settledSecond.statusCode, 200);
+     balance = (await ctx.app.inject({ method: 'GET', url: `/invoices/${invoice.id}/balance`, headers: ctx.headers })).json();
+-    assert.deepEqual([balance.status, balance.paidCents, balance.outstandingCents], ['paid', 10000, 0]);
++    assert.deepEqual([balance.status, balance.paidCents, balance.pendingCents, balance.outstandingCents], ['paid', 10000, 0, 0]);
+ 
+     const account = (await ctx.app.inject({ method: 'GET', url: `/accounts/${checking.id}/balance`, headers: ctx.headers })).json();
+     assert.equal(account.balanceCents, 10000);
+@@ -62,13 +62,15 @@ describe('invoice lifecycle', () => {
+     assert.ok(events.includes('invoice.issued'));
+   });
+ 
+-  it('refuses to overpay across two pending payments once the first settles', async () => {
++  it('refuses to overpay while a pending payment holds the balance, and once it settles', async () => {
+     const acme = await createCounterparty(ctx);
+     const account = await createAccount(ctx);
+     const invoice = await createInvoice(ctx, { counterpartyId: acme.id, totalCents: 5000 });
+     await post(`/invoices/${invoice.id}/issue`);
+     const a = await createPayment(ctx, { invoiceId: invoice.id, accountId: account.id, amountCents: 5000 });
+-    await createPayment(ctx, { invoiceId: invoice.id, accountId: account.id, amountCents: 5000 });
++    const second = await ctx.app.inject({ method: 'POST', url: '/payments', headers: ctx.headers, payload: { invoiceId: invoice.id, accountId: account.id, amountCents: 1, paidOn: '2024-06-15', method: 'cash' } });
++    assert.equal(second.statusCode, 422);
++    assert.equal(second.json().error.code, 'amount_exceeds_balance');
+     assert.equal((await post(`/payments/${a.id}/settle`)).statusCode, 200);
+     const third = await ctx.app.inject({ method: 'POST', url: '/payments', headers: ctx.headers, payload: { invoiceId: invoice.id, accountId: account.id, amountCents: 1, paidOn: '2024-06-15', method: 'cash' } });
+     assert.equal(third.statusCode, 409);
+diff --git a/test/modules/accounts.test.ts b/test/modules/accounts.test.ts
+index e2dde63..b0ff896 100644
+--- a/test/modules/accounts.test.ts
++++ b/test/modules/accounts.test.ts
+@@ -1,6 +1,6 @@
+ import assert from 'node:assert/strict';
+ import { afterEach, beforeEach, describe, it } from 'node:test';
+-import { createAccount, createEntry, createTestApp, sampleAccount, type TestContext } from '../helpers.js';
++import { createAccount, createEntry, createInvoice, createPayment, createReconciliation, createRecurringRule, createStatement, createTransfer, createTestApp, sampleAccount, type TestContext } from '../helpers.js';
+ 
+ describe('accounts routes', () => {
+   let ctx: TestContext;
+@@ -156,4 +156,24 @@ describe('accounts routes', () => {
+     const allowed = await ctx.app.inject({ method: 'GET', url: `/accounts/${account.id}`, headers: ctx.as('viewer') });
+     assert.equal(allowed.statusCode, 200);
+   });
++
++  it('counts every kind of dependent when refusing to delete an account', async () => {
++    const del = async (id: string): Promise<any> => (await ctx.app.inject({ method: 'DELETE', url: `/accounts/${id}`, headers: ctx.headers })).json();
++    const a = await createAccount(ctx);
++    const b = await createAccount(ctx);
++    await createTransfer(ctx, { fromAccountId: a.id, toAccountId: b.id });
++    assert.deepEqual((await del(a.id)).error.details, { entries: 1, transfers: 1 });
++    assert.deepEqual((await del(b.id)).error.details, { entries: 1, transfers: 1 });
++    const c = await createAccount(ctx);
++    await createStatement(ctx, { accountId: c.id });
++    await createReconciliation(ctx, { accountId: c.id });
++    await createRecurringRule(ctx, { accountId: c.id });
++    assert.deepEqual((await del(c.id)).error.details, { statements: 1, recurringRules: 1, reconciliations: 1 });
++    const d = await createAccount(ctx);
++    const invoice = await createInvoice(ctx);
++    await createPayment(ctx, { invoiceId: invoice.id, accountId: d.id });
++    assert.deepEqual((await del(d.id)).error.details, { payments: 1 });
++    const free = await createAccount(ctx);
++    assert.equal((await ctx.app.inject({ method: 'DELETE', url: `/accounts/${free.id}`, headers: ctx.headers })).statusCode, 204);
++  });
+ });
+diff --git a/test/modules/attachments.test.ts b/test/modules/attachments.test.ts
+index ab59b39..0178c23 100644
+--- a/test/modules/attachments.test.ts
++++ b/test/modules/attachments.test.ts
+@@ -1,6 +1,6 @@
+ import assert from 'node:assert/strict';
+ import { afterEach, beforeEach, describe, it } from 'node:test';
+-import { createAttachment, createCounterparty, createTestApp, sampleAttachment, type TestContext } from '../helpers.js';
++import { attachmentInput, createAccount, createAttachment, createCounterparty, createEntry, createInvoice, createTestApp, sampleAttachment, type TestContext } from '../helpers.js';
+ 
+ describe('attachments routes', () => {
+   let ctx: TestContext;
+@@ -99,10 +99,10 @@ describe('attachments routes', () => {
+ 
+   it('creates a batch in one transaction and writes nothing when one row is invalid', async () => {
+ 
+-    const ok = await ctx.app.inject({ method: 'POST', url: '/attachments/batch', headers: ctx.headers, payload: [sampleAttachment(), sampleAttachment({ fileName: "FileName 2" })] });
++    const ok = await ctx.app.inject({ method: 'POST', url: '/attachments/batch', headers: ctx.headers, payload: [await attachmentInput(ctx), await attachmentInput(ctx, { fileName: "FileName 2" })] });
+     assert.equal(ok.statusCode, 201);
+     assert.equal(ok.json().data.length, 2);
+-    const bad = await ctx.app.inject({ method: 'POST', url: '/attachments/batch', headers: ctx.headers, payload: [sampleAttachment(), { bogus: true }] });
++    const bad = await ctx.app.inject({ method: 'POST', url: '/attachments/batch', headers: ctx.headers, payload: [await attachmentInput(ctx), { bogus: true }] });
+     assert.equal(bad.statusCode, 400);
+     const empty = await ctx.app.inject({ method: 'POST', url: '/attachments/batch', headers: ctx.headers, payload: [] });
+     assert.equal(empty.statusCode, 400);
+@@ -120,7 +120,7 @@ describe('attachments routes', () => {
+     await createAttachment(ctx, { entityType: 'counterparty', entityId: counterparty.id, fileName: 'a.pdf' });
+     ctx.clock.advance(1000);
+     await createAttachment(ctx, { entityType: 'counterparty', entityId: counterparty.id, fileName: 'b.pdf' });
+-    await createAttachment(ctx, { entityType: 'invoice', entityId: counterparty.id, fileName: 'c.pdf' });
++    await createAttachment(ctx, { entityType: 'invoice', entityId: (await createInvoice(ctx)).id, fileName: 'c.pdf' });
+     const response = await ctx.app.inject({ method: 'GET', url: `/attachments/by-entity/counterparty/${counterparty.id}`, headers: ctx.headers });
+     assert.equal(response.json().pagination.total, 2);
+     assert.deepEqual(response.json().data.map((row: { fileName: string }) => row.fileName), ['b.pdf', 'a.pdf']);
+@@ -133,4 +133,32 @@ describe('attachments routes', () => {
+     const size = await ctx.app.inject({ method: 'POST', url: '/attachments', headers: ctx.headers, payload: sampleAttachment({ sizeBytes: 10485761 }) });
+     assert.equal(size.statusCode, 400);
+   });
++
++  it('rejects a target that does not exist, checked against the table of its own type', async () => {
++    const entry = await createEntry(ctx);
++    const account = await createAccount(ctx);
++    const missing = '00000000-0000-4000-8000-0000000000aa';
++    for (const entityType of ['entry', 'invoice', 'payment', 'counterparty']) {
++      const response = await ctx.app.inject({ method: 'POST', url: '/attachments', headers: ctx.headers, payload: sampleAttachment({ entityType, entityId: missing }) });
++      assert.equal(response.statusCode, 400, entityType);
++      assert.equal(response.json().error.code, 'validation_error');
++      assert.equal(response.json().error.details[0].path, 'entityId');
++    }
++    // an id that exists, but in another type's table, is still dangling
++    const wrongTable = await ctx.app.inject({ method: 'POST', url: '/attachments', headers: ctx.headers, payload: sampleAttachment({ entityType: 'invoice', entityId: entry.id }) });
++    assert.equal(wrongTable.statusCode, 400);
++    const notAttachable = await ctx.app.inject({ method: 'POST', url: '/attachments', headers: ctx.headers, payload: sampleAttachment({ entityType: 'entry', entityId: account.id }) });
++    assert.equal(notAttachable.statusCode, 400);
++    const total = await ctx.app.inject({ method: 'GET', url: '/attachments', headers: ctx.headers });
++    assert.equal(total.json().pagination.total, 0);
++  });
++
++  it('writes nothing from a batch with one dangling target', async () => {
++    const good = await attachmentInput(ctx);
++    const bad = sampleAttachment({ entityType: 'counterparty', entityId: '00000000-0000-4000-8000-0000000000aa' });
++    const response = await ctx.app.inject({ method: 'POST', url: '/attachments/batch', headers: ctx.headers, payload: [good, bad] });
++    assert.equal(response.statusCode, 400);
++    const total = await ctx.app.inject({ method: 'GET', url: '/attachments', headers: ctx.headers });
++    assert.equal(total.json().pagination.total, 0);
++  });
+ });
+diff --git a/test/modules/invoices.test.ts b/test/modules/invoices.test.ts
+index 7f6e657..d6363cb 100644
+--- a/test/modules/invoices.test.ts
++++ b/test/modules/invoices.test.ts
+@@ -1,6 +1,6 @@
+ import assert from 'node:assert/strict';
+ import { afterEach, beforeEach, describe, it } from 'node:test';
+-import { createCounterparty, createInvoice, createTestApp, sampleInvoice, type TestContext } from '../helpers.js';
++import { createAccount, createPayment, createCounterparty, createInvoice, createTestApp, sampleInvoice, type TestContext } from '../helpers.js';
+ 
+ describe('invoices routes', () => {
+   let ctx: TestContext;
+@@ -129,6 +129,17 @@ describe('invoices routes', () => {
+   it('reports the balance with no payments', async () => {
+     const invoice = await createInvoice(ctx, { totalCents: 12000 });
+     const response = await ctx.app.inject({ method: 'GET', url: `/invoices/${invoice.id}/balance`, headers: ctx.headers });
+-    assert.deepEqual(response.json(), { invoiceId: invoice.id, currency: 'USD', status: 'draft', totalCents: 12000, paidCents: 0, outstandingCents: 12000 });
++    assert.deepEqual(response.json(), { invoiceId: invoice.id, currency: 'USD', status: 'draft', totalCents: 12000, paidCents: 0, pendingCents: 0, outstandingCents: 12000 });
++  });
++
++  it('counts pending payments in the balance', async () => {
++    const invoice = await createInvoice(ctx, { totalCents: 5000 });
++    await ctx.app.inject({ method: 'POST', url: `/invoices/${invoice.id}/issue`, headers: ctx.headers });
++    const account = await createAccount(ctx);
++    const settled = await createPayment(ctx, { invoiceId: invoice.id, accountId: account.id, amountCents: 1000 });
++    await createPayment(ctx, { invoiceId: invoice.id, accountId: account.id, amountCents: 1500 });
++    await ctx.app.inject({ method: 'POST', url: `/payments/${settled.id}/settle`, headers: ctx.headers });
++    const response = await ctx.app.inject({ method: 'GET', url: `/invoices/${invoice.id}/balance`, headers: ctx.headers });
++    assert.deepEqual(response.json(), { invoiceId: invoice.id, currency: 'USD', status: 'issued', totalCents: 5000, paidCents: 1000, pendingCents: 1500, outstandingCents: 2500 });
+   });
+ });
+diff --git a/test/modules/notes.test.ts b/test/modules/notes.test.ts
+index 8ac9375..2ac1250 100644
+--- a/test/modules/notes.test.ts
++++ b/test/modules/notes.test.ts
+@@ -1,6 +1,6 @@
+ import assert from 'node:assert/strict';
+ import { afterEach, beforeEach, describe, it } from 'node:test';
+-import { createAccount, createNote, createTestApp, sampleNote, type TestContext } from '../helpers.js';
++import { createAccount, createCounterparty, createEntry, createInvoice, createNote, noteInput, createTestApp, sampleNote, type TestContext } from '../helpers.js';
+ 
+ describe('notes routes', () => {
+   let ctx: TestContext;
+@@ -99,10 +99,10 @@ describe('notes routes', () => {
+ 
+   it('creates a batch in one transaction and writes nothing when one row is invalid', async () => {
+ 
+-    const ok = await ctx.app.inject({ method: 'POST', url: '/notes/batch', headers: ctx.headers, payload: [sampleNote(), sampleNote({ body: "Body 2" })] });
++    const ok = await ctx.app.inject({ method: 'POST', url: '/notes/batch', headers: ctx.headers, payload: [await noteInput(ctx), await noteInput(ctx, { body: "Body 2" })] });
+     assert.equal(ok.statusCode, 201);
+     assert.equal(ok.json().data.length, 2);
+-    const bad = await ctx.app.inject({ method: 'POST', url: '/notes/batch', headers: ctx.headers, payload: [sampleNote(), { bogus: true }] });
++    const bad = await ctx.app.inject({ method: 'POST', url: '/notes/batch', headers: ctx.headers, payload: [await noteInput(ctx), { bogus: true }] });
+     assert.equal(bad.statusCode, 400);
+     const empty = await ctx.app.inject({ method: 'POST', url: '/notes/batch', headers: ctx.headers, payload: [] });
+     assert.equal(empty.statusCode, 400);
+@@ -123,4 +123,32 @@ describe('notes routes', () => {
+     const response = await ctx.app.inject({ method: 'GET', url: `/notes?entityType=account&entityId=${account.id}`, headers: ctx.headers });
+     assert.deepEqual(response.json().data.map((row: { body: string }) => row.body), ['second', 'first']);
+   });
++
++  it('rejects a target that does not exist, checked against the table of its own type', async () => {
++    const entry = await createEntry(ctx);
++    const missing = '00000000-0000-4000-8000-0000000000aa';
++    for (const entityType of ['account', 'entry', 'invoice', 'counterparty']) {
++      const response = await ctx.app.inject({ method: 'POST', url: '/notes', headers: ctx.headers, payload: sampleNote({ entityType, entityId: missing }) });
++      assert.equal(response.statusCode, 400, entityType);
++      assert.equal(response.json().error.code, 'validation_error');
++      assert.equal(response.json().error.details[0].path, 'entityId');
++    }
++    const wrongTable = await ctx.app.inject({ method: 'POST', url: '/notes', headers: ctx.headers, payload: sampleNote({ entityType: 'account', entityId: entry.id }) });
++    assert.equal(wrongTable.statusCode, 400);
++    for (const [entityType, target] of [['entry', entry], ['invoice', await createInvoice(ctx)], ['counterparty', await createCounterparty(ctx)]] as const) {
++      const ok = await ctx.app.inject({ method: 'POST', url: '/notes', headers: ctx.headers, payload: sampleNote({ entityType, entityId: target.id }) });
++      assert.equal(ok.statusCode, 201, entityType);
++    }
++    const total = await ctx.app.inject({ method: 'GET', url: '/notes', headers: ctx.headers });
++    assert.equal(total.json().pagination.total, 3);
++  });
++
++  it('writes nothing from a batch with one dangling target', async () => {
++    const good = await noteInput(ctx);
++    const bad = sampleNote({ entityType: 'invoice', entityId: '00000000-0000-4000-8000-0000000000aa' });
++    const response = await ctx.app.inject({ method: 'POST', url: '/notes/batch', headers: ctx.headers, payload: [good, bad] });
++    assert.equal(response.statusCode, 400);
++    const total = await ctx.app.inject({ method: 'GET', url: '/notes', headers: ctx.headers });
++    assert.equal(total.json().pagination.total, 0);
++  });
+ });
+diff --git a/test/modules/payments.test.ts b/test/modules/payments.test.ts
+index 93e26bf..8350dbe 100644
+--- a/test/modules/payments.test.ts
++++ b/test/modules/payments.test.ts
+@@ -57,7 +57,7 @@ describe('payments routes', () => {
+   });
+ 
+   it('lists payments with pagination', async () => {
+-    const invoice = await createInvoice(ctx);
++    const invoice = await createInvoice(ctx, { totalCents: 10000 });
+     const account = await createAccount(ctx);
+     await ctx.app.inject({ method: 'POST', url: `/invoices/${invoice.id}/issue`, headers: ctx.headers });
+     await createPayment(ctx, { invoiceId: invoice.id, accountId: account.id });
+@@ -70,7 +70,7 @@ describe('payments routes', () => {
+   });
+ 
+   it('filters payments by method', async () => {
+-    const invoice = await createInvoice(ctx);
++    const invoice = await createInvoice(ctx, { totalCents: 10000 });
+     const account = await createAccount(ctx);
+     await ctx.app.inject({ method: 'POST', url: `/invoices/${invoice.id}/issue`, headers: ctx.headers });
+     await createPayment(ctx, { invoiceId: invoice.id, accountId: account.id, method: "transfer" });
+@@ -115,7 +115,7 @@ describe('payments routes', () => {
+   });
+ 
+   it('creates a batch in one transaction and writes nothing when one row is invalid', async () => {
+-    const invoice = await createInvoice(ctx);
++    const invoice = await createInvoice(ctx, { totalCents: 10000 });
+     const account = await createAccount(ctx);
+     await ctx.app.inject({ method: 'POST', url: `/invoices/${invoice.id}/issue`, headers: ctx.headers });
+     const ok = await ctx.app.inject({ method: 'POST', url: '/payments/batch', headers: ctx.headers, payload: [samplePayment({ invoiceId: invoice.id, accountId: account.id }), samplePayment({ invoiceId: invoice.id, accountId: account.id, paidOn: '2024-06-11' })] });
+@@ -194,4 +194,38 @@ describe('payments routes', () => {
+     assert.equal(other.statusCode, 422);
+     assert.equal(other.json().error.code, 'idempotency_mismatch');
+   });
++
++  it('caps the sum of pending and settled payments at the invoice total, also in batch and idempotent paths', async () => {
++    const invoice = await createInvoice(ctx, { totalCents: 5000 });
++    await ctx.app.inject({ method: 'POST', url: `/invoices/${invoice.id}/issue`, headers: ctx.headers });
++    const account = await createAccount(ctx);
++    const first = await createPayment(ctx, { invoiceId: invoice.id, accountId: account.id, amountCents: 3000 });
++    const over = await ctx.app.inject({ method: 'POST', url: '/payments', headers: ctx.headers, payload: samplePayment({ invoiceId: invoice.id, accountId: account.id, amountCents: 2001 }) });
++    assert.equal(over.statusCode, 422);
++    assert.equal(over.json().error.code, 'amount_exceeds_balance');
++    assert.equal(over.json().error.details.remainingCents, 2000);
++    const batch = await ctx.app.inject({ method: 'POST', url: '/payments/batch', headers: ctx.headers, payload: [samplePayment({ invoiceId: invoice.id, accountId: account.id, amountCents: 1500 }), samplePayment({ invoiceId: invoice.id, accountId: account.id, amountCents: 1000 })] });
++    assert.equal(batch.statusCode, 422);
++    assert.equal((await ctx.app.inject({ method: 'GET', url: '/payments', headers: ctx.headers })).json().pagination.total, 1);
++    const idem = await ctx.app.inject({ method: 'POST', url: '/payments', headers: { ...ctx.headers, 'idempotency-key': 'cap-1' }, payload: samplePayment({ invoiceId: invoice.id, accountId: account.id, amountCents: 2001 }) });
++    assert.equal(idem.statusCode, 422);
++    // a failed payment frees its amount
++    await ctx.app.inject({ method: 'POST', url: `/payments/${first.id}/fail`, headers: ctx.headers });
++    const again = await ctx.app.inject({ method: 'POST', url: '/payments', headers: ctx.headers, payload: samplePayment({ invoiceId: invoice.id, accountId: account.id, amountCents: 5000 }) });
++    assert.equal(again.statusCode, 201);
++  });
++
++  it('refuses to delete a settled payment but deletes a pending one', async () => {
++    const invoice = await createInvoice(ctx, { totalCents: 5000 });
++    await ctx.app.inject({ method: 'POST', url: `/invoices/${invoice.id}/issue`, headers: ctx.headers });
++    const account = await createAccount(ctx);
++    const settled = await createPayment(ctx, { invoiceId: invoice.id, accountId: account.id, amountCents: 1000 });
++    const pending = await createPayment(ctx, { invoiceId: invoice.id, accountId: account.id, amountCents: 1000 });
++    await ctx.app.inject({ method: 'POST', url: `/payments/${settled.id}/settle`, headers: ctx.headers });
++    const refused = await ctx.app.inject({ method: 'DELETE', url: `/payments/${settled.id}`, headers: ctx.headers });
++    assert.equal(refused.statusCode, 409);
++    assert.equal(refused.json().error.code, 'invalid_transition');
++    assert.equal(refused.json().error.details.from, 'settled');
++    assert.equal((await ctx.app.inject({ method: 'DELETE', url: `/payments/${pending.id}`, headers: ctx.headers })).statusCode, 204);
++  });
+ });
+diff --git a/test/modules/reconciliations.test.ts b/test/modules/reconciliations.test.ts
+index bee0d6a..022c30b 100644
+--- a/test/modules/reconciliations.test.ts
++++ b/test/modules/reconciliations.test.ts
+@@ -1,6 +1,6 @@
+ import assert from 'node:assert/strict';
+ import { afterEach, beforeEach, describe, it } from 'node:test';
+-import { createAccount, createEntry, createReconciliation, createTestApp, sampleReconciliation, type TestContext } from '../helpers.js';
++import { createAccount, createEntry, createMatchedReconciliation, createReconciliation, createTestApp, sampleReconciliation, type TestContext } from '../helpers.js';
+ 
+ describe('reconciliations routes', () => {
+   let ctx: TestContext;
+@@ -78,7 +78,7 @@ describe('reconciliations routes', () => {
+ 
+   it('completes a reconciliation and refuses the transition twice', async () => {
+     const account = await createAccount(ctx);
+-    const created = await createReconciliation(ctx, { accountId: account.id });
++    const created = await createMatchedReconciliation(ctx, { accountId: account.id });
+     const first = await ctx.app.inject({ method: 'POST', url: `/reconciliations/${created.id}/complete`, headers: ctx.headers });
+     assert.equal(first.statusCode, 200);
+     assert.equal(first.json().status, 'completed');
+@@ -124,4 +124,46 @@ describe('reconciliations routes', () => {
+     assert.equal(response.statusCode, 400);
+     assert.equal(response.json().error.details[0].path, 'statementId');
+   });
++
++  it('derives actual, difference and status live until completed, then freezes them', async () => {
++    const account = await createAccount(ctx);
++    const created = await createReconciliation(ctx, { accountId: account.id, expectedCents: 1000, asOf: '2024-06-30' });
++    assert.deepEqual([created.status, created.actualCents], ['open', 0]);
++    const entry = await createEntry(ctx, { accountId: account.id, amountCents: 1000, occurredAt: '2024-06-10' });
++    const read = async (): Promise<any> => (await ctx.app.inject({ method: 'GET', url: `/reconciliations/${created.id}`, headers: ctx.headers })).json();
++    assert.deepEqual([(await read()).status, (await read()).actualCents, (await read()).differenceCents], ['matched', 1000, 0]);
++    const listed = await ctx.app.inject({ method: 'GET', url: '/reconciliations?status=matched', headers: ctx.headers });
++    assert.equal(listed.json().pagination.total, 1);
++    assert.equal((await ctx.app.inject({ method: 'GET', url: '/reconciliations?status=open', headers: ctx.headers })).json().pagination.total, 0);
++    // moving the entry date out of range reopens it
++    await ctx.app.inject({ method: 'PATCH', url: `/entries/${entry.id}`, headers: ctx.headers, payload: { occurredAt: '2024-07-10' } });
++    assert.deepEqual([(await read()).status, (await read()).differenceCents], ['open', 1000]);
++    await ctx.app.inject({ method: 'PATCH', url: `/entries/${entry.id}`, headers: ctx.headers, payload: { occurredAt: '2024-06-10' } });
++    assert.equal((await read()).status, 'matched');
++    const done = await ctx.app.inject({ method: 'POST', url: `/reconciliations/${created.id}/complete`, headers: ctx.headers });
++    assert.equal(done.statusCode, 200);
++    assert.deepEqual([done.json().status, done.json().actualCents, done.json().differenceCents], ['completed', 1000, 0]);
++    await ctx.app.inject({ method: 'DELETE', url: `/entries/${entry.id}`, headers: ctx.headers });
++    assert.deepEqual([(await read()).status, (await read()).actualCents], ['completed', 1000]);
++  });
++
++  it('refuses to complete an open reconciliation', async () => {
++    const created = await createReconciliation(ctx, { expectedCents: 1000 });
++    const response = await ctx.app.inject({ method: 'POST', url: `/reconciliations/${created.id}/complete`, headers: ctx.headers });
++    assert.equal(response.statusCode, 409);
++    assert.equal(response.json().error.code, 'invalid_transition');
++    assert.equal(response.json().error.details.from, 'open');
++  });
++
++  it('refuses to update, refresh or delete a completed reconciliation', async () => {
++    const created = await createMatchedReconciliation(ctx);
++    await ctx.app.inject({ method: 'POST', url: `/reconciliations/${created.id}/complete`, headers: ctx.headers });
++    const patch = await ctx.app.inject({ method: 'PATCH', url: `/reconciliations/${created.id}`, headers: ctx.headers, payload: { note: 'x' } });
++    const refresh = await ctx.app.inject({ method: 'POST', url: `/reconciliations/${created.id}/refresh`, headers: ctx.headers });
++    const del = await ctx.app.inject({ method: 'DELETE', url: `/reconciliations/${created.id}`, headers: ctx.headers });
++    for (const response of [patch, refresh, del]) {
++      assert.equal(response.statusCode, 409);
++      assert.equal(response.json().error.code, 'invalid_transition');
++    }
++  });
+ });
+diff --git a/test/modules/transfers.test.ts b/test/modules/transfers.test.ts
+index 4247537..d75b2de 100644
+--- a/test/modules/transfers.test.ts
++++ b/test/modules/transfers.test.ts
+@@ -129,4 +129,20 @@ describe('transfers routes', () => {
+     assert.equal(short.statusCode, 422);
+     assert.equal(short.json().error.code, 'insufficient_funds');
+   });
++
++  it('deletes the debit and credit entries with the transfer and restores the balances', async () => {
++    const fromAccount = await createAccount(ctx);
++    const toAccount = await createAccount(ctx);
++    const created = await createTransfer(ctx, { fromAccountId: fromAccount.id, toAccountId: toAccount.id });
++    assert.ok(created.debitEntryId && created.creditEntryId);
++    const balance = async (id: string): Promise<any> => (await ctx.app.inject({ method: 'GET', url: `/accounts/${id}/balance`, headers: ctx.headers })).json();
++    assert.equal((await balance(fromAccount.id)).entryCount, 1);
++    assert.equal((await ctx.app.inject({ method: 'DELETE', url: `/transfers/${created.id}`, headers: ctx.headers })).statusCode, 204);
++    for (const id of [fromAccount.id, toAccount.id]) {
++      assert.deepEqual(await balance(id), { ...(await balance(id)), balanceCents: 0, entryCount: 0 });
++    }
++    for (const entryId of [created.debitEntryId, created.creditEntryId]) {
++      assert.equal((await ctx.app.inject({ method: 'GET', url: `/entries/${entryId}`, headers: ctx.headers })).statusCode, 404);
++    }
++  });
+ });

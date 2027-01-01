@@ -1,0 +1,409 @@
+diff --git a/client/CrudClient.ts b/client/CrudClient.ts
+index fb41dd4..5bb24eb 100644
+--- a/client/CrudClient.ts
++++ b/client/CrudClient.ts
+@@ -361,6 +361,7 @@ export class CrudClient<T> {
+ 
+     if (
+       res?.limit > 0 &&
++      options.cursor == null &&
+       (!options.limit || res.limit < options.limit) &&
+       res.total > res.limit
+     ) {
+diff --git a/core/crud/crud.authorization.service.ts b/core/crud/crud.authorization.service.ts
+index 25b2187..90ba109 100644
+--- a/core/crud/crud.authorization.service.ts
++++ b/core/crud/crud.authorization.service.ts
+@@ -32,6 +32,7 @@ import { CrudOptions } from './model/CrudOptions';
+ const SKIPPABLE_OPTIONS = [
+   'limit',
+   'offset',
++  'cursor',
+   'orderBy',
+   'fields',
+   'mockRole',
+diff --git a/core/crud/crud.service.ts b/core/crud/crud.service.ts
+index 17aead4..7e0538d 100644
+--- a/core/crud/crud.service.ts
++++ b/core/crud/crud.service.ts
+@@ -44,6 +44,13 @@ import {
+ import { CrudOptions } from '.';
+ import { CrudErrors } from '@eicrud/shared/CrudErrors';
+ import { truncate } from 'fs';
++import {
++  buildKeysetFilter,
++  decodeCursor,
++  encodeCursor,
++  getSortColumns,
++  toOrderBy,
++} from './cursor';
+ 
+ const NAMES_REGEX = /([^\s,]+)/g;
+ const COMMENTS_REGEX = /((\/\/.*$)|(\/\*[\s\S]*?\*\/))/gm;
+@@ -570,8 +577,11 @@ export class CrudService<T extends CrudEntity> {
+ 
+       const em = opParams.em || this.entityManager.fork();
+       const opts = this.getReadOptions(ctx, opParams);
++      this.checkCursorOptions(opts);
+       let result: FindResponseDto<T>;
+-      if (opts.limit) {
++      if (opts.limit && opts.orderBy) {
++        result = await this.findPage(em, entity, opts);
++      } else if (opts.limit) {
+         const res = await em.findAndCount(this.entity, entity, opts as any);
+         result = { data: res[0], total: res[1], limit: opts.limit };
+       } else {
+@@ -593,6 +603,49 @@ export class CrudService<T extends CrudEntity> {
+     }
+   }
+ 
++  checkCursorOptions(opts: CrudOptions) {
++    if (opts.cursor == null) {
++      return;
++    }
++    if (!opts.orderBy) {
++      throw new BadRequestException('cursor requires orderBy');
++    }
++    if (opts.offset != null) {
++      throw new BadRequestException('cursor and offset are mutually exclusive');
++    }
++  }
++
++  async findPage(
++    em: EntityManager,
++    entity: Partial<T>,
++    opts: CrudOptions,
++  ): Promise<FindResponseDto<T>> {
++    const idField = this.crudConfig.id_field;
++    const columns = getSortColumns(opts.orderBy, idField);
++    const { cursor, ...rest } = opts;
++    let where: any = entity;
++    if (cursor != null) {
++      const values = decodeCursor(cursor, columns, idField);
++      values[idField] = this.dbAdapter.checkId(values[idField]);
++      where = { $and: [entity, buildKeysetFilter(columns, values)] };
++    }
++    const findOpts = {
++      ...rest,
++      orderBy: toOrderBy(columns),
++      limit: opts.limit + 1,
++    };
++    const [rows, total] = await Promise.all([
++      em.find(this.entity, where, findOpts as any),
++      em.count(this.entity, entity),
++    ]);
++    const data = rows.slice(0, opts.limit) as T[];
++    const result: FindResponseDto<T> = { data, total, limit: opts.limit };
++    if (rows.length > opts.limit) {
++      result.nextCursor = encodeCursor(data[data.length - 1], columns, idField);
++    }
++    return result;
++  }
++
+   async $findIds(
+     entity: Partial<T>,
+     ctx: CrudContext<T>,
+diff --git a/core/crud/cursor.ts b/core/crud/cursor.ts
+new file mode 100644
+index 0000000..c7c7e20
+--- /dev/null
++++ b/core/crud/cursor.ts
+@@ -0,0 +1,112 @@
++import { BadRequestException } from '@nestjs/common';
++
++export interface SortColumn {
++  field: string;
++  dir: 'asc' | 'desc';
++}
++
++const SORT_KEY = '__sort';
++
++function badCursor(reason: string): never {
++  throw new BadRequestException(`Invalid cursor: ${reason}`);
++}
++
++function parseDir(value: any): 'asc' | 'desc' {
++  if (typeof value === 'number') {
++    return value < 0 ? 'desc' : 'asc';
++  }
++  return String(value).toLowerCase().startsWith('desc') ? 'desc' : 'asc';
++}
++
++export function getSortColumns(orderBy: any, idField: string): SortColumn[] {
++  const items = Array.isArray(orderBy) ? orderBy : [orderBy];
++  const columns: SortColumn[] = [];
++  for (const item of items) {
++    if (!item || typeof item !== 'object') {
++      throw new BadRequestException('Invalid orderBy');
++    }
++    for (const field of Object.keys(item)) {
++      if (!columns.some((c) => c.field === field)) {
++        columns.push({ field, dir: parseDir(item[field]) });
++      }
++    }
++  }
++  if (!columns.some((c) => c.field === idField)) {
++    columns.push({ field: idField, dir: 'asc' });
++  }
++  return columns;
++}
++
++export function toOrderBy(columns: SortColumn[]) {
++  return columns.map((c) => ({ [c.field]: c.dir }));
++}
++
++export function sortKey(columns: SortColumn[]): string {
++  return columns.map((c) => `${c.field}:${c.dir}`).join(',');
++}
++
++function plainValue(value: any, idField: string) {
++  if (!value || typeof value !== 'object' || value instanceof Date) {
++    return value;
++  }
++  if (typeof value.toHexString === 'function') {
++    return value.toHexString();
++  }
++  return idField in value ? plainValue(value[idField], idField) : String(value);
++}
++
++export function encodeCursor(
++  item: any,
++  columns: SortColumn[],
++  idField: string,
++): string {
++  const payload: Record<string, any> = {};
++  for (const c of columns) {
++    payload[c.field] = plainValue(item[c.field], idField);
++  }
++  payload[SORT_KEY] = sortKey(columns);
++  return Buffer.from(JSON.stringify(payload)).toString('base64');
++}
++
++export function decodeCursor(
++  cursor: string,
++  columns: SortColumn[],
++  idField: string,
++): Record<string, any> {
++  let payload: any;
++  try {
++    payload = JSON.parse(Buffer.from(cursor, 'base64').toString('utf8'));
++  } catch (e) {
++    badCursor('not a Base64 encoded JSON');
++  }
++  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
++    badCursor('not a JSON object');
++  }
++  if (payload[SORT_KEY] !== sortKey(columns)) {
++    badCursor('sort does not match orderBy');
++  }
++  if (payload[idField] == null) {
++    badCursor('missing entity id');
++  }
++  for (const c of columns) {
++    const v = payload[c.field];
++    if (v === undefined || (v !== null && typeof v === 'object')) {
++      badCursor(`invalid value for ${c.field}`);
++    }
++  }
++  return payload;
++}
++
++export function buildKeysetFilter(
++  columns: SortColumn[],
++  values: Record<string, any>,
++) {
++  return {
++    $or: columns.map((c, i) => {
++      const cond: Record<string, any> = {};
++      columns.slice(0, i).forEach((p) => (cond[p.field] = values[p.field]));
++      cond[c.field] = { [c.dir === 'asc' ? '$gt' : '$lt']: values[c.field] };
++      return cond;
++    }),
++  };
++}
+diff --git a/core/crud/model/CrudOptions.ts b/core/crud/model/CrudOptions.ts
+index cb1e5d4..f01aefd 100644
+--- a/core/crud/model/CrudOptions.ts
++++ b/core/crud/model/CrudOptions.ts
+@@ -53,6 +53,10 @@ export class CrudOptions<T = any> implements ICrudOptions {
+   @IsInt()
+   offset?: number;
+ 
++  @IsOptional()
++  @IsString()
++  cursor?: string;
++
+   @IsOptional()
+   @IsObject({ each: true })
+   orderBy?: OrderByType<T>;
+diff --git a/shared/interfaces.ts b/shared/interfaces.ts
+index c6d74b7..027c88e 100644
+--- a/shared/interfaces.ts
++++ b/shared/interfaces.ts
+@@ -28,6 +28,7 @@ export interface ICrudOptions<T = any> {
+   fields?: string[];
+   limit?: number;
+   offset?: number;
++  cursor?: string;
+   cached?: boolean;
+   allowIdOverride?: boolean;
+ 
+@@ -55,6 +56,7 @@ export interface FindResponseDto<T = any> {
+   data: T[];
+   total?: number;
+   limit?: number;
++  nextCursor?: string;
+ }
+ 
+ export interface PatchResponseDto<T = any> {
+diff --git a/test/core/core.cursor.spec.ts b/test/core/core.cursor.spec.ts
+new file mode 100644
+index 0000000..eacb2ed
+--- /dev/null
++++ b/test/core/core.cursor.spec.ts
+@@ -0,0 +1,72 @@
++import { BadRequestException } from '@nestjs/common';
++import {
++  buildKeysetFilter,
++  decodeCursor,
++  encodeCursor,
++  getSortColumns,
++  sortKey,
++  toOrderBy,
++} from '../../core/crud/cursor';
++
++describe('cursor helpers', () => {
++  const columns = getSortColumns([{ price: 'ASC' }, { size: -1 }], 'id');
++
++  it('should normalise orderBy and append the id as tie breaker', () => {
++    expect(sortKey(columns)).toBe('price:asc,size:desc,id:asc');
++    expect(toOrderBy(columns)).toEqual([
++      { price: 'asc' },
++      { size: 'desc' },
++      { id: 'asc' },
++    ]);
++  });
++
++  it('should keep an explicit id direction', () => {
++    expect(sortKey(getSortColumns({ id: 'desc nulls last' }, 'id'))).toBe(
++      'id:desc',
++    );
++  });
++
++  it('should round trip a cursor', () => {
++    const item = { id: 'a1', price: 3, size: 2, name: 'x' };
++    const cursor = encodeCursor(item, columns, 'id');
++    const payload = JSON.parse(Buffer.from(cursor, 'base64').toString());
++    expect(payload).toEqual({
++      price: 3,
++      size: 2,
++      id: 'a1',
++      __sort: 'price:asc,size:desc,id:asc',
++    });
++    expect(decodeCursor(cursor, columns, 'id')).toEqual(payload);
++  });
++
++  it('should build a keyset filter honouring directions', () => {
++    expect(buildKeysetFilter(columns, { price: 3, size: 2, id: 'a1' })).toEqual(
++      {
++        $or: [
++          { price: { $gt: 3 } },
++          { price: 3, size: { $lt: 2 } },
++          { price: 3, size: 2, id: { $gt: 'a1' } },
++        ],
++      },
++    );
++  });
++
++  const encode = (o: any) => Buffer.from(JSON.stringify(o)).toString('base64');
++  const valid = { price: 3, size: 2, id: 'a1', __sort: sortKey(columns) };
++
++  it.each([
++    ['not base64 json', '%%%not-json'],
++    ['json array', encode([1])],
++    ['sort columns mismatch', encode({ ...valid, __sort: 'price:asc,id:asc' })],
++    [
++      'sort direction mismatch',
++      encode({ ...valid, __sort: 'price:desc,size:desc,id:asc' }),
++    ],
++    ['missing id', encode({ price: 3, size: 2, __sort: valid.__sort })],
++    ['operator injection', encode({ ...valid, price: { $ne: 1 } })],
++  ])('should reject %s', (_, cursor) => {
++    expect(() => decodeCursor(cursor, columns, 'id')).toThrow(
++      BadRequestException,
++    );
++  });
++});
+diff --git a/test/core/core.orm.spec.ts b/test/core/core.orm.spec.ts
+index 49220cb..ee0a936 100644
+--- a/test/core/core.orm.spec.ts
++++ b/test/core/core.orm.spec.ts
+@@ -1,3 +1,4 @@
++import { BadRequestException } from '@nestjs/common';
+ import { Test, TestingModule } from '@nestjs/testing';
+ 
+ import {
+@@ -706,4 +707,63 @@ describe('AppController', () => {
+       expect(res5[i].price).toBeGreaterThan(res5[i - 1].price);
+     }
+   });
++  it('Should paginate $find with cursor and return nextCursor', async () => {
++    const user = users['Michael Doe'];
++    const orderBy = [{ price: 'desc' }, { size: 'asc' }];
++    const limit = 2;
++    const find = (options: any) =>
++      melonService.$find({ owner: user.id }, null, { options } as any);
++
++    const all = await find({ orderBy: [...orderBy, { id: 'asc' }] });
++    const seen = [];
++    let cursor: string;
++    let pages = 0;
++    do {
++      const page = await find({ orderBy, limit, cursor });
++      expect(page.total).toBe(all.data.length);
++      seen.push(...page.data.map((m) => m.id));
++      cursor = page.nextCursor;
++      pages++;
++      if (cursor) {
++        expect(page.data.length).toBe(limit);
++      }
++    } while (cursor);
++    expect(seen).toEqual(all.data.map((m) => m.id));
++    expect(pages).toBe(Math.ceil(all.data.length / limit));
++
++    const exact = await find({ orderBy, limit: all.data.length });
++    expect(exact.data.length).toBe(all.data.length);
++    expect(exact.nextCursor).toBeUndefined();
++
++    const first = await find({ orderBy, limit });
++    expect(first.nextCursor).toBeDefined();
++  });
++
++  it('Should reject invalid cursor usage with 400', async () => {
++    const user = users['Michael Doe'];
++    const orderBy = { price: 'asc' };
++    const first = await melonService.$find({ owner: user.id }, null, {
++      options: { orderBy, limit: 1 },
++    } as any);
++    const cursor = first.nextCursor;
++    const bad: any[] = [
++      { cursor, limit: 1 },
++      { cursor, orderBy, offset: 1, limit: 1 },
++      { cursor: 'not-base64-json', orderBy, limit: 1 },
++      { cursor, orderBy: { price: 'desc' }, limit: 1 },
++      { cursor, orderBy: { size: 'asc' }, limit: 1 },
++      {
++        cursor: Buffer.from(
++          JSON.stringify({ price: 1, __sort: 'price:asc,id:asc' }),
++        ).toString('base64'),
++        orderBy,
++        limit: 1,
++      },
++    ];
++    for (const options of bad) {
++      await expect(
++        melonService.$find({ owner: user.id }, null, { options } as any),
++      ).rejects.toBeInstanceOf(BadRequestException);
++    }
++  });
+ });

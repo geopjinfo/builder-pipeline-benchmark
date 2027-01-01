@@ -1,0 +1,1156 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index a5c52c2..b4ced5c 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -1,3 +1,7 @@
++# Unreleased
++
++- Add `container.initialize()` and `.initializer()` for async, dependency-ordered initialization
++
+ # v12.0.5
+ 
+ - Fix parameter parsing for classes by improving `constructor` scanning heuristics 
+diff --git a/README.md b/README.md
+index c0ad116..06d00bb 100644
+--- a/README.md
++++ b/README.md
+@@ -1347,6 +1347,40 @@ const myClass = container.build(myClassResolver)
+ const myFunc = container.build(myFuncResolver)
+ ```
+ 
++### `container.initialize()`
++
++Runs the async initializers of `SINGLETON` and `SCOPED` registrations, in
++dependency order. Registrations are grouped into levels; a level only starts
++when the previous one is done, and the registrations within a level run in
++parallel, at most `concurrency` at a time.
++
++```js
++container.register({
++  database: asClass(DatabasePool)
++    .singleton()
++    .initializer(async (instance) => {
++      await instance.connect()
++      return instance // or return nothing to keep the instance
++    }),
++})
++
++const result = await container.initialize({ concurrency: 5 })
++console.log(result.totalDuration)
++console.log(result.metrics.database.duration, result.metrics.database.level)
++```
++
++- Dependencies are read from the constructor/function signature, so they must
++  be destructured (or named, in `CLASSIC` mode).
++- Resolving a registration before it is initialized throws
++  `AwilixNotInitializedError`.
++- Calling `initialize()` again after success returns the same result. A scope
++  initializes its own scoped registrations, never the parent's singletons.
++- If an initializer fails, the registrations initialized so far are disposed in
++  reverse order (disposer errors are ignored) and an `AwilixInitializationError`
++  is thrown, with the original error as `err.cause`. Initializing again throws.
++- Circular dependencies throw `AwilixResolutionError` without marking the
++  container as failed.
++
+ ### `container.dispose()`
+ 
+ Returns a `Promise` that resolves when all disposers of cached resolutions have
+diff --git a/src/__tests__/container.initialize.test.ts b/src/__tests__/container.initialize.test.ts
+new file mode 100644
+index 0000000..e6274cb
+--- /dev/null
++++ b/src/__tests__/container.initialize.test.ts
+@@ -0,0 +1,521 @@
++import {
++  AwilixInitializationError,
++  AwilixNotInitializedError,
++  AwilixResolutionError,
++  InjectionMode,
++  asClass,
++  asFunction,
++  asValue,
++  createContainer,
++} from '../awilix'
++
++const tick = (ms = 5) => new Promise((resolve) => setTimeout(resolve, ms))
++
++describe('container.initialize', () => {
++  it('initializes a registration and replaces the instance', async () => {
++    const container = createContainer()
++    container.register({
++      db: asFunction(() => ({ connected: false }))
++        .singleton()
++        .initializer(async (db) => ({ ...db, connected: true })),
++    })
++
++    await container.initialize()
++
++    expect(container.resolve('db')).toEqual({ connected: true })
++    expect(container.resolve('db')).toBe(container.resolve('db'))
++  })
++
++  it('keeps the instance when the initializer returns nothing', async () => {
++    class Pool {
++      connected = false
++    }
++    const container = createContainer().register({
++      pool: asClass(Pool)
++        .singleton()
++        .initializer(async (pool) => {
++          pool.connected = true
++        }),
++    })
++
++    await container.initialize()
++
++    const pool = container.resolve<Pool>('pool')
++    expect(pool).toBeInstanceOf(Pool)
++    expect(pool.connected).toBe(true)
++  })
++
++  it('throws AwilixNotInitializedError when resolving before initialize', async () => {
++    const container = createContainer().register({
++      db: asFunction(() => ({}))
++        .singleton()
++        .initializer(async () => undefined),
++      scopedThing: asFunction(() => ({}))
++        .scoped()
++        .initializer(async () => undefined),
++    })
++
++    expect(() => container.resolve('db')).toThrow(AwilixNotInitializedError)
++    expect(() => container.resolve('db')).toThrow(/not initialized/)
++    expect(() => container.createScope().resolve('scopedThing')).toThrow(
++      /not initialized/,
++    )
++  })
++
++  it('resolves services without initializers before initialize', () => {
++    const container = createContainer().register({
++      plain: asFunction(() => 42).singleton(),
++    })
++    expect(container.resolve('plain')).toBe(42)
++  })
++
++  it('initializes dependencies before their dependents, level by level', async () => {
++    const events: Array<string> = []
++    const make = (name: string, ms: number) =>
++      asFunction(() => ({ name }))
++        .singleton()
++        .initializer(async () => {
++          events.push(`start:${name}`)
++          await tick(ms)
++          events.push(`end:${name}`)
++        })
++
++    const container = createContainer().register({
++      config: make('config', 1),
++      slow: make('slow', 20),
++      db: asFunction(({ config }) => ({ config }))
++        .singleton()
++        .initializer(async () => {
++          events.push('start:db')
++          await tick(1)
++          events.push('end:db')
++        }),
++      plain: asFunction(({ db, slow }) => ({ db, slow })).singleton(),
++      app: asFunction(({ plain }) => ({ plain }))
++        .singleton()
++        .initializer(async () => {
++          events.push('start:app')
++        }),
++    })
++
++    const result = await container.initialize()
++
++    expect(result.metrics.config.level).toBe(0)
++    expect(result.metrics.slow.level).toBe(0)
++    expect(result.metrics.db.level).toBe(1)
++    expect(result.metrics.app.level).toBe(2)
++    expect(events.indexOf('start:db')).toBeGreaterThan(
++      events.indexOf('end:config'),
++    )
++    expect(events.indexOf('start:app')).toBeGreaterThan(
++      events.indexOf('end:slow'),
++    )
++    expect(events.indexOf('start:app')).toBeGreaterThan(
++      events.indexOf('end:db'),
++    )
++    expect(events.indexOf('start:slow')).toBeLessThan(
++      events.indexOf('end:config'),
++    )
++    expect(result.totalDuration).toBeGreaterThan(0)
++    expect(result.metrics.slow.duration).toBeGreaterThanOrEqual(0)
++  })
++
++  it('discovers dependencies in classic mode and through aliases', async () => {
++    const order: Array<string> = []
++    const container = createContainer({
++      injectionMode: InjectionMode.CLASSIC,
++    }).register({
++      a: asFunction(() => 'a')
++        .singleton()
++        .initializer(async () => {
++          await tick(10)
++          order.push('a')
++        }),
++      b: asFunction((a: string) => a)
++        .singleton()
++        .initializer(async () => {
++          order.push('b')
++        }),
++    })
++
++    await container.initialize()
++    expect(order).toEqual(['a', 'b'])
++  })
++
++  it('limits parallelism within a level using concurrency', async () => {
++    let running = 0
++    let peak = 0
++    const registrations: Record<string, any> = {}
++    for (let i = 0; i < 6; i++) {
++      registrations[`s${i}`] = asFunction(() => ({}))
++        .singleton()
++        .initializer(async () => {
++          peak = Math.max(peak, ++running)
++          await tick(5)
++          running--
++        })
++    }
++    const container = createContainer().register(registrations)
++
++    await container.initialize({ concurrency: 2 })
++
++    expect(peak).toBe(2)
++  })
++
++  it('runs a whole level in parallel by default', async () => {
++    let running = 0
++    let peak = 0
++    const registrations: Record<string, any> = {}
++    for (let i = 0; i < 4; i++) {
++      registrations[`s${i}`] = asFunction(() => ({}))
++        .singleton()
++        .initializer(async () => {
++          peak = Math.max(peak, ++running)
++          await tick(5)
++          running--
++        })
++    }
++    await createContainer().register(registrations).initialize()
++    expect(peak).toBe(4)
++  })
++
++  it('rejects an invalid concurrency', async () => {
++    await expect(
++      createContainer().initialize({ concurrency: 0 }),
++    ).rejects.toThrow(/concurrency/)
++  })
++
++  it('is idempotent and shares an in-flight initialization', async () => {
++    const init = jest.fn(async () => undefined)
++    const container = createContainer().register({
++      db: asFunction(() => ({}))
++        .singleton()
++        .initializer(init),
++    })
++
++    const [first, second] = await Promise.all([
++      container.initialize(),
++      container.initialize(),
++    ])
++    const third = await container.initialize()
++
++    expect(init).toHaveBeenCalledTimes(1)
++    expect(second).toBe(first)
++    expect(third).toBe(first)
++  })
++
++  it('supports symbol registration names', async () => {
++    const key = Symbol('db')
++    const container = createContainer().register({
++      [key]: asFunction(() => 1)
++        .singleton()
++        .initializer(async () => 2),
++    })
++    const result = await container.initialize()
++    expect(container.resolve(key)).toBe(2)
++    expect(result.metrics[key].level).toBe(0)
++  })
++
++  describe('scopes', () => {
++    it('initializes scoped registrations independently per scope', async () => {
++      const init = jest.fn(async () => undefined)
++      const container = createContainer().register({
++        perScope: asFunction(() => ({}))
++          .scoped()
++          .initializer(init),
++      })
++      const one = container.createScope()
++      const two = container.createScope()
++
++      await one.initialize()
++      expect(one.resolve('perScope')).toBeDefined()
++      expect(() => two.resolve('perScope')).toThrow(/not initialized/)
++      await two.initialize()
++
++      expect(init).toHaveBeenCalledTimes(2)
++      expect(one.resolve('perScope')).not.toBe(two.resolve('perScope'))
++    })
++
++    it('does not reinitialize parent singletons', async () => {
++      const singletonInit = jest.fn(async () => undefined)
++      const container = createContainer().register({
++        shared: asFunction(() => ({}))
++          .singleton()
++          .initializer(singletonInit),
++        perScope: asFunction(({ shared }) => ({ shared }))
++          .scoped()
++          .initializer(async () => undefined),
++      })
++      await container.initialize()
++      const scope = container.createScope()
++
++      const result = await scope.initialize()
++
++      expect(singletonInit).toHaveBeenCalledTimes(1)
++      expect(Object.keys(result.metrics)).toEqual(['perScope'])
++      expect(scope.resolve<any>('perScope').shared).toBe(
++        container.resolve('shared'),
++      )
++    })
++
++    it('fails in a scope whose parent singleton is not initialized', async () => {
++      const container = createContainer().register({
++        shared: asFunction(() => ({}))
++          .singleton()
++          .initializer(async () => undefined),
++        perScope: asFunction(({ shared }) => ({ shared }))
++          .scoped()
++          .initializer(async () => undefined),
++      })
++
++      await expect(container.createScope().initialize()).rejects.toThrow(
++        /perScope.*not initialized/s,
++      )
++    })
++  })
++
++  describe('failure', () => {
++    it('wraps the error with the registration name and keeps the cause', async () => {
++      const original = new Error('boom')
++      const container = createContainer().register({
++        db: asFunction(() => ({}))
++          .singleton()
++          .initializer(async () => {
++            throw original
++          }),
++      })
++
++      const err: any = await container.initialize().catch((e) => e)
++
++      expect(err).toBeInstanceOf(AwilixInitializationError)
++      expect(err.message).toContain('db')
++      expect(err.message).toContain('boom')
++      expect(err.cause).toBe(original)
++    })
++
++    it('wraps errors thrown while constructing the instance', async () => {
++      const container = createContainer().register({
++        db: asFunction((): object => {
++          throw new Error('ctor failed')
++        })
++          .singleton()
++          .initializer(async () => undefined),
++      })
++      await expect(container.initialize()).rejects.toThrow(/db.*ctor failed/s)
++    })
++
++    it('rolls back initialized services in reverse order', async () => {
++      const disposed: Array<string> = []
++      const disposable = (name: string, deps: () => any = () => ({})) =>
++        asFunction(deps)
++          .singleton()
++          .initializer(async () => undefined)
++          .disposer(() => {
++            disposed.push(name)
++          })
++      const container = createContainer().register({
++        a: disposable('a'),
++        b: asFunction(({ a }) => ({ a }))
++          .singleton()
++          .initializer(async () => undefined)
++          .disposer(() => {
++            disposed.push('b')
++          }),
++        c: asFunction(({ b }) => ({ b }))
++          .singleton()
++          .initializer(async () => {
++            throw new Error('c failed')
++          })
++          .disposer(() => {
++            disposed.push('c')
++          }),
++      })
++
++      await expect(container.initialize()).rejects.toThrow(/c failed/)
++
++      expect(disposed).toEqual(['b', 'a'])
++      expect(container.cache.size).toBe(0)
++    })
++
++    it('lets in-flight initializers in the level finish before rolling back', async () => {
++      const events: Array<string> = []
++      const container = createContainer().register({
++        fails: asFunction(() => ({}))
++          .singleton()
++          .initializer(async () => {
++            await tick(1)
++            throw new Error('nope')
++          }),
++        slow: asFunction(() => ({}))
++          .singleton()
++          .initializer(async () => {
++            await tick(20)
++            events.push('slow done')
++          })
++          .disposer(() => {
++            events.push('slow disposed')
++          }),
++      })
++
++      await expect(container.initialize()).rejects.toThrow(/nope/)
++
++      expect(events).toEqual(['slow done', 'slow disposed'])
++    })
++
++    it('does not start queued initializers after a failure', async () => {
++      const started: Array<string> = []
++      const container = createContainer().register({
++        first: asFunction(() => ({}))
++          .singleton()
++          .initializer(async () => {
++            started.push('first')
++            throw new Error('first failed')
++          }),
++        second: asFunction(() => ({}))
++          .singleton()
++          .initializer(async () => {
++            started.push('second')
++          }),
++      })
++
++      await expect(container.initialize({ concurrency: 1 })).rejects.toThrow(
++        /first failed/,
++      )
++      expect(started).toEqual(['first'])
++    })
++
++    it('does not run later levels after a failure', async () => {
++      const later = jest.fn(async () => undefined)
++      const container = createContainer().register({
++        a: asFunction(() => ({}))
++          .singleton()
++          .initializer(async () => {
++            throw new Error('a failed')
++          }),
++        b: asFunction(({ a }) => ({ a }))
++          .singleton()
++          .initializer(later),
++      })
++      await expect(container.initialize()).rejects.toThrow(/a failed/)
++      expect(later).not.toHaveBeenCalled()
++    })
++
++    it('ignores errors thrown by disposers during rollback', async () => {
++      const disposedAfter: Array<string> = []
++      const container = createContainer().register({
++        a: asFunction(() => ({}))
++          .singleton()
++          .initializer(async () => undefined)
++          .disposer(() => {
++            disposedAfter.push('a')
++          }),
++        b: asFunction(({ a }) => ({ a }))
++          .singleton()
++          .initializer(async () => undefined)
++          .disposer(() => {
++            throw new Error('disposer failed')
++          }),
++        c: asFunction(({ b }) => ({ b }))
++          .singleton()
++          .initializer(async () => {
++            throw new Error('original')
++          }),
++      })
++
++      const err: any = await container.initialize().catch((e) => e)
++
++      expect(err).toBeInstanceOf(AwilixInitializationError)
++      expect(err.message).toContain('original')
++      expect(err.message).not.toContain('disposer failed')
++      expect(disposedAfter).toEqual(['a'])
++    })
++
++    it('refuses to re-initialize after a failure', async () => {
++      const container = createContainer().register({
++        db: asFunction(() => ({}))
++          .singleton()
++          .initializer(async () => {
++            throw new Error('boom')
++          }),
++      })
++      await expect(container.initialize()).rejects.toThrow(/boom/)
++
++      const err: any = await container.initialize().catch((e) => e)
++
++      expect(err).toBeInstanceOf(AwilixInitializationError)
++      expect(err.message).toMatch(/previously failed|Cannot re-initialize/)
++    })
++  })
++
++  describe('circular dependencies', () => {
++    const cyclic = () =>
++      createContainer().register({
++        a: asFunction(({ b }) => ({ b }))
++          .singleton()
++          .initializer(async () => undefined),
++        b: asFunction(({ a }) => ({ a }))
++          .singleton()
++          .initializer(async () => undefined),
++      })
++
++    it('throws AwilixResolutionError', async () => {
++      const err: any = await cyclic()
++        .initialize()
++        .catch((e) => e)
++      expect(err).toBeInstanceOf(AwilixResolutionError)
++      expect(err.message).toMatch(/Cyclic dependencies/)
++    })
++
++    it('detects cycles through registrations without initializers', async () => {
++      const container = createContainer().register({
++        a: asFunction(({ mid }) => ({ mid }))
++          .singleton()
++          .initializer(async () => undefined),
++        mid: asFunction(({ a }) => ({ a })).singleton(),
++      })
++      await expect(container.initialize()).rejects.toThrow(
++        AwilixResolutionError,
++      )
++    })
++
++    it('does not mark the container as failed, so initialize can be retried', async () => {
++      const container = cyclic()
++      await expect(container.initialize()).rejects.toThrow(
++        AwilixResolutionError,
++      )
++
++      container.register({
++        a: asFunction(() => 'a')
++          .singleton()
++          .initializer(async () => undefined),
++      })
++      const result = await container.initialize()
++
++      expect(result.metrics.a.level).toBe(0)
++      expect(result.metrics.b.level).toBe(1)
++      expect(container.resolve('b')).toBeDefined()
++    })
++  })
++
++  it('ignores registrations that are not initializable', async () => {
++    const container = createContainer().register({
++      value: asValue(1),
++      transient: asFunction(() => 2),
++    })
++    const result = await container.initialize()
++    expect(result.metrics).toEqual({})
++  })
++
++  it('disposing the container allows initializing again', async () => {
++    const init = jest.fn(async () => undefined)
++    const container = createContainer().register({
++      db: asFunction(() => ({}))
++        .singleton()
++        .initializer(init),
++    })
++    await container.initialize()
++    await container.dispose()
++    await container.initialize()
++    expect(init).toHaveBeenCalledTimes(2)
++  })
++})
+diff --git a/src/awilix.ts b/src/awilix.ts
+index e43989b..30330cc 100644
+--- a/src/awilix.ts
++++ b/src/awilix.ts
+@@ -9,8 +9,15 @@ export {
+   type ResolveOptions,
+   createContainer,
+ } from './container'
++export {
++  type InitializationMetric,
++  type InitializeOptions,
++  type InitializeResult,
++} from './initialization'
+ export {
+   AwilixError,
++  AwilixInitializationError,
++  AwilixNotInitializedError,
+   AwilixRegistrationError,
+   AwilixResolutionError,
+   AwilixTypeError,
+@@ -26,6 +33,7 @@ export {
+ export {
+   type BuildResolverOptions,
+   type Disposer,
++  type Initializer,
+   type InjectorFunction,
+   type Resolver,
+   type ResolverOptions,
+diff --git a/src/container.ts b/src/container.ts
+index 5e1253a..e0c5b4c 100644
+--- a/src/container.ts
++++ b/src/container.ts
+@@ -1,9 +1,17 @@
+ import * as util from 'util'
+ import {
++  AwilixInitializationError,
++  AwilixNotInitializedError,
+   AwilixRegistrationError,
+   AwilixResolutionError,
+   AwilixTypeError,
+ } from './errors'
++import {
++  InitializeOptions,
++  InitializeResult,
++  planLevels,
++  runPool,
++} from './initialization'
+ import { InjectionMode, InjectionModeType } from './injection-mode'
+ import { Lifetime, LifetimeType, isLifetimeLonger } from './lifetime'
+ import { GlobWithOptions, listModules } from './list-modules'
+@@ -140,6 +148,15 @@ export interface AwilixContainer<Cradle extends object = any> {
+    * Only applies to registrations with `SCOPED` or `SINGLETON` lifetime.
+    */
+   dispose(): Promise<void>
++  /**
++   * Runs the initializers of all `SINGLETON` and `SCOPED` registrations that
++   * have one, in dependency order. Registrations that sit at the same level
++   * of the dependency graph are initialized in parallel.
++   *
++   * If an initializer fails, the already-initialized registrations are
++   * disposed in reverse order and an `AwilixInitializationError` is thrown.
++   */
++  initialize(options?: InitializeOptions): Promise<InitializeResult>
+ }
+ 
+ /**
+@@ -336,6 +353,7 @@ function createContainerInternal<
+     resolve,
+     hasRegistration,
+     dispose,
++    initialize,
+     getRegistration,
+     [util.inspect.custom]: inspect,
+     [ROLL_UP_REGISTRATIONS!]: rollUpRegistrations,
+@@ -356,6 +374,10 @@ function createContainerInternal<
+   // so we can retrieve and store singletons.
+   const rootContainer = last(familyTree)
+ 
++  let initialization: Promise<InitializeResult> | undefined
++  let initializationFailure: unknown
++  let initializationFailed = false
++
+   return container
+ 
+   /**
+@@ -563,6 +585,7 @@ function createContainerInternal<
+           // Singleton lifetime means cache at all times, regardless of scope.
+           cached = rootContainer.cache.get(name)
+           if (!cached) {
++            assertInitializable(name, resolver)
+             // if we are running in strict mode, perform singleton resolution using the root
+             // container only.
+             resolved = resolver.resolve(
+@@ -587,6 +610,7 @@ function createContainerInternal<
+           }
+ 
+           // If we still have not found one, we need to resolve and cache it.
++          assertInitializable(name, resolver)
+           resolved = resolver.resolve(container)
+           container.cache.set(name, { resolver, value: resolved })
+           break
+@@ -608,6 +632,16 @@ function createContainerInternal<
+     }
+   }
+ 
++  /**
++   * Throws if the resolver has an initializer, which means it can only
++   * be resolved once `initialize()` has cached it.
++   */
++  function assertInitializable(name: string | symbol, resolver: Resolver<any>) {
++    if (resolver.initialize) {
++      throw new AwilixNotInitializedError(name, resolutionStack)
++    }
++  }
++
+   /**
+    * Checks if the registration with the given name exists.
+    *
+@@ -707,6 +741,9 @@ function createContainerInternal<
+    * on all disposable registrations and clearing the cache.
+    */
+   function dispose(): Promise<void> {
++    if (!initializationFailed) {
++      initialization = undefined
++    }
+     const entries = Array.from(container.cache.entries())
+     container.cache.clear()
+     return Promise.all(
+@@ -720,4 +757,147 @@ function createContainerInternal<
+       }),
+     ).then(() => undefined)
+   }
++
++  /**
++   * Whether `initialize()` is responsible for this registration.
++   */
++  function isInitializationTarget(
++    name: string | symbol,
++    resolver: Resolver<any>,
++  ) {
++    if (!resolver.initialize) {
++      return false
++    }
++    if (resolver.lifetime === Lifetime.SCOPED) {
++      return true
++    }
++    return (
++      resolver.lifetime === Lifetime.SINGLETON &&
++      (!parentContainer || name in registrations)
++    )
++  }
++
++  function initializationTargets() {
++    const all = rollUpRegistrations()
++    return Reflect.ownKeys(all).filter((name) =>
++      isInitializationTarget(name, all[name as any]),
++    )
++  }
++
++  /**
++   * Resolves the registration without the initialization check, runs its
++   * initializer and caches the outcome.
++   */
++  async function initializeRegistration(
++    name: string | symbol,
++    initialized: Array<InitializedEntry>,
++  ) {
++    const resolver = getRegistration(name)!
++    const isSingleton = resolver.lifetime === Lifetime.SINGLETON
++    const cache = isSingleton ? rootContainer.cache : container.cache
++    if (cache.has(name)) {
++      return
++    }
++
++    try {
++      const instance = resolver.resolve(
++        isSingleton && options.strict ? rootContainer : container,
++      )
++      const replacement = await resolver.initialize!(instance)
++      const entry = {
++        resolver,
++        value: replacement === undefined ? instance : replacement,
++      }
++      cache.set(name, entry)
++      initialized.push({ name, cache, entry })
++    } catch (err) {
++      throw new AwilixInitializationError(name, err)
++    }
++  }
++
++  /**
++   * Disposes what was initialized, latest first. Disposer errors are ignored
++   * so they never hide the error that caused the rollback.
++   */
++  async function rollBack(initialized: Array<InitializedEntry>) {
++    for (const { name, cache, entry } of initialized.reverse()) {
++      cache.delete(name)
++      const disposable = entry.resolver as DisposableResolver<any>
++      try {
++        await disposable.dispose?.(entry.value)
++      } catch {
++        // The initialization error takes precedence.
++      }
++    }
++  }
++
++  async function runInitialization(
++    options: InitializeOptions,
++  ): Promise<InitializeResult> {
++    const levels = planLevels(initializationTargets(), getRegistration)
++    const concurrency = options.concurrency ?? Infinity
++    AwilixTypeError.assert(
++      concurrency >= 1,
++      'initialize',
++      'concurrency',
++      'a number greater than or equal to 1',
++      concurrency,
++    )
++
++    const start = performance.now()
++    const metrics: InitializeResult['metrics'] = {}
++    const initialized: Array<InitializedEntry> = []
++    try {
++      for (const [level, names] of levels.entries()) {
++        await runPool(names, concurrency, async (name) => {
++          const taskStart = performance.now()
++          await initializeRegistration(name, initialized)
++          metrics[name as any] = {
++            duration: performance.now() - taskStart,
++            level,
++          }
++        })
++      }
++    } catch (err) {
++      await rollBack(initialized)
++      throw err
++    }
++    return { totalDuration: performance.now() - start, metrics }
++  }
++
++  /**
++   * Initializes the registrations that have an initializer.
++   * Calling it again returns the outcome of the first call.
++   */
++  async function initialize(
++    initializeOptions: InitializeOptions = {},
++  ): Promise<InitializeResult> {
++    if (initializationFailed) {
++      throw AwilixInitializationError.previouslyFailed(initializationFailure)
++    }
++    if (initialization) {
++      return initialization
++    }
++
++    // Planning happens before any state is set, so graph errors can be retried.
++    const running = runInitialization(initializeOptions)
++    initialization = running
++    try {
++      return await running
++    } catch (err) {
++      if (err instanceof AwilixInitializationError) {
++        initializationFailed = true
++        initializationFailure = err
++      } else {
++        initialization = undefined
++      }
++      throw err
++    }
++  }
++}
++
++interface InitializedEntry {
++  name: string | symbol
++  cache: Map<string | symbol, CacheEntry>
++  entry: CacheEntry
+ }
+diff --git a/src/errors.ts b/src/errors.ts
+index 282f93c..d94770a 100644
+--- a/src/errors.ts
++++ b/src/errors.ts
+@@ -172,3 +172,42 @@ export class AwilixRegistrationError extends AwilixError {
+     super(msg)
+   }
+ }
++
++/**
++ * Thrown when resolving a registration that has an initializer
++ * but has not been initialized yet.
++ */
++export class AwilixNotInitializedError extends AwilixResolutionError {
++  constructor(name: string | symbol, resolutionStack: ResolutionStack) {
++    super(
++      name,
++      resolutionStack,
++      `'${name.toString()}' is not initialized. Call container.initialize() first.`,
++    )
++  }
++}
++
++/**
++ * Thrown when initialization fails, or when initializing a container
++ * whose previous initialization failed.
++ */
++export class AwilixInitializationError extends AwilixError {
++  readonly cause?: unknown
++
++  constructor(name: string | symbol, cause: unknown, message?: string) {
++    const reason = cause instanceof Error ? cause.message : String(cause)
++    super(
++      message ??
++        `Could not initialize '${name.toString()}'. Original error: ${reason}`,
++    )
++    this.cause = cause
++  }
++
++  static previouslyFailed(cause: unknown) {
++    return new AwilixInitializationError(
++      '',
++      cause,
++      'Cannot re-initialize a container whose initialization previously failed.',
++    )
++  }
++}
+diff --git a/src/initialization.ts b/src/initialization.ts
+new file mode 100644
+index 0000000..b4d48ae
+--- /dev/null
++++ b/src/initialization.ts
+@@ -0,0 +1,122 @@
++import { AwilixResolutionError } from './errors'
++import { Lifetime } from './lifetime'
++import { Resolver } from './resolvers'
++
++type Name = string | symbol
++
++/**
++ * Options for `container.initialize()`.
++ */
++export interface InitializeOptions {
++  /**
++   * Maximum number of initializers running at once within a level.
++   * Defaults to unlimited.
++   */
++  concurrency?: number
++}
++
++/**
++ * Timing information for a single initialized registration.
++ */
++export interface InitializationMetric {
++  duration: number
++  level: number
++}
++
++/**
++ * The result of `container.initialize()`.
++ */
++export interface InitializeResult {
++  totalDuration: number
++  metrics: Record<Name, InitializationMetric>
++}
++
++/**
++ * Groups the targets into levels so that every target comes after
++ * all the targets it depends on, directly or through other registrations.
++ * Throws `AwilixResolutionError` when the dependencies are circular.
++ */
++export function planLevels(
++  targets: Array<Name>,
++  lookup: (name: Name) => Resolver<any> | null,
++): Array<Array<Name>> {
++  const targetSet = new Set(targets)
++  const depths = new Map<Name, number>()
++  const path: Array<Name> = []
++
++  function depthOf(name: Name, resolver: Resolver<any>): number {
++    const known = depths.get(name)
++    if (known !== undefined) {
++      return known
++    }
++    if (path.includes(name)) {
++      throw new AwilixResolutionError(
++        name,
++        path.slice(path.indexOf(name)).map(stackEntry),
++        'Cyclic dependencies detected.',
++      )
++    }
++
++    path.push(name)
++    let depth = 0
++    for (const dependency of resolver.dependencies ?? []) {
++      const dependencyResolver = lookup(dependency)
++      if (dependencyResolver) {
++        const step = targetSet.has(dependency) ? 1 : 0
++        depth = Math.max(depth, depthOf(dependency, dependencyResolver) + step)
++      }
++    }
++    path.pop()
++
++    depths.set(name, depth)
++    return depth
++  }
++
++  function stackEntry(name: Name) {
++    return { name, lifetime: lookup(name)?.lifetime ?? Lifetime.TRANSIENT }
++  }
++
++  const levels: Array<Array<Name>> = []
++  for (const name of targets) {
++    const level = depthOf(name, lookup(name)!)
++    ;(levels[level] ??= []).push(name)
++  }
++  return levels.filter(Boolean)
++}
++
++/**
++ * Runs `task` for every item with at most `concurrency` running at once.
++ * After the first failure no new tasks are started, the tasks already
++ * running are awaited, and the first error is thrown.
++ */
++export async function runPool<T>(
++  items: Array<T>,
++  concurrency: number,
++  task: (item: T) => Promise<void>,
++): Promise<void> {
++  let next = 0
++  let failed = false
++  let firstError: unknown
++
++  async function worker() {
++    while (!failed && next < items.length) {
++      try {
++        await task(items[next++])
++      } catch (err) {
++        if (!failed) {
++          failed = true
++          firstError = err
++        }
++      }
++    }
++  }
++
++  const workers = Array.from(
++    { length: Math.min(concurrency, items.length) },
++    worker,
++  )
++  await Promise.all(workers)
++  if (failed) {
++    throw firstError
++  }
++}
+diff --git a/src/resolvers.ts b/src/resolvers.ts
+index 6eed6db..5cea4d8 100644
+--- a/src/resolvers.ts
++++ b/src/resolvers.ts
+@@ -46,6 +46,7 @@ export interface BuildResolver<T> extends Resolver<T>, BuildResolverOptions<T> {
+   proxy(): this
+   classic(): this
+   inject(injector: InjectorFunction): this
++  initializer(initializer: Initializer<T>): this
+ }
+ 
+ /**
+@@ -64,6 +65,12 @@ export interface DisposableResolver<T>
+   disposer(dispose: Disposer<T>): this
+ }
+ 
++/**
++ * Initializer function type. Receives the resolved instance and may
++ * return a replacement; returning `undefined` keeps the instance.
++ */
++export type Initializer<T> = (value: T) => T | void | Promise<T | void>
++
+ /**
+  * Disposer function type.
+  */
+@@ -91,6 +98,14 @@ export interface ResolverOptions<T> {
+    * wish to uphold the anti-leakage contract themselves. Defaults to false.
+    */
+   isLeakSafe?: boolean
++  /**
++   * Names of the registrations this resolver depends on, when known.
++   */
++  dependencies?: Array<string | symbol>
++  /**
++   * Async initializer run by `container.initialize()`.
++   */
++  initialize?: Initializer<T>
+ }
+ 
+ /**
+@@ -167,9 +182,10 @@ export function asFunction<T>(
+ 
+   opts = makeOptions(defaults, opts, (fn as any)[RESOLVER])
+ 
+-  const resolve = generateResolve(fn)
++  const { resolve, dependencies } = generateResolve(fn)
+   const result = {
+     resolve,
++    dependencies,
+     ...opts,
+   }
+ 
+@@ -210,11 +226,12 @@ export function asClass<T = object>(
+     return Reflect.construct(Type, args)
+   }
+ 
+-  const resolve = generateResolve(newClass, Type)
++  const { resolve, dependencies } = generateResolve(newClass, Type)
+   return createDisposableResolver(
+     createBuildResolver({
+       ...opts,
+       resolve,
++      dependencies,
+     }),
+   )
+ }
+@@ -231,6 +248,7 @@ export function aliasTo<T>(
+       return container.resolve(name)
+     },
+     isLeakSafe: true,
++    dependencies: [name],
+   }
+ }
+ 
+@@ -268,9 +286,17 @@ export function createBuildResolver<T, B extends Resolver<T>>(
+     })
+   }
+ 
++  function initializer(this: any, initializer: Initializer<T>) {
++    return createBuildResolver({
++      ...this,
++      initialize: initializer,
++    })
++  }
++
+   return updateResolver(obj, {
+     setLifetime,
+     inject,
++    initializer,
+     transient: partial(setLifetime, Lifetime.TRANSIENT),
+     scoped: partial(setLifetime, Lifetime.SCOPED),
+     singleton: partial(setLifetime, Lifetime.SINGLETON),
+@@ -445,8 +471,8 @@ function createInjectorProxy<T extends object>(
+  * @param {boolean} isFunction
+  * Is the resolution target an actual function or a mask for a constructor?
+  *
+- * @return {Function}
+- * The function used for dependency resolution
++ * @return {object}
++ * The function used for dependency resolution, and the names it depends on
+  */
+ function generateResolve(fn: Function, dependencyParseTarget?: Function) {
+   // If the function used for dependency parsing is falsy, use the supplied function
+@@ -461,7 +487,7 @@ function generateResolve(fn: Function, dependencyParseTarget?: Function) {
+   const dependencies = parseDependencies(dependencyParseTarget)
+ 
+   // Use a regular function instead of an arrow function to facilitate binding to the resolver.
+-  return function resolve<T extends object>(
++  function resolve<T extends object>(
+     this: BuildResolver<any>,
+     container: AwilixContainer<T>,
+   ) {
+@@ -496,6 +522,8 @@ function generateResolve(fn: Function, dependencyParseTarget?: Function) {
+ 
+     return fn()
+   }
++
++  return { resolve, dependencies: dependencies.map((p) => p.name) }
+ }
+ 
+ /**

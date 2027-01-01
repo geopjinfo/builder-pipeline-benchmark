@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { readCells, compute, bootstrapMean, outcome, screenOutcome } from './summarize.mjs';
+import { readCells, compute, bootstrapMean, outcome, screenOutcome, render } from './summarize.mjs';
 
 function job(dir, name, cells) {
   for (const c of cells) {
@@ -107,4 +107,25 @@ test('a screen under the minimum sample ends the batch with the D259 wording', (
   assert.match(screenOutcome({ ...s, graded: 198 }, m), /^incomplete/);
   assert.equal(screenOutcome({ ...s, failed: Array(20).fill('t') }, m), null);
   assert.equal(screenOutcome(s, {}), null);
+});
+
+test('a secondary arm reads as PT43 and the commit counts are reported', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pub-'));
+  const tasks = Array.from({ length: 15 }, (_, i) => `task-${String(i).padStart(2, '0')}`);
+  job(dir, 'B-s1', tasks.map((t, i) => ({ task: t, reward: i < 6 ? 1 : 0, cost: 2 })));
+  job(dir, 'E-s1', tasks.map((t, i) => ({ task: t, reward: i < 12 ? 1 : 0, cost: 3 })));
+  job(dir, 'E-plain-s1', tasks.map((t, i) => ({ task: t, reward: i < 7 ? 1 : 0, cost: 2.2 })));
+  mkdirSync(join(dir, 'jobs', 'B-s1', 'task-00__abc', 'agent'), { recursive: true });
+  writeFileSync(join(dir, 'jobs', 'B-s1', 'task-00__abc', 'agent', 'commits.txt'), '0\n');
+  writeFileSync(join(dir, 'jobs', 'B-s1', 'task-00__abc', 'agent', 'uncommitted.txt'), '3\n');
+  const stats = compute(readCells(dir), { batch: 'deepswe-01', kitArm: 'E', baseArm: 'B', secondaryArm: 'E-plain', bedValidity: { arm: 'B', maxSolvedRate: 0.7 } });
+  const by = Object.fromEntries(stats.planned.map((p) => [p.id, p]));
+  assert.equal(by.PT41.verdict, 'valid');
+  assert.match(by.PT39.verdict, /^benefit for E/);
+  assert.equal(by.PT43.n, 15);
+  assert.match(by.PT43.verdict, /no evidence/);
+  assert.equal(stats.perArm.B.noCommit, 1);
+  assert.equal(stats.perArm.B.leftUncommitted, 1);
+  assert.equal(stats.perArm.E.noCommit, null);
+  assert.match(render(stats), /No commit/);
 });

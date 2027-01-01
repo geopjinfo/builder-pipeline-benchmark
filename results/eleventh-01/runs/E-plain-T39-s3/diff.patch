@@ -1,0 +1,618 @@
+diff --git a/README.md b/README.md
+index 472eb39..07d0fcb 100644
+--- a/README.md
++++ b/README.md
+@@ -71,7 +71,7 @@ Extra routes worth knowing:
+ | `POST` | `/statements/:id/refresh`, `/reconciliations/:id/refresh` | Recompute from the entries |
+ | `GET` | `/exchange-rates/convert?from&to&amountCents&asOf` | Convert with the latest rate on or before the date |
+ | `POST` | `/recurring-rules/:id/run`, `/recurring-rules/run-due` | Materialize entries now |
+-| `POST` | `/webhooks/dispatch`, `/webhooks/:id/ping` | Deliver pending events; send a test event |
++| `POST` | `/webhooks/dispatch`, `/webhooks/:id/ping` | Deliver pending events (failed deliveries are retried up to five attempts per subscriber); send a test event |
+ | `GET` | `/webhooks/:id/deliveries` | Delivery log of one webhook |
+ | `GET` | `/tags/:id/entries`, `POST`/`DELETE /tags/:id/entries/:entryId` | Tag an entry |
+ | `GET` | `/attachments/by-entity/:entityType/:entityId` | Attachments of one entity |
+diff --git a/docs/ARCHITECTURE.md b/docs/ARCHITECTURE.md
+index f871e16..caae4f3 100644
+--- a/docs/ARCHITECTURE.md
++++ b/docs/ARCHITECTURE.md
+@@ -57,14 +57,22 @@ Core tables: `schema_migrations`, `jobs`, `audit_log`, `domain_events`, `idempot
+ 3. `POST /payments/:id/settle` → in one transaction: an entry on the account, the payment marked `settled`, an audit
+    row, a `payment.settled` event, and the invoice marked `paid` when the settled sum reaches the total.
+ 4. The scheduler enqueues `webhooks.dispatch` once per minute; the handler reads unpublished events, posts each to
+-   the subscribed webhooks with an HMAC signature, records a delivery row, and marks the event published.
++   the subscribed webhooks with an HMAC signature and records one delivery row per webhook and event. A failed
++   delivery is retried on the following runs, on the same row (`attempts` counts up), until it has been attempted
++   five times. The event is marked published only when every active subscriber's delivery is final (delivered, or
++   failed five times); a run sends only to subscribers that do not have the event yet. A `pending` row left by a
++   dead worker is sent and finished on that row. `POST /events/:id/republish` deletes the event's delivery rows, so
++   the next run delivers it once to every active subscriber.
+ 
+ ## Jobs
+ 
+ `JobQueue` claims jobs from a store (`SqliteJobStore` in production, `MemoryJobStore` in tests), runs the handler
+ with a timeout, retries with exponential backoff up to `maxAttempts`, then moves the job to `dead`. `Scheduler`
+ enqueues the entries of `defaultSchedule` with the period key as idempotency key, so a restart never duplicates a
+-run. Handlers call services with the actor `{ kind: 'job', id: '<type>' }`.
++run; enqueues with the same key at the same moment (two schedulers) create one job and every caller gets it back,
++one as created. A job held in `running` longer than its own timeout is lost: the next claim hands it out again as
++the next attempt (the lost run counts in `attempts`), or moves it to `dead` with a reason when no attempt is left.
++`counts()` shows such a job as pending or dead, never running. Handlers call services with the actor `{ kind: 'job', id: '<type>' }`.
+ 
+ ## Concurrency
+ 
+diff --git a/src/api/app.ts b/src/api/app.ts
+index c63b08f..9a7d6e9 100644
+--- a/src/api/app.ts
++++ b/src/api/app.ts
+@@ -96,7 +96,7 @@ export function buildApp(options: BuildAppOptions): LedgerApp {
+   registerHealthRoutes(app, { db: options.db, clock, version });
+   registerOpenApiRoute(app, { version });
+   registerAuditRoutes(app, { audit });
+-  registerEventRoutes(app, { events });
++  registerEventRoutes(app, { events, db: options.db, webhooks: repos.webhooks });
+   registerReportRoutes(app, { db: options.db, clock });
+   registerModuleRoutes(app, { ...context, services });
+ 
+diff --git a/src/api/routes/events.ts b/src/api/routes/events.ts
+index 3316594..b60cd96 100644
+--- a/src/api/routes/events.ts
++++ b/src/api/routes/events.ts
+@@ -1,11 +1,16 @@
+ import type { FastifyInstance } from 'fastify';
+ import { z } from 'zod';
++import type { Database } from '../../core/db.js';
++import { transaction } from '../../core/db.js';
+ import type { EventOutbox } from '../../core/events.js';
++import type { WebhookRepository } from '../../modules/webhooks/repository.js';
+ import { pageQuerySchema, parseWith } from '../../core/schemas.js';
+ import { NotFoundError } from '../../shared/errors.js';
+ 
+ export interface EventRouteOptions {
+   events: EventOutbox;
++  db: Database;
++  webhooks: WebhookRepository;
+ }
+ 
+ const listEventsQuerySchema = pageQuerySchema
+@@ -36,7 +41,13 @@ export function registerEventRoutes(app: FastifyInstance, options: EventRouteOpt
+ 
+   app.post('/events/:id/republish', { config: { permission: 'events:write' } }, async (request) => {
+     const { id } = parseWith(idParamsSchema, request.params, 'event id');
+-    const event = options.events.republish(id);
++    const event = transaction(options.db, () => {
++      const republished = options.events.republish(id);
++      if (republished) {
++        options.webhooks.deleteDeliveriesForEvent(id);
++      }
++      return republished;
++    });
+     if (!event) {
+       throw new NotFoundError('DomainEvent', id);
+     }
+diff --git a/src/jobs/queue.ts b/src/jobs/queue.ts
+index a9becaf..19b2fe9 100644
+--- a/src/jobs/queue.ts
++++ b/src/jobs/queue.ts
+@@ -115,7 +115,16 @@ export class JobQueue {
+       finishedAt: null,
+     };
+ 
+-    await this.store.insert(job);
++    try {
++      await this.store.insert(job);
++    } catch (error) {
++      const winner = options.idempotencyKey === undefined ? undefined : await this.store.findByIdempotencyKey(type, options.idempotencyKey);
++      if (!winner) {
++        throw error;
++      }
++      this.metrics.increment('deduplicated');
++      return { job: winner as Job<P>, created: false };
++    }
+     this.metrics.increment('enqueued');
+     this.logger.debug('job enqueued', { jobId: job.id, type, runAt: job.runAt });
+     return { job, created: true };
+@@ -130,7 +139,7 @@ export class JobQueue {
+   }
+ 
+   async counts(): Promise<StatusCounts> {
+-    return this.store.countByStatus();
++    return this.store.countByStatus(this.clock.now().toISOString());
+   }
+ 
+   async retryDead(id: string): Promise<Job | undefined> {
+diff --git a/src/jobs/store/lost.ts b/src/jobs/store/lost.ts
+new file mode 100644
+index 0000000..3569ac3
+--- /dev/null
++++ b/src/jobs/store/lost.ts
+@@ -0,0 +1,16 @@
++import type { Job } from '../types.js';
++
++/** A job held in `running` for longer than its own timeout has lost its worker. A timeout of 0 never expires. */
++export function isLost(job: Job, now: string): boolean {
++  return job.status === 'running' && job.timeoutMs > 0 && Date.parse(job.updatedAt) + job.timeoutMs < Date.parse(now);
++}
++
++/** The state a lost job moves to: the lost run counts as an attempt; with none left the job is dead. */
++export function afterLoss(job: Job, now: string): Job {
++  const attempts = job.attempts + 1;
++  const lastError = `Lost: no result within ${job.timeoutMs}ms of the claim (attempt ${attempts} of ${job.maxAttempts})`;
++  if (attempts >= job.maxAttempts) {
++    return { ...job, status: 'dead', attempts, lastError, updatedAt: now, finishedAt: now };
++  }
++  return { ...job, status: 'pending', attempts, lastError, updatedAt: now };
++}
+diff --git a/src/jobs/store/memory.ts b/src/jobs/store/memory.ts
+index 294febd..bf3a38d 100644
+--- a/src/jobs/store/memory.ts
++++ b/src/jobs/store/memory.ts
+@@ -5,6 +5,7 @@ import {
+   type JobStore,
+   type StatusCounts,
+ } from '../types.js';
++import { afterLoss, isLost } from './lost.js';
+ 
+ function cloneJob(job: Job): Job {
+   return { ...job, payload: structuredClone(job.payload) };
+@@ -20,8 +21,7 @@ export class MemoryJobStore implements JobStore {
+       throw new Error(`Job ${job.id} already exists`);
+     }
+     if (job.idempotencyKey !== null) {
+-      const existing = await this.findByIdempotencyKey(job.type, job.idempotencyKey);
+-      if (existing) {
++      if (this.keyTaken(job.type, job.idempotencyKey)) {
+         throw new Error(`Job with idempotency key "${job.idempotencyKey}" already exists for type "${job.type}"`);
+       }
+     }
+@@ -36,6 +36,15 @@ export class MemoryJobStore implements JobStore {
+     return job ? cloneJob(job) : undefined;
+   }
+ 
++  private keyTaken(type: string, key: string): boolean {
++    for (const job of this.jobs.values()) {
++      if (job.type === type && job.idempotencyKey === key) {
++        return true;
++      }
++    }
++    return false;
++  }
++
+   async findByIdempotencyKey(type: string, key: string): Promise<Job | undefined> {
+     for (const job of this.jobs.values()) {
+       if (job.type === type && job.idempotencyKey === key) {
+@@ -45,6 +54,17 @@ export class MemoryJobStore implements JobStore {
+     return undefined;
+   }
+ 
++  async releaseLost(now: string): Promise<number> {
++    let released = 0;
++    for (const job of this.jobs.values()) {
++      if (isLost(job, now)) {
++        this.jobs.set(job.id, afterLoss(job, now));
++        released += 1;
++      }
++    }
++    return released;
++  }
++
+   private runnable(now: string): Job[] {
+     const candidates: Job[] = [];
+     for (const job of this.jobs.values()) {
+@@ -62,6 +82,7 @@ export class MemoryJobStore implements JobStore {
+   }
+ 
+   async claimNext(now: string): Promise<Job | undefined> {
++    await this.releaseLost(now);
+     const next = this.runnable(now)[0];
+     if (!next) {
+       return undefined;
+@@ -100,7 +121,10 @@ export class MemoryJobStore implements JobStore {
+     return result.slice(0, limit);
+   }
+ 
+-  async countByStatus(): Promise<StatusCounts> {
++  async countByStatus(now?: string): Promise<StatusCounts> {
++    if (now !== undefined) {
++      await this.releaseLost(now);
++    }
+     const counts = emptyStatusCounts();
+     for (const job of this.jobs.values()) {
+       counts[job.status] += 1;
+diff --git a/src/jobs/store/sqlite.ts b/src/jobs/store/sqlite.ts
+index d736c7e..d625c16 100644
+--- a/src/jobs/store/sqlite.ts
++++ b/src/jobs/store/sqlite.ts
+@@ -7,6 +7,7 @@ import {
+   type JobStore,
+   type StatusCounts,
+ } from '../types.js';
++import { afterLoss, isLost } from './lost.js';
+ 
+ interface JobRow {
+   id: string;
+@@ -120,7 +121,26 @@ export class SqliteJobStore implements JobStore {
+     return row ? toJob(row) : undefined;
+   }
+ 
++  async releaseLost(now: string): Promise<number> {
++    const running = this.db.prepare(`SELECT ${columns} FROM jobs WHERE status = 'running'`).all() as unknown as JobRow[];
++    const lost = running.map(toJob).filter((job) => isLost(job, now));
++    for (const job of lost) {
++      this.release(afterLoss(job, now), job.updatedAt);
++    }
++    return lost.length;
++  }
++
++  private release(next: Job, claimedAt: string): void {
++    this.db
++      .prepare(
++        `UPDATE jobs SET status = ?, attempts = ?, last_error = ?, updated_at = ?, finished_at = ?
++         WHERE id = ? AND status = 'running' AND updated_at = ?`,
++      )
++      .run(next.status, next.attempts, next.lastError, next.updatedAt, next.finishedAt, next.id, claimedAt);
++  }
++
+   async claimNext(now: string): Promise<Job | undefined> {
++    await this.releaseLost(now);
+     const row = this.db
+       .prepare(
+         `UPDATE jobs SET status = 'running', updated_at = ?
+@@ -172,7 +192,10 @@ export class SqliteJobStore implements JobStore {
+     return rows.map(toJob);
+   }
+ 
+-  async countByStatus(): Promise<StatusCounts> {
++  async countByStatus(now?: string): Promise<StatusCounts> {
++    if (now !== undefined) {
++      await this.releaseLost(now);
++    }
+     const rows = this.db.prepare('SELECT status, COUNT(*) AS count FROM jobs GROUP BY status').all() as Array<{
+       status: JobStatus;
+       count: number;
+diff --git a/src/jobs/types.ts b/src/jobs/types.ts
+index 2fd7eb7..b2cc127 100644
+--- a/src/jobs/types.ts
++++ b/src/jobs/types.ts
+@@ -59,11 +59,15 @@ export interface JobStore {
+   insert(job: Job): Promise<Job>;
+   get(id: string): Promise<Job | undefined>;
+   findByIdempotencyKey(type: string, key: string): Promise<Job | undefined>;
++  /** Hands out the next runnable job; a running job past its timeout is released first (see `releaseLost`). */
+   claimNext(now: string): Promise<Job | undefined>;
++  /** Moves every running job held longer than its timeout back to pending, or to dead when no attempt is left. */
++  releaseLost(now: string): Promise<number>;
+   nextRunAt(): Promise<string | undefined>;
+   update(job: Job): Promise<Job>;
+   listByStatus(status: JobStatus, limit?: number): Promise<Job[]>;
+-  countByStatus(): Promise<StatusCounts>;
++  /** With `now`, lost running jobs are released first, so they count as pending or dead. */
++  countByStatus(now?: string): Promise<StatusCounts>;
+   clear(): Promise<void>;
+ }
+ 
+diff --git a/src/modules/webhooks/repository.ts b/src/modules/webhooks/repository.ts
+index e31c156..8b7cff3 100644
+--- a/src/modules/webhooks/repository.ts
++++ b/src/modules/webhooks/repository.ts
+@@ -214,6 +214,16 @@ export class WebhookRepository {
+     return delivery;
+   }
+ 
++  /** The one delivery of an event to a webhook; if old duplicates exist, a delivered row wins, then the oldest. */
++  findDelivery(webhookId: string, eventId: string): WebhookDelivery | undefined {
++    const row = queryOne<WebhookDeliveryRow>(this.db, `SELECT ${deliveryColumns} FROM webhook_deliveries WHERE webhook_id = ? AND event_id = ? ORDER BY (status = 'delivered') DESC, created_at, id LIMIT 1`, [webhookId, eventId]);
++    return row ? toDelivery(row) : undefined;
++  }
++
++  deleteDeliveriesForEvent(eventId: string): number {
++    return execute(this.db, 'DELETE FROM webhook_deliveries WHERE event_id = ?', [eventId]).changes;
++  }
++
+   finishDelivery(id: string, status: 'delivered' | 'failed', responseStatus: number | null, lastError: string | null): WebhookDelivery | undefined {
+     const now = this.clock.now().toISOString();
+     execute(this.db, 'UPDATE webhook_deliveries SET status = ?, attempts = attempts + 1, response_status = ?, last_error = ?, delivered_at = ? WHERE id = ?', [status, responseStatus, lastError, status === 'delivered' ? now : null, id]);
+diff --git a/src/modules/webhooks/service.ts b/src/modules/webhooks/service.ts
+index 2e14e07..d72ea5e 100644
+--- a/src/modules/webhooks/service.ts
++++ b/src/modules/webhooks/service.ts
+@@ -29,6 +29,13 @@ export const fetchTransport: WebhookTransport = async (request) => {
+   return { status: response.status };
+ };
+ 
++/** A failed delivery is retried on the following dispatch runs until it has been attempted this many times. */
++export const maxDeliveryAttempts = 5;
++
++export function isFinal(delivery: WebhookDelivery | undefined): boolean {
++  return delivery !== undefined && (delivery.status === 'delivered' || (delivery.status === 'failed' && delivery.attempts >= maxDeliveryAttempts));
++}
++
+ export interface DispatchResult {
+   events: number;
+   deliveries: number;
+@@ -118,22 +125,31 @@ export class WebhookService {
+   }
+ 
+   /**
+-   * Delivers the unpublished outbox events to every active subscribed webhook, then marks each event published.
++   * Sends the unpublished outbox events to every active subscribed webhook that does not have them yet, on the one
++   * delivery row per webhook and event. An event is marked published when every such delivery is final.
+    */
+   async dispatchPending(limit: number, actor: Actor, requestId: string | null): Promise<DispatchResult> {
+     const events = this.deps.events.unpublished(limit);
+     const result: DispatchResult = { events: events.length, deliveries: 0, delivered: 0, failed: 0 };
+     for (const event of events) {
++      let open = false;
+       for (const hook of this.deps.repos.webhooks.activeFor(event.name)) {
+-        const delivery = await this.deliver(hook, event);
++        const existing = this.deps.repos.webhooks.findDelivery(hook.id, event.id);
++        if (isFinal(existing)) {
++          continue;
++        }
++        const delivery = await this.deliver(hook, event, existing);
+         result.deliveries += 1;
+         if (delivery.status === 'delivered') {
+           result.delivered += 1;
+         } else {
+           result.failed += 1;
+         }
++        open = open || !isFinal(delivery);
++      }
++      if (!open) {
++        this.deps.events.markPublished(event.id);
+       }
+-      this.deps.events.markPublished(event.id);
+     }
+     if (result.deliveries > 0) {
+       this.deps.audit.record({ actor, action: 'webhook.dispatched', entityType: 'webhook', entityId: 'batch', after: result, requestId });
+@@ -153,8 +169,8 @@ export class WebhookService {
+     return this.deps.repos.webhooks.deliveries(id, page);
+   }
+ 
+-  private async deliver(hook: Webhook, event: DomainEvent): Promise<WebhookDelivery> {
+-    const delivery = this.deps.repos.webhooks.createDelivery(hook.id, event.id, event.name);
++  private async deliver(hook: Webhook, event: DomainEvent, existing?: WebhookDelivery): Promise<WebhookDelivery> {
++    const delivery = existing ?? this.deps.repos.webhooks.createDelivery(hook.id, event.id, event.name);
+     const timestamp = this.deps.clock.now().toISOString();
+     const body = JSON.stringify({ id: event.id, name: event.name, entityType: event.entityType, entityId: event.entityId, payload: event.payload, occurredAt: event.occurredAt });
+     const headers = {
+diff --git a/test/integration/jobs-and-webhooks.test.ts b/test/integration/jobs-and-webhooks.test.ts
+index 0e7302e..fce1fe5 100644
+--- a/test/integration/jobs-and-webhooks.test.ts
++++ b/test/integration/jobs-and-webhooks.test.ts
+@@ -74,6 +74,7 @@ describe('jobs and webhooks', () => {
+     const deliveries = await ctx.app.inject({ method: 'GET', url: `/webhooks/${hooks.json().data[0].id}/deliveries`, headers: ctx.headers });
+     assert.equal(deliveries.json().data[0].status, 'failed');
+     assert.equal(deliveries.json().data[0].lastError, 'socket hang up');
+-    assert.equal(ctx.app.events.unpublished().length, 0);
++    assert.equal(deliveries.json().data[0].attempts, 1);
++    assert.equal(ctx.app.events.unpublished().length, 1);
+   });
+ });
+diff --git a/test/jobs/lost-jobs.test.ts b/test/jobs/lost-jobs.test.ts
+new file mode 100644
+index 0000000..b765fbf
+--- /dev/null
++++ b/test/jobs/lost-jobs.test.ts
+@@ -0,0 +1,79 @@
++import assert from 'node:assert/strict';
++import { describe, it } from 'node:test';
++import { DatabaseSync } from 'node:sqlite';
++import { JobQueue } from '../../src/jobs/queue.js';
++import { MemoryJobStore } from '../../src/jobs/store/memory.js';
++import { SqliteJobStore } from '../../src/jobs/store/sqlite.js';
++import type { JobStore } from '../../src/jobs/types.js';
++import { createManualClock } from '../../src/shared/clock.js';
++
++const implementations: Array<{ name: string; create: () => JobStore }> = [
++  { name: 'MemoryJobStore', create: () => new MemoryJobStore() },
++  { name: 'SqliteJobStore', create: () => new SqliteJobStore(new DatabaseSync(':memory:')) },
++];
++
++for (const { name, create } of implementations) {
++  describe(`lost jobs and concurrent enqueues on ${name}`, () => {
++    function setup(maxAttempts = 3) {
++      const clock = createManualClock(new Date('2024-06-15T00:00:00.000Z'));
++      const queue = new JobQueue({ store: create(), clock, maxAttempts, timeoutMs: 1000, backoff: { baseMs: 10, factor: 1, maxMs: 10, jitter: 0 } });
++      const runs: number[] = [];
++      queue.register('work', async (_payload, context) => {
++        runs.push(context.attempt);
++      });
++      return { queue, clock, runs };
++    }
++
++    it('hands a job held in running past its timeout to the next claim as the next attempt', async () => {
++      const { queue, clock, runs } = setup();
++      const { job } = await queue.enqueue('work', {});
++      await queue.store.claimNext(clock.now().toISOString());
++      clock.advance(1001);
++
++      assert.deepEqual(await queue.counts(), { pending: 1, running: 0, succeeded: 0, failed: 0, dead: 0 });
++      assert.equal(await queue.processOne(), true);
++      assert.deepEqual(runs, [2]);
++      const stored = await queue.getJob(job.id);
++      assert.equal(stored?.status, 'succeeded');
++      assert.equal(stored?.attempts, 2);
++    });
++
++    it('never takes a job from a worker still inside its timeout', async () => {
++      const { queue, clock } = setup();
++      await queue.enqueue('work', {});
++      await queue.store.claimNext(clock.now().toISOString());
++      clock.advance(1000);
++
++      assert.equal(await queue.processOne(), false);
++      assert.equal((await queue.counts()).running, 1);
++    });
++
++    it('moves a job whose worker dies on every run to the dead letters without running it again', async () => {
++      const { queue, clock, runs } = setup(2);
++      const { job } = await queue.enqueue('work', {});
++      for (let run = 0; run < 2; run += 1) {
++        assert.ok(await queue.store.claimNext(clock.now().toISOString()));
++        clock.advance(1001);
++      }
++
++      assert.equal(await queue.processOne(), false);
++      assert.deepEqual(runs, []);
++      const stored = await queue.getJob(job.id);
++      assert.equal(stored?.status, 'dead');
++      assert.equal(stored?.attempts, 2);
++      assert.match(stored?.lastError ?? '', /Lost/);
++      assert.deepEqual(await queue.counts(), { pending: 0, running: 0, succeeded: 0, failed: 0, dead: 1 });
++      assert.equal((await queue.deadLetters()).length, 1);
++    });
++
++    it('creates one job for enqueues with the same idempotency key at the same moment', async () => {
++      const { queue, runs } = setup();
++      const results = await Promise.all([1, 2, 3].map(() => queue.enqueue('work', {}, { idempotencyKey: 'day:2024-06-15' })));
++
++      assert.equal(results.filter((result) => result.created).length, 1);
++      assert.equal(new Set(results.map((result) => result.job.id)).size, 1);
++      assert.equal(await queue.drain(), 1);
++      assert.deepEqual(runs, [1]);
++    });
++  });
++}
+diff --git a/test/modules/webhook-delivery-retries.test.ts b/test/modules/webhook-delivery-retries.test.ts
+new file mode 100644
+index 0000000..93dc2ea
+--- /dev/null
++++ b/test/modules/webhook-delivery-retries.test.ts
+@@ -0,0 +1,137 @@
++import assert from 'node:assert/strict';
++import { afterEach, beforeEach, describe, it } from 'node:test';
++import { createAccount, createCounterparty, createTestApp, createWebhook, type TestContext } from '../helpers.js';
++import type { WebhookRequest } from '../../src/modules/webhooks/service.js';
++
++interface DeliveryRow {
++  id: string;
++  status: string;
++  attempts: number;
++  eventId: string;
++}
++
++describe('webhook delivery retries', () => {
++  let ctx: TestContext;
++  let sent: WebhookRequest[];
++  let down: Set<string>;
++
++  beforeEach(async () => {
++    ctx = await createTestApp();
++    sent = [];
++    down = new Set();
++    ctx.app.services.webhooks.setTransport(async (request) => {
++      sent.push(request);
++      return { status: down.has(request.url) ? 503 : 200 };
++    });
++  });
++
++  afterEach(async () => {
++    await ctx.close();
++  });
++
++  const dispatch = async () => (await ctx.app.inject({ method: 'POST', url: '/webhooks/dispatch', headers: ctx.headers })).json();
++
++  async function deliveries(webhookId: string): Promise<DeliveryRow[]> {
++    const response = await ctx.app.inject({ method: 'GET', url: `/webhooks/${webhookId}/deliveries`, headers: ctx.headers });
++    return response.json().data;
++  }
++
++  it('retries a failed delivery on the same row until five attempts, then releases the event', async () => {
++    const healthy = await createWebhook(ctx, { events: ['counterparty.created'], url: 'https://ok.example/hook' });
++    const flaky = await createWebhook(ctx, { events: ['counterparty.created'], url: 'https://down.example/hook' });
++    down.add(flaky.url);
++    await createCounterparty(ctx);
++
++    assert.deepEqual(await dispatch(), { events: 1, deliveries: 2, delivered: 1, failed: 1 });
++    assert.equal(ctx.app.events.unpublished().length, 1);
++    for (let run = 2; run <= 4; run += 1) {
++      assert.deepEqual(await dispatch(), { events: 1, deliveries: 1, delivered: 0, failed: 1 });
++      assert.equal(ctx.app.events.unpublished().length, 1);
++    }
++    assert.deepEqual(await dispatch(), { events: 1, deliveries: 1, delivered: 0, failed: 1 });
++    assert.equal(ctx.app.events.unpublished().length, 0);
++
++    const rows = await deliveries(flaky.id);
++    assert.equal(rows.length, 1);
++    assert.deepEqual([rows[0]?.status, rows[0]?.attempts], ['failed', 5]);
++    assert.equal((await deliveries(healthy.id)).length, 1);
++    assert.equal(sent.filter((request) => request.url === healthy.url).length, 1);
++    const after = await ctx.app.inject({ method: 'GET', url: `/webhooks/${flaky.id}`, headers: ctx.headers });
++    assert.equal(after.json().failureCount, 5);
++  });
++
++  it('delivers on the same row once the endpoint recovers and never again to a subscriber that has it', async () => {
++    const healthy = await createWebhook(ctx, { events: ['counterparty.created'], url: 'https://ok.example/hook' });
++    const flaky = await createWebhook(ctx, { events: ['counterparty.created'], url: 'https://down.example/hook' });
++    down.add(flaky.url);
++    await createCounterparty(ctx);
++    await dispatch();
++    down.clear();
++
++    assert.deepEqual(await dispatch(), { events: 1, deliveries: 1, delivered: 1, failed: 0 });
++    assert.equal(ctx.app.events.unpublished().length, 0);
++    const rows = await deliveries(flaky.id);
++    assert.deepEqual(rows.map((row) => [row.status, row.attempts]), [['delivered', 2]]);
++    assert.equal(sent.filter((request) => request.url === healthy.url).length, 1);
++    assert.deepEqual(await dispatch(), { events: 0, deliveries: 0, delivered: 0, failed: 0 });
++  });
++
++  it('does not hold an event back for a subscriber that was deactivated', async () => {
++    const flaky = await createWebhook(ctx, { events: ['counterparty.created'], url: 'https://down.example/hook' });
++    down.add(flaky.url);
++    await createCounterparty(ctx);
++    await dispatch();
++    assert.equal(ctx.app.events.unpublished().length, 1);
++
++    await ctx.app.inject({ method: 'PATCH', url: `/webhooks/${flaky.id}`, headers: ctx.headers, payload: { active: false } });
++    assert.deepEqual(await dispatch(), { events: 1, deliveries: 0, delivered: 0, failed: 0 });
++    assert.equal(ctx.app.events.unpublished().length, 0);
++  });
++
++  it('finishes a pending row left by a dead worker on that row and writes no second one', async () => {
++    const hook = await createWebhook(ctx, { events: ['counterparty.created'] });
++    await createCounterparty(ctx);
++    const [event] = ctx.app.events.unpublished();
++    ctx.app.repos.webhooks.createDelivery(hook.id, event!.id, event!.name);
++
++    assert.deepEqual(await dispatch(), { events: 1, deliveries: 1, delivered: 1, failed: 0 });
++    const rows = await deliveries(hook.id);
++    assert.deepEqual(rows.map((row) => [row.status, row.attempts]), [['delivered', 1]]);
++    assert.equal(ctx.app.events.unpublished().length, 0);
++  });
++
++  it('redelivers a republished event once to every active subscriber and replaces the earlier rows', async () => {
++    const first = await createWebhook(ctx, { events: ['counterparty.created'], url: 'https://a.example/hook' });
++    const second = await createWebhook(ctx, { events: ['counterparty.created'], url: 'https://b.example/hook' });
++    await createCounterparty(ctx);
++    await dispatch();
++    const [before] = await deliveries(first.id);
++    const eventId = before!.eventId;
++
++    const republished = await ctx.app.inject({ method: 'POST', url: `/events/${eventId}/republish`, headers: ctx.headers });
++    assert.equal(republished.statusCode, 200);
++    assert.deepEqual(await dispatch(), { events: 1, deliveries: 2, delivered: 2, failed: 0 });
++    assert.deepEqual(await dispatch(), { events: 0, deliveries: 0, delivered: 0, failed: 0 });
++
++    for (const hook of [first, second]) {
++      const rows = await deliveries(hook.id);
++      assert.equal(rows.length, 1);
++      assert.deepEqual([rows[0]?.status, rows[0]?.attempts], ['delivered', 1]);
++    }
++    assert.notEqual((await deliveries(first.id))[0]?.id, before!.id);
++    assert.equal(sent.length, 4);
++  });
++
++  it('keeps the ledger of other events untouched when one event is republished', async () => {
++    const hook = await createWebhook(ctx, { events: ['counterparty.created', 'account.created'] });
++    await createCounterparty(ctx);
++    await createAccount(ctx);
++    await dispatch();
++    const rows = await deliveries(hook.id);
++    assert.equal(rows.length, 2);
++
++    await ctx.app.inject({ method: 'POST', url: `/events/${rows[0]!.eventId}/republish`, headers: ctx.headers });
++    const remaining = await deliveries(hook.id);
++    assert.deepEqual(remaining.map((row) => row.eventId), [rows[1]!.eventId]);
++  });
++});

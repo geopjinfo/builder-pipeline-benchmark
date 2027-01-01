@@ -1,0 +1,519 @@
+diff --git a/docs/CONVENTIONS.md b/docs/CONVENTIONS.md
+index 2f4bab0..6ef07bf 100644
+--- a/docs/CONVENTIONS.md
++++ b/docs/CONVENTIONS.md
+@@ -65,7 +65,12 @@ A missing or unknown key is 401 before any permission check. The 401 body never
+   `idempotency_mismatch` (422). Keys are scoped per route.
+ - A check that decides whether a write may happen (a balance, an outstanding amount, a count) runs inside the same
+   transaction as the write, with `BEGIN IMMEDIATE`, so two parallel requests cannot both pass it.
+-- Deleting a row other rows point at is `has_dependents` (409) with the counts in `details`.
++- Deleting a row other rows point at is `has_dependents` (409) with the counts in `details`. The dependents are never
++  counted by hand: `assertNoDependents` in `src/core/delete-guard.ts` reads them from the schema (`foreign_key_list`),
++  so a table added later is guarded without more code. `details` maps each referencing table name to the number of its
++  rows that point at the id (a row naming the id through two keys counts once). Keys declared `ON DELETE CASCADE` are
++  not dependents: those rows go with the parent. The check runs inside the delete's transaction.
++- Deleting a transfer also deletes the two entries it created, in the same transaction.
+ 
+ ## 6. Reads and query budgets
+ 
+diff --git a/src/core/delete-guard.ts b/src/core/delete-guard.ts
+new file mode 100644
+index 0000000..d933a3d
+--- /dev/null
++++ b/src/core/delete-guard.ts
+@@ -0,0 +1,44 @@
++import { queryAll, queryOne, type Database } from './db.js';
++import { HasDependentsError } from '../shared/errors.js';
++
++export interface Reference {
++  table: string;
++  column: string;
++}
++
++function quote(identifier: string): string {
++  return `"${identifier.replace(/"/g, '""')}"`;
++}
++
++export function referencesTo(db: Database, table: string): Reference[] {
++  return queryAll<Reference>(
++    db,
++    `SELECT m.name AS "table", f."from" AS "column"
++     FROM sqlite_master m, pragma_foreign_key_list(m.name) f
++     WHERE m.type = 'table' AND f."table" = ? COLLATE NOCASE AND f.on_delete <> 'CASCADE'
++     ORDER BY m.name, f.id, f.seq`,
++    [table],
++  );
++}
++
++export function dependentsOf(db: Database, table: string, id: string): Record<string, number> {
++  const columnsByTable = new Map<string, string[]>();
++  for (const reference of referencesTo(db, table)) {
++    columnsByTable.set(reference.table, [...(columnsByTable.get(reference.table) ?? []), reference.column]);
++  }
++  const counts: Record<string, number> = {};
++  for (const [referencing, columns] of columnsByTable) {
++    const where = columns.map((column) => `${quote(column)} = ?`).join(' OR ');
++    const row = queryOne<{ count: number }>(db, `SELECT COUNT(*) AS count FROM ${quote(referencing)} WHERE ${where}`, columns.map(() => id));
++    const count = Number(row?.count ?? 0);
++    if (count > 0) counts[referencing] = count;
++  }
++  return counts;
++}
++
++export function assertNoDependents(db: Database, table: string, id: string, resource: string): void {
++  const dependents = dependentsOf(db, table, id);
++  if (Object.keys(dependents).length > 0) {
++    throw new HasDependentsError(resource, dependents);
++  }
++}
+diff --git a/src/modules/accounts/repository.ts b/src/modules/accounts/repository.ts
+index 3102fcd..52a89df 100644
+--- a/src/modules/accounts/repository.ts
++++ b/src/modules/accounts/repository.ts
+@@ -158,14 +158,6 @@ export class AccountRepository {
+     return Number(row?.count ?? 0);
+   }
+ 
+-  /** Rows in other tables that point at this account; a non-empty result blocks deletion. */
+-  dependents(id: string): Record<string, number> {
+-    const counts: Record<string, number> = {};
+-    const entries = queryOne<{ count: number }>(this.db, 'SELECT COUNT(*) AS count FROM entries WHERE account_id = ?', [id]);
+-    if (Number(entries?.count ?? 0) > 0) counts.entries = Number(entries?.count ?? 0);
+-    return counts;
+-  }
+-
+   balance(id: string): { balanceCents: number; entryCount: number } {
+     const row = queryOne<{ total: number | null; count: number }>(
+       this.db,
+diff --git a/src/modules/accounts/service.ts b/src/modules/accounts/service.ts
+index 70a5d76..e6035e4 100644
+--- a/src/modules/accounts/service.ts
++++ b/src/modules/accounts/service.ts
+@@ -1,8 +1,9 @@
+ import { transaction, type Database } from '../../core/db.js';
++import { assertNoDependents } from '../../core/delete-guard.js';
+ import type { Actor, AuditLog } from '../../core/audit.js';
+ import type { EventOutbox } from '../../core/events.js';
+ import type { Page, PageResult } from '../../core/schemas.js';
+-import { DuplicateNameError, HasDependentsError, NotFoundError } from '../../shared/errors.js';
++import { DuplicateNameError, NotFoundError } from '../../shared/errors.js';
+ import type { Clock } from '../../shared/clock.js';
+ import type { Repositories } from '../index.js';
+ import type { Account, AccountFilter } from './repository.js';
+@@ -79,11 +80,8 @@ export class AccountService {
+ 
+   delete(id: string, actor: Actor, requestId: string | null): void {
+     const existing = this.get(id);
+-    const dependents = this.deps.repos.accounts.dependents(id);
+-    if (Object.keys(dependents).length > 0) {
+-      throw new HasDependentsError('Account', dependents);
+-    }
+     transaction(this.deps.db, () => {
++      assertNoDependents(this.deps.db, 'accounts', id, 'Account');
+       this.deps.repos.accounts.delete(id);
+       this.deps.audit.record({ actor, action: 'account.deleted', entityType: 'account', entityId: id, before: existing, requestId });
+       this.deps.events.publish('account.deleted', 'account', id, { id });
+diff --git a/src/modules/categories/repository.ts b/src/modules/categories/repository.ts
+index 79dc920..56e7ec5 100644
+--- a/src/modules/categories/repository.ts
++++ b/src/modules/categories/repository.ts
+@@ -170,14 +170,4 @@ export class CategoryRepository {
+     return Number(row?.count ?? 0);
+   }
+ 
+-  /** Rows in other tables that point at this category; a non-empty result blocks deletion. */
+-  dependents(id: string): Record<string, number> {
+-    const counts: Record<string, number> = {};
+-    const budgets = queryOne<{ count: number }>(this.db, 'SELECT COUNT(*) AS count FROM budgets WHERE category_id = ?', [id]);
+-    if (Number(budgets?.count ?? 0) > 0) counts.budgets = Number(budgets?.count ?? 0);
+-    const children = queryOne<{ count: number }>(this.db, 'SELECT COUNT(*) AS count FROM categories WHERE parent_id = ?', [id]);
+-    if (Number(children?.count ?? 0) > 0) counts.children = Number(children?.count ?? 0);
+-    return counts;
+-  }
+-
+ }
+diff --git a/src/modules/categories/service.ts b/src/modules/categories/service.ts
+index b5038a0..11ffa98 100644
+--- a/src/modules/categories/service.ts
++++ b/src/modules/categories/service.ts
+@@ -1,4 +1,5 @@
+ import { transaction, type Database } from '../../core/db.js';
++import { assertNoDependents } from '../../core/delete-guard.js';
+ import type { Actor, AuditLog } from '../../core/audit.js';
+ import type { EventOutbox } from '../../core/events.js';
+ import type { Page, PageResult } from '../../core/schemas.js';
+@@ -77,11 +78,8 @@ export class CategoryService {
+ 
+   delete(id: string, actor: Actor, requestId: string | null): void {
+     const existing = this.get(id);
+-    const dependents = this.deps.repos.categories.dependents(id);
+-    if (Object.keys(dependents).length > 0) {
+-      throw new ConflictError('Category is still referenced and cannot be deleted', dependents);
+-    }
+     transaction(this.deps.db, () => {
++      assertNoDependents(this.deps.db, 'categories', id, 'Category');
+       this.deps.repos.categories.delete(id);
+     });
+   }
+diff --git a/src/modules/counterparties/repository.ts b/src/modules/counterparties/repository.ts
+index 03f7e96..dcb6f63 100644
+--- a/src/modules/counterparties/repository.ts
++++ b/src/modules/counterparties/repository.ts
+@@ -160,14 +160,4 @@ export class CounterpartyRepository {
+     return Number(row?.count ?? 0);
+   }
+ 
+-  /** Rows in other tables that point at this counterparty; a non-empty result blocks deletion. */
+-  dependents(id: string): Record<string, number> {
+-    const counts: Record<string, number> = {};
+-    const entries = queryOne<{ count: number }>(this.db, 'SELECT COUNT(*) AS count FROM entries WHERE counterparty_id = ?', [id]);
+-    if (Number(entries?.count ?? 0) > 0) counts.entries = Number(entries?.count ?? 0);
+-    const invoices = queryOne<{ count: number }>(this.db, 'SELECT COUNT(*) AS count FROM invoices WHERE counterparty_id = ?', [id]);
+-    if (Number(invoices?.count ?? 0) > 0) counts.invoices = Number(invoices?.count ?? 0);
+-    return counts;
+-  }
+-
+ }
+diff --git a/src/modules/counterparties/service.ts b/src/modules/counterparties/service.ts
+index eb68f9a..d7bb777 100644
+--- a/src/modules/counterparties/service.ts
++++ b/src/modules/counterparties/service.ts
+@@ -1,4 +1,5 @@
+ import { transaction, type Database } from '../../core/db.js';
++import { assertNoDependents } from '../../core/delete-guard.js';
+ import type { Actor, AuditLog } from '../../core/audit.js';
+ import type { EventOutbox } from '../../core/events.js';
+ import type { Page, PageResult } from '../../core/schemas.js';
+@@ -77,11 +78,8 @@ export class CounterpartyService {
+ 
+   delete(id: string, actor: Actor, requestId: string | null): void {
+     const existing = this.get(id);
+-    const dependents = this.deps.repos.counterparties.dependents(id);
+-    if (Object.keys(dependents).length > 0) {
+-      throw new ConflictError('Counterparty is still referenced and cannot be deleted', dependents);
+-    }
+     transaction(this.deps.db, () => {
++      assertNoDependents(this.deps.db, 'counterparties', id, 'Counterparty');
+       this.deps.repos.counterparties.delete(id);
+       this.deps.events.publish('counterparty.deleted', 'counterparty', id, { id });
+     });
+diff --git a/src/modules/invoices/repository.ts b/src/modules/invoices/repository.ts
+index cdf8d6d..f018623 100644
+--- a/src/modules/invoices/repository.ts
++++ b/src/modules/invoices/repository.ts
+@@ -187,14 +187,6 @@ export class InvoiceRepository {
+     return Number(row?.count ?? 0);
+   }
+ 
+-  /** Rows in other tables that point at this invoice; a non-empty result blocks deletion. */
+-  dependents(id: string): Record<string, number> {
+-    const counts: Record<string, number> = {};
+-    const payments = queryOne<{ count: number }>(this.db, 'SELECT COUNT(*) AS count FROM payments WHERE invoice_id = ?', [id]);
+-    if (Number(payments?.count ?? 0) > 0) counts.payments = Number(payments?.count ?? 0);
+-    return counts;
+-  }
+-
+   setStatus(id: string, status: Invoice['status'], paidAt: string | null): Invoice | undefined {
+     const existing = this.findById(id);
+     if (!existing) {
+diff --git a/src/modules/invoices/service.ts b/src/modules/invoices/service.ts
+index dfb04d3..e631d6e 100644
+--- a/src/modules/invoices/service.ts
++++ b/src/modules/invoices/service.ts
+@@ -1,4 +1,5 @@
+ import { transaction, type Database } from '../../core/db.js';
++import { assertNoDependents } from '../../core/delete-guard.js';
+ import type { Actor, AuditLog } from '../../core/audit.js';
+ import type { EventOutbox } from '../../core/events.js';
+ import type { Page, PageResult } from '../../core/schemas.js';
+@@ -89,11 +90,8 @@ export class InvoiceService {
+ 
+   delete(id: string, actor: Actor, requestId: string | null): void {
+     const existing = this.get(id);
+-    const dependents = this.deps.repos.invoices.dependents(id);
+-    if (Object.keys(dependents).length > 0) {
+-      throw new ConflictError('Invoice is still referenced and cannot be deleted', dependents);
+-    }
+     transaction(this.deps.db, () => {
++      assertNoDependents(this.deps.db, 'invoices', id, 'Invoice');
+       this.deps.repos.invoices.delete(id);
+       this.deps.audit.record({ actor, action: 'invoice.deleted', entityType: 'invoice', entityId: id, before: existing, requestId });
+       this.deps.events.publish('invoice.deleted', 'invoice', id, { id });
+diff --git a/src/modules/statements/service.ts b/src/modules/statements/service.ts
+index 7af2c56..04707e1 100644
+--- a/src/modules/statements/service.ts
++++ b/src/modules/statements/service.ts
+@@ -1,4 +1,5 @@
+ import { transaction, type Database } from '../../core/db.js';
++import { assertNoDependents } from '../../core/delete-guard.js';
+ import type { Actor, AuditLog } from '../../core/audit.js';
+ import type { EventOutbox } from '../../core/events.js';
+ import type { Page, PageResult } from '../../core/schemas.js';
+@@ -83,6 +84,7 @@ export class StatementService {
+     const existing = this.get(id);
+ 
+     transaction(this.deps.db, () => {
++      assertNoDependents(this.deps.db, 'statements', id, 'Statement');
+       this.deps.repos.statements.delete(id);
+       this.deps.audit.record({ actor, action: 'statement.deleted', entityType: 'statement', entityId: id, before: existing, requestId });
+     });
+diff --git a/src/modules/tags/repository.ts b/src/modules/tags/repository.ts
+index 5bf2282..fecc172 100644
+--- a/src/modules/tags/repository.ts
++++ b/src/modules/tags/repository.ts
+@@ -136,14 +136,6 @@ export class TagRepository {
+     return Number(row?.count ?? 0);
+   }
+ 
+-  /** Rows in other tables that point at this tag; a non-empty result blocks deletion. */
+-  dependents(id: string): Record<string, number> {
+-    const counts: Record<string, number> = {};
+-    const entries = queryOne<{ count: number }>(this.db, 'SELECT COUNT(*) AS count FROM entry_tags WHERE tag_id = ?', [id]);
+-    if (Number(entries?.count ?? 0) > 0) counts.entries = Number(entries?.count ?? 0);
+-    return counts;
+-  }
+-
+   attach(tagId: string, entryId: string): boolean {
+     const result = execute(this.db, 'INSERT OR IGNORE INTO entry_tags (entry_id, tag_id, tagged_at) VALUES (?, ?, ?)', [entryId, tagId, this.clock.now().toISOString()]);
+     return result.changes > 0;
+diff --git a/src/modules/tags/service.ts b/src/modules/tags/service.ts
+index 4879b46..d741c56 100644
+--- a/src/modules/tags/service.ts
++++ b/src/modules/tags/service.ts
+@@ -1,4 +1,5 @@
+ import { transaction, type Database } from '../../core/db.js';
++import { assertNoDependents } from '../../core/delete-guard.js';
+ import type { Actor, AuditLog } from '../../core/audit.js';
+ import type { EventOutbox } from '../../core/events.js';
+ import type { Page, PageResult } from '../../core/schemas.js';
+@@ -75,11 +76,8 @@ export class TagService {
+ 
+   delete(id: string, actor: Actor, requestId: string | null): void {
+     const existing = this.get(id);
+-    const dependents = this.deps.repos.tags.dependents(id);
+-    if (Object.keys(dependents).length > 0) {
+-      throw new ConflictError('Tag is still referenced and cannot be deleted', dependents);
+-    }
+     transaction(this.deps.db, () => {
++      assertNoDependents(this.deps.db, 'tags', id, 'Tag');
+       this.deps.repos.tags.delete(id);
+     });
+   }
+diff --git a/src/modules/transfers/service.ts b/src/modules/transfers/service.ts
+index fe444c6..61acd98 100644
+--- a/src/modules/transfers/service.ts
++++ b/src/modules/transfers/service.ts
+@@ -102,6 +102,9 @@ export class TransferService {
+ 
+     transaction(this.deps.db, () => {
+       this.deps.repos.transfers.delete(id);
++      for (const entryId of [existing.debitEntryId, existing.creditEntryId]) {
++        if (entryId) this.deps.repos.entries.delete(entryId);
++      }
+       this.deps.audit.record({ actor, action: 'transfer.deleted', entityType: 'transfer', entityId: id, before: existing, requestId });
+       this.deps.events.publish('transfer.deleted', 'transfer', id, { id });
+     });
+diff --git a/test/core/delete-guard.test.ts b/test/core/delete-guard.test.ts
+new file mode 100644
+index 0000000..597b272
+--- /dev/null
++++ b/test/core/delete-guard.test.ts
+@@ -0,0 +1,95 @@
++import assert from 'node:assert/strict';
++import { afterEach, beforeEach, describe, it } from 'node:test';
++import { dependentsOf, referencesTo } from '../../src/core/delete-guard.js';
++import { openMemoryDatabase, type Database } from '../../src/core/db.js';
++import { runMigrations } from '../../src/core/migrations.js';
++import {
++  createAccount, createCounterparty, createEntry, createPayment, createRecurringRule, createReconciliation,
++  createStatement, createTag, createTestApp, createTransfer, type TestContext,
++} from '../helpers.js';
++
++describe('referencesTo', () => {
++  let db: Database;
++
++  beforeEach(() => {
++    db = openMemoryDatabase();
++    runMigrations(db);
++  });
++
++  it('lists the foreign keys that point at a table', () => {
++    const tables = referencesTo(db, 'accounts').map((ref) => ref.table);
++    assert.deepEqual([...new Set(tables)].sort(), ['entries', 'payments', 'reconciliations', 'recurring_rules', 'statements', 'transfers']);
++    assert.equal(referencesTo(db, 'accounts').filter((ref) => ref.table === 'transfers').length, 2);
++  });
++
++  it('skips keys declared ON DELETE CASCADE', () => {
++    assert.deepEqual(referencesTo(db, 'webhooks'), []);
++    assert.deepEqual(referencesTo(db, 'entries'), []);
++  });
++
++  it('includes a self reference', () => {
++    assert.deepEqual(referencesTo(db, 'categories').map((ref) => ref.table).sort(), ['budgets', 'categories']);
++  });
++
++  it('follows a table added later', () => {
++    db.exec('CREATE TABLE later (id TEXT PRIMARY KEY, account_id TEXT REFERENCES accounts (id))');
++    assert.ok(referencesTo(db, 'accounts').some((ref) => ref.table === 'later' && ref.column === 'account_id'));
++  });
++});
++
++describe('dependentsOf', () => {
++  let ctx: TestContext;
++
++  beforeEach(async () => {
++    ctx = await createTestApp();
++  });
++
++  afterEach(async () => {
++    await ctx.close();
++  });
++
++  it('is empty when nothing points at the row', async () => {
++    const account = await createAccount(ctx);
++    assert.deepEqual(dependentsOf(ctx.db, 'accounts', account.id), {});
++  });
++
++  it('counts every referencing table, and a transfer once', async () => {
++    const account = await createAccount(ctx, { allowNegative: true });
++    const other = await createAccount(ctx, { allowNegative: true });
++    await createEntry(ctx, { accountId: account.id });
++    await createStatement(ctx, { accountId: account.id });
++    await createReconciliation(ctx, { accountId: account.id });
++    await createRecurringRule(ctx, { accountId: account.id });
++    await createTransfer(ctx, { fromAccountId: account.id, toAccountId: other.id });
++    await createTransfer(ctx, { fromAccountId: other.id, toAccountId: account.id });
++    await createPayment(ctx, { accountId: account.id });
++    const counts = dependentsOf(ctx.db, 'accounts', account.id);
++    assert.equal(counts.transfers, 2);
++    assert.equal(counts.statements, 1);
++    assert.equal(counts.reconciliations, 1);
++    assert.equal(counts.recurring_rules, 1);
++    assert.equal(counts.payments, 1);
++    assert.equal(counts.entries, 3);
++  });
++
++  it('counts a row that names the id through two keys once', async () => {
++    const account = await createAccount(ctx, { allowNegative: true });
++    const transfer = await createTransfer(ctx, { fromAccountId: account.id, toAccountId: (await createAccount(ctx)).id });
++    ctx.db.prepare('UPDATE transfers SET to_account_id = from_account_id WHERE id = ?').run(transfer.id);
++    assert.deepEqual(dependentsOf(ctx.db, 'transfers', transfer.id), {});
++    assert.equal(dependentsOf(ctx.db, 'accounts', account.id).transfers, 1);
++  });
++
++  it('ignores cascade children', async () => {
++    const tag = await createTag(ctx);
++    const entry = await createEntry(ctx);
++    await ctx.app.inject({ method: 'POST', url: `/tags/${tag.id}/entries/${entry.id}`, headers: ctx.headers });
++    assert.deepEqual(dependentsOf(ctx.db, 'entries', entry.id), {});
++  });
++
++  it('counts a counterparty used by a recurring rule', async () => {
++    const counterparty = await createCounterparty(ctx);
++    await createRecurringRule(ctx, { counterpartyId: counterparty.id });
++    assert.deepEqual(dependentsOf(ctx.db, 'counterparties', counterparty.id), { recurring_rules: 1 });
++  });
++});
+diff --git a/test/modules/delete-guard.test.ts b/test/modules/delete-guard.test.ts
+new file mode 100644
+index 0000000..1e9c262
+--- /dev/null
++++ b/test/modules/delete-guard.test.ts
+@@ -0,0 +1,97 @@
++import assert from 'node:assert/strict';
++import { afterEach, beforeEach, describe, it } from 'node:test';
++import {
++  createAccount, createCategory, createCounterparty, createEntry, createInvoice, createPayment, createReconciliation,
++  createRecurringRule, createStatement, createTag, createTestApp, createTransfer, createWebhook, type TestContext,
++} from '../helpers.js';
++
++describe('delete guard routes', () => {
++  let ctx: TestContext;
++
++  beforeEach(async () => {
++    ctx = await createTestApp();
++  });
++
++  afterEach(async () => {
++    await ctx.close();
++  });
++
++  const remove = (path: string) => ctx.app.inject({ method: 'DELETE', url: path, headers: ctx.headers });
++
++  async function assertBlocked(path: string, details: Record<string, number>): Promise<void> {
++    const response = await remove(path);
++    assert.equal(response.statusCode, 409);
++    assert.equal(response.json().error.code, 'has_dependents');
++    assert.deepEqual(response.json().error.details, details);
++  }
++
++  it('blocks an account under a statement, reconciliation, recurring rule and transfer', async () => {
++    const account = await createAccount(ctx);
++    await createStatement(ctx, { accountId: account.id });
++    await createReconciliation(ctx, { accountId: account.id });
++    await createRecurringRule(ctx, { accountId: account.id });
++    await createTransfer(ctx, { fromAccountId: account.id });
++    const details = JSON.parse((await remove(`/accounts/${account.id}`)).body).error.details;
++    assert.deepEqual(Object.keys(details).sort(), ['entries', 'recurring_rules', 'reconciliations', 'statements', 'transfers'].sort());
++  });
++
++  it('blocks an account under a payment', async () => {
++    const payment = await createPayment(ctx);
++    const response = await remove(`/accounts/${payment.accountId}`);
++    assert.equal(response.statusCode, 409);
++    assert.equal(response.json().error.details.payments, 1);
++  });
++
++  it('blocks a counterparty under a recurring rule', async () => {
++    const counterparty = await createCounterparty(ctx);
++    await createRecurringRule(ctx, { counterpartyId: counterparty.id });
++    await assertBlocked(`/counterparties/${counterparty.id}`, { recurring_rules: 1 });
++  });
++
++  it('blocks a statement under a reconciliation', async () => {
++    const account = await createAccount(ctx);
++    const statement = await createStatement(ctx, { accountId: account.id });
++    await createReconciliation(ctx, { accountId: account.id, statementId: statement.id });
++    await assertBlocked(`/statements/${statement.id}`, { reconciliations: 1 });
++  });
++
++  it('blocks an invoice under a payment and a category under a child', async () => {
++    const payment = await createPayment(ctx);
++    await assertBlocked(`/invoices/${payment.invoiceId}`, { payments: 1 });
++    const parent = await createCategory(ctx);
++    await createCategory(ctx, { parentId: parent.id });
++    await assertBlocked(`/categories/${parent.id}`, { categories: 1 });
++  });
++
++  it('blocks a tag that is attached to an entry', async () => {
++    const tag = await createTag(ctx);
++    const entry = await createEntry(ctx);
++    await ctx.app.inject({ method: 'POST', url: `/tags/${tag.id}/entries/${entry.id}`, headers: ctx.headers });
++    await assertBlocked(`/tags/${tag.id}`, { entry_tags: 1 });
++  });
++
++  it('deletes an unreferenced row', async () => {
++    const invoice = await createInvoice(ctx);
++    assert.equal((await remove(`/invoices/${invoice.id}`)).statusCode, 204);
++  });
++
++  it('deletes an entry with tags and a webhook with deliveries', async () => {
++    const tag = await createTag(ctx);
++    const entry = await createEntry(ctx);
++    await ctx.app.inject({ method: 'POST', url: `/tags/${tag.id}/entries/${entry.id}`, headers: ctx.headers });
++    assert.equal((await remove(`/entries/${entry.id}`)).statusCode, 204);
++    const webhook = await createWebhook(ctx);
++    ctx.db.prepare("INSERT INTO webhook_deliveries (id, webhook_id, event_id, event_name, status, attempts, created_at) VALUES ('d1', ?, 'e1', 'x.y', 'pending', 0, 'now')").run(webhook.id);
++    assert.equal((await remove(`/webhooks/${webhook.id}`)).statusCode, 204);
++  });
++
++  it('deleting a transfer removes its entries and restores the balances', async () => {
++    const transfer = await createTransfer(ctx);
++    const balance = async (id: string) => (await ctx.app.inject({ method: 'GET', url: `/accounts/${id}/balance`, headers: ctx.headers })).json();
++    assert.equal((await balance(transfer.fromAccountId)).balanceCents, -2500);
++    assert.equal((await remove(`/transfers/${transfer.id}`)).statusCode, 204);
++    assert.deepEqual([(await balance(transfer.fromAccountId)).entryCount, (await balance(transfer.toAccountId)).entryCount], [0, 0]);
++    assert.equal((await remove(`/accounts/${transfer.fromAccountId}`)).statusCode, 204);
++    assert.equal((await remove(`/accounts/${transfer.toAccountId}`)).statusCode, 204);
++  });
++});

@@ -1,0 +1,760 @@
+diff --git a/README.md b/README.md
+index 472eb39..09ff1b3 100644
+--- a/README.md
++++ b/README.md
+@@ -101,6 +101,7 @@ npm run ledger -- payments list --status pending --limit 5
+ # reports straight from the database file
+ npm run report -- monthly --db data/ledger.db
+ npm run report -- aging --as-of 2024-06-30 --format csv
++npm run report -- cashflow --currency EUR   # converts every entry at its own day's rate; mixed currencies need --currency
+ npm run report -- budgets --format text
+ 
+ # operations
+diff --git a/docs/ERROR_CODES.md b/docs/ERROR_CODES.md
+index 58c93bf..5788b27 100644
+--- a/docs/ERROR_CODES.md
++++ b/docs/ERROR_CODES.md
+@@ -17,6 +17,7 @@ a new code is added there first.
+ | `invalid_transition` | 409 | The state machine does not allow the move | `{ resource, from, to }` |
+ | `period_overlap` | 409 | A statement period overlaps another of the same account | `{ resource, overlappingId }` |
+ | `currency_mismatch` | 422 | Two sides of a movement are in different currencies | `{ left, right }` |
++| `exchange_rate_missing` | 422 | An amount cannot be converted: no rate on or before its day in either direction (budget usage, budgets report, cashflow report) | `{ from, to, asOf }` |
+ | `insufficient_funds` | 422 | A strict account would go negative | `{ accountId, balanceCents, amountCents }` |
+ | `amount_exceeds_balance` | 422 | A payment is larger than what the invoice still owes | `{ remainingCents, amountCents }` |
+ | `idempotency_mismatch` | 422 | The Idempotency-Key was used with another body | `{ key }` |
+diff --git a/src/core/exchange.ts b/src/core/exchange.ts
+new file mode 100644
+index 0000000..17fb24b
+--- /dev/null
++++ b/src/core/exchange.ts
+@@ -0,0 +1,85 @@
++import type { Database } from './db.js';
++import { queryAll, queryOne } from './db.js';
++import { ExchangeRateMissingError } from '../shared/errors.js';
++
++export interface ResolvedRate {
++  /** Micro-units: 1 `from` = rateMicros / 1,000,000 `to`. */
++  rateMicros: number;
++  /** The day of the stored quote that served. */
++  rateAsOf: string;
++  /** True when the stored quote was to->from and was inverted. */
++  inverse: boolean;
++}
++
++interface RateRow {
++  as_of: string;
++  rate_micros: number;
++}
++
++const find = (db: Database, base: string, quote: string, asOf: string): RateRow | undefined =>
++  queryOne<RateRow>(db, 'SELECT as_of, rate_micros FROM exchange_rates WHERE base = ? AND quote = ? AND as_of <= ? ORDER BY as_of DESC LIMIT 1', [base, quote, asOf]);
++
++/**
++ * The rate to turn `from` into `to` on `asOf`: the most recent stored quote on or before that day, in either direction.
++ * A stored to->from quote serves inverted (Math.round(1e12 / micros)). On the same day the stored from->to quote wins.
++ */
++export function resolveRate(db: Database, from: string, to: string, asOf: string): ResolvedRate | undefined {
++  const direct = find(db, from, to, asOf);
++  const reverse = find(db, to, from, asOf);
++  if (direct && (!reverse || direct.as_of >= reverse.as_of)) {
++    return { rateMicros: Number(direct.rate_micros), rateAsOf: direct.as_of, inverse: false };
++  }
++  if (reverse) {
++    return { rateMicros: Math.round(1_000_000_000_000 / Number(reverse.rate_micros)), rateAsOf: reverse.as_of, inverse: true };
++  }
++  return undefined;
++}
++
++export function applyRate(amountCents: number, rateMicros: number): number {
++  return Math.round((amountCents * rateMicros) / 1_000_000);
++}
++
++/** A per-call cache of resolved rates, keyed by pair and day. Returns undefined when no rate serves. */
++export function rateResolver(db: Database): (from: string, to: string, asOf: string) => ResolvedRate | undefined {
++  const cache = new Map<string, ResolvedRate | undefined>();
++  return (from, to, asOf) => {
++    const key = `${from}>${to}@${asOf}`;
++    if (!cache.has(key)) {
++      cache.set(key, resolveRate(db, from, to, asOf));
++    }
++    return cache.get(key);
++  };
++}
++
++/** `amountCents` in `from` converted into `to` at the rate of `asOf`; the same currency needs no rate. Throws ExchangeRateMissingError. */
++export function convertAt(resolve: ReturnType<typeof rateResolver>, amountCents: number, from: string, to: string, asOf: string): number {
++  if (from === to) {
++    return amountCents;
++  }
++  const rate = resolve(from, to, asOf);
++  if (!rate) {
++    throw new ExchangeRateMissingError(from, to, asOf);
++  }
++  return applyRate(amountCents, rate.rateMicros);
++}
++
++/**
++ * Spend of a category inside a window, in `currency`: the negative entries whose category name matches, each converted at
++ * the rate of its own day (first 10 characters of occurred_at). Shared by budget usage and the budgets report.
++ */
++export function convertedSpend(db: Database, categoryName: string, window: { from: string; to: string }, currency: string): number {
++  const rows = queryAll<{ amount_cents: number; occurred_at: string; currency: string }>(
++    db,
++    `SELECT e.amount_cents, e.occurred_at, a.currency
++     FROM entries e JOIN accounts a ON a.id = e.account_id
++     WHERE e.category = ? AND e.amount_cents < 0 AND e.occurred_at >= ? AND e.occurred_at <= ?
++     ORDER BY e.occurred_at, e.id`,
++    [categoryName, window.from, window.to],
++  );
++  const resolve = rateResolver(db);
++  let total = 0;
++  for (const row of rows) {
++    total += convertAt(resolve, Number(row.amount_cents), row.currency, currency, row.occurred_at.slice(0, 10));
++  }
++  return -total;
++}
+diff --git a/src/modules/budgets/repository.ts b/src/modules/budgets/repository.ts
+index e87dde2..9359362 100644
+--- a/src/modules/budgets/repository.ts
++++ b/src/modules/budgets/repository.ts
+@@ -1,4 +1,5 @@
+ import { randomUUID } from 'node:crypto';
++import { convertedSpend } from '../../core/exchange.js';
+ import { execute, queryAll, queryOne, type Database } from '../../core/db.js';
+ import type { Page, PageResult } from '../../core/schemas.js';
+ import type { CreateBudgetInput, UpdateBudgetInput } from './schema.js';
+@@ -179,14 +180,9 @@ export class BudgetRepository {
+     return Number(row?.count ?? 0);
+   }
+ 
+-  /** Spend of a category inside a window: the negative entries whose category name matches. */
+-  spent(categoryName: string, window: PeriodWindow): number {
+-    const row = queryOne<{ total: number | null }>(
+-      this.db,
+-      'SELECT SUM(amount_cents) AS total FROM entries WHERE category = ? AND amount_cents < 0 AND occurred_at >= ? AND occurred_at <= ?',
+-      [categoryName, window.from, window.to],
+-    );
+-    return -Number(row?.total ?? 0);
++  /** Spend of a category inside a window, converted into `currency` per entry (see core/exchange.ts). */
++  spent(categoryName: string, window: PeriodWindow, currency: string): number {
++    return convertedSpend(this.db, categoryName, window, currency);
+   }
+ 
+ }
+diff --git a/src/modules/budgets/service.ts b/src/modules/budgets/service.ts
+index be1114d..d38662f 100644
+--- a/src/modules/budgets/service.ts
++++ b/src/modules/budgets/service.ts
+@@ -108,7 +108,7 @@ export class BudgetService {
+       throw new NotFoundError('Category', budget.categoryId);
+     }
+     const window = periodWindow(budget.startsOn, budget.period, asOf);
+-    const spentCents = this.deps.repos.budgets.spent(category.name, window);
++    const spentCents = this.deps.repos.budgets.spent(category.name, window, budget.currency);
+     return {
+       budgetId: budget.id,
+       period: window,
+diff --git a/src/modules/exchange-rates/service.ts b/src/modules/exchange-rates/service.ts
+index 6a2f9da..989c604 100644
+--- a/src/modules/exchange-rates/service.ts
++++ b/src/modules/exchange-rates/service.ts
+@@ -1,4 +1,5 @@
+ import { transaction, type Database } from '../../core/db.js';
++import { applyRate, resolveRate } from '../../core/exchange.js';
+ import type { Actor, AuditLog } from '../../core/audit.js';
+ import type { EventOutbox } from '../../core/events.js';
+ import type { Page, PageResult } from '../../core/schemas.js';
+@@ -100,11 +101,11 @@ export class ExchangeRateService {
+     if (from === to) {
+       return { from, to, asOf, rateAsOf: asOf, rateMicros: 1_000_000, amountCents, convertedCents: amountCents };
+     }
+-    const rate = this.deps.repos.exchangeRates.latest(from, to, asOf);
++    const rate = resolveRate(this.deps.db, from, to, asOf);
+     if (!rate) {
+       throw new NotFoundError('ExchangeRate', `${from}/${to}@${asOf}`);
+     }
+-    const convertedCents = Math.round((amountCents * rate.rateMicros) / 1_000_000);
+-    return { from, to, asOf, rateAsOf: rate.asOf, rateMicros: rate.rateMicros, amountCents, convertedCents };
++    const convertedCents = applyRate(amountCents, rate.rateMicros);
++    return { from, to, asOf, rateAsOf: rate.rateAsOf, rateMicros: rate.rateMicros, amountCents, convertedCents };
+   }
+ }
+diff --git a/src/modules/index.ts b/src/modules/index.ts
+index 25de804..c5561c2 100644
+--- a/src/modules/index.ts
++++ b/src/modules/index.ts
+@@ -20,6 +20,7 @@ import { migration as statementsMigration, StatementRepository, StatementService
+ import { migration as exchangeRatesMigration, ExchangeRateRepository, ExchangeRateService, registerExchangeRateRoutes } from './exchange-rates/index.js';
+ import { migration as reconciliationsMigration, ReconciliationRepository, ReconciliationService, registerReconciliationRoutes } from './reconciliations/index.js';
+ import { migration as transfersMigration, TransferRepository, TransferService, registerTransferRoutes } from './transfers/index.js';
++import { anchorDayMigration as recurringRulesAnchorMigration } from './recurring-rules/migration.js';
+ import { migration as recurringRulesMigration, RecurringRuleRepository, RecurringRuleService, registerRecurringRuleRoutes } from './recurring-rules/index.js';
+ import { migration as webhooksMigration, WebhookRepository, WebhookService, registerWebhookRoutes } from './webhooks/index.js';
+ import { migration as attachmentsMigration, AttachmentRepository, AttachmentService, registerAttachmentRoutes } from './attachments/index.js';
+@@ -46,6 +47,7 @@ export const moduleMigrations: Migration[] = [
+   reconciliationsMigration,
+   transfersMigration,
+   recurringRulesMigration,
++  recurringRulesAnchorMigration,
+   webhooksMigration,
+   attachmentsMigration,
+   notesMigration,
+diff --git a/src/modules/recurring-rules/cadence.ts b/src/modules/recurring-rules/cadence.ts
+index 5a815a0..6a394e1 100644
+--- a/src/modules/recurring-rules/cadence.ts
++++ b/src/modules/recurring-rules/cadence.ts
+@@ -1,7 +1,10 @@
+ import type { RecurringRuleCadence } from './schema.js';
+ 
+-/** The date after `date` on the cadence. Monthly clamps the day to the last day of the month. */
+-export function nextOccurrence(date: string, cadence: RecurringRuleCadence): string {
++/**
++ * The date after `date` on the cadence. Monthly runs on `anchorDay` (default: the day of `date`), clamped to the last day
++ * of a short month, so the rule returns to its own day the month after.
++ */
++export function nextOccurrence(date: string, cadence: RecurringRuleCadence, anchorDay?: number): string {
+   const [y, m, d] = date.split('-').map(Number) as [number, number, number];
+   if (cadence === 'daily' || cadence === 'weekly') {
+     const t = new Date(Date.UTC(y, m - 1, d));
+@@ -10,6 +13,6 @@ export function nextOccurrence(date: string, cadence: RecurringRuleCadence): str
+   }
+   const first = new Date(Date.UTC(y, m, 1));
+   const lastDay = new Date(Date.UTC(first.getUTCFullYear(), first.getUTCMonth() + 1, 0)).getUTCDate();
+-  first.setUTCDate(Math.min(d, lastDay));
++  first.setUTCDate(Math.min(anchorDay ?? d, lastDay));
+   return first.toISOString().slice(0, 10);
+ }
+diff --git a/src/modules/recurring-rules/migration.ts b/src/modules/recurring-rules/migration.ts
+index 5d7907e..e4fac94 100644
+--- a/src/modules/recurring-rules/migration.ts
++++ b/src/modules/recurring-rules/migration.ts
+@@ -24,3 +24,13 @@ export const migration: Migration = {
+     CREATE INDEX recurring_rules_counterparty_id_idx ON recurring_rules (counterparty_id);
+   `,
+ };
++
++/** The day of month a monthly rule keeps; internal, not part of the API. Backfilled from the next run date. */
++export const anchorDayMigration: Migration = {
++  version: 19,
++  name: 'add_recurring_rules_anchor_day',
++  up: `
++    ALTER TABLE recurring_rules ADD COLUMN anchor_day INTEGER;
++    UPDATE recurring_rules SET anchor_day = CAST(substr(next_run_on, 9, 2) AS INTEGER);
++  `,
++};
+diff --git a/src/modules/recurring-rules/repository.ts b/src/modules/recurring-rules/repository.ts
+index 169e2fd..6a5471a 100644
+--- a/src/modules/recurring-rules/repository.ts
++++ b/src/modules/recurring-rules/repository.ts
+@@ -45,6 +45,11 @@ export interface RecurringRuleFilter {
+ 
+ const columns = 'id, account_id, amount_cents, category, memo, cadence, next_run_on, counterparty_id, active, last_run_on, run_count, created_at, updated_at';
+ 
++/** The day of month of an ISO date. */
++function dayOf(date: string): number {
++  return Number(date.slice(8, 10));
++}
++
+ function toRecurringRule(row: RecurringRuleRow): RecurringRule {
+   return {
+     id: row.id,
+@@ -105,7 +110,7 @@ export class RecurringRuleRepository {
+       createdAt: now,
+       updatedAt: now,
+     };
+-    execute(this.db, `INSERT INTO recurring_rules (${columns}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, [
++    execute(this.db, `INSERT INTO recurring_rules (${columns}, anchor_day) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, [
+       recurringRule.id,
+       recurringRule.accountId,
+       recurringRule.amountCents,
+@@ -119,6 +124,7 @@ export class RecurringRuleRepository {
+       recurringRule.runCount,
+       recurringRule.createdAt,
+       recurringRule.updatedAt,
++      dayOf(recurringRule.nextRunOn),
+     ]);
+     return recurringRule;
+   }
+@@ -170,7 +176,7 @@ export class RecurringRuleRepository {
+       active: input.active ?? existing.active,
+       updatedAt: this.clock.now().toISOString(),
+     };
+-    execute(this.db, 'UPDATE recurring_rules SET account_id = ?, amount_cents = ?, category = ?, memo = ?, cadence = ?, next_run_on = ?, counterparty_id = ?, active = ?, updated_at = ? WHERE id = ?', [
++    execute(this.db, 'UPDATE recurring_rules SET account_id = ?, amount_cents = ?, category = ?, memo = ?, cadence = ?, next_run_on = ?, counterparty_id = ?, active = ?, updated_at = ?, anchor_day = ? WHERE id = ?', [
+       next.accountId,
+       next.amountCents,
+       next.category,
+@@ -180,11 +186,18 @@ export class RecurringRuleRepository {
+       next.counterpartyId,
+       next.active ? 1 : 0,
+       next.updatedAt,
++      input.nextRunOn === undefined ? this.anchorDay(id) : dayOf(next.nextRunOn),
+       id,
+     ]);
+     return next;
+   }
+ 
++  /** The day of month a monthly rule keeps (set when the next run date is set); not part of the public rule. */
++  anchorDay(id: string): number {
++    const row = queryOne<{ anchor_day: number | null; next_run_on: string }>(this.db, 'SELECT anchor_day, next_run_on FROM recurring_rules WHERE id = ?', [id]);
++    return row?.anchor_day == null ? dayOf(row?.next_run_on ?? '0000-00-01') : Number(row.anchor_day);
++  }
++
+   delete(id: string): boolean {
+     const result = execute(this.db, 'DELETE FROM recurring_rules WHERE id = ?', [id]);
+     return result.changes > 0;
+diff --git a/src/modules/recurring-rules/service.ts b/src/modules/recurring-rules/service.ts
+index d2f8ad1..d9613f9 100644
+--- a/src/modules/recurring-rules/service.ts
++++ b/src/modules/recurring-rules/service.ts
+@@ -121,6 +121,7 @@ export class RecurringRuleService {
+    */
+   materialize(id: string, asOf: string, actor: Actor, requestId: string | null): MaterializeResult {
+     let rule = this.get(id);
++    const anchorDay = this.deps.repos.recurringRules.anchorDay(id);
+     let created = 0;
+     while (rule.active && rule.nextRunOn <= asOf) {
+       const current = rule;
+@@ -133,7 +134,7 @@ export class RecurringRuleService {
+           occurredAt: current.nextRunOn,
+           counterpartyId: current.counterpartyId,
+         });
+-        const advanced = this.deps.repos.recurringRules.advance(current.id, nextOccurrence(current.nextRunOn, current.cadence), current.nextRunOn);
++        const advanced = this.deps.repos.recurringRules.advance(current.id, nextOccurrence(current.nextRunOn, current.cadence, anchorDay), current.nextRunOn);
+         if (!advanced) {
+           throw new NotFoundError('RecurringRule', current.id);
+         }
+diff --git a/src/report/args.ts b/src/report/args.ts
+index d78db5f..d63627c 100644
+--- a/src/report/args.ts
++++ b/src/report/args.ts
+@@ -124,7 +124,7 @@ export function usage(): string {
+     '  --from <YYYY-MM>    First month to include',
+     '  --to <YYYY-MM>      Last month to include',
+     '  --limit, -n <n>     Maximum rows for the accounts report (default: 10)',
+-    '  --currency <code>   Only include accounts in this currency',
++    '  --currency <code>   Accounts: only this currency. Cashflow: convert every entry into it at its own day\'s rate',
+     '  --as-of <date>      Reference date for aging and budgets (default: today)',
+     '  --help, -h          Show this help',
+   ].join('\n');
+diff --git a/src/report/cli.ts b/src/report/cli.ts
+index 1ca2b6d..093e77e 100644
+--- a/src/report/cli.ts
++++ b/src/report/cli.ts
+@@ -48,7 +48,7 @@ export function buildReport(db: DatabaseSync, options: ReportOptions, clock: Clo
+     case 'budgets':
+       return { kind: 'budgets', meta, rows: budgetVsActual(db, meta.asOf ?? clock.now().toISOString().slice(0, 10)) };
+     case 'cashflow':
+-      return { kind: 'cashflow', meta, rows: cashflow(db, range) };
++      return { kind: 'cashflow', meta, rows: cashflow(db, range, options.currency) };
+     case 'counterparties':
+       return { kind: 'counterparties', meta, rows: counterpartyBalances(db, options.limit) };
+     default: {
+diff --git a/src/report/finance-queries.ts b/src/report/finance-queries.ts
+index ffcc2d8..601176e 100644
+--- a/src/report/finance-queries.ts
++++ b/src/report/finance-queries.ts
+@@ -1,4 +1,5 @@
+ import type { DatabaseSync } from 'node:sqlite';
++import { convertAt, convertedSpend, rateResolver } from '../core/exchange.js';
+ 
+ /** Reports over the finance modules: invoice aging, budget against actual, cash flow and counterparty balances. */
+ 
+@@ -149,13 +150,11 @@ export function budgetVsActual(db: DatabaseSync, asOf: string): BudgetActualRow[
+        ORDER BY c.name, b.starts_on`,
+     )
+     .all() as Array<{ id: string; period: string; currency: string; amount_cents: number; starts_on: string; ends_on: string | null; category: string }>;
+-  const spent = db.prepare('SELECT COALESCE(-SUM(amount_cents), 0) AS spent FROM entries WHERE category = ? AND amount_cents < 0 AND occurred_at >= ? AND occurred_at <= ?');
+   return budgets
+     .filter((b) => b.ends_on === null || b.ends_on >= asOf)
+     .map((b) => {
+       const window = budgetWindow(b.starts_on, b.period, asOf);
+-      const row = spent.get(b.category, window.from, window.to) as { spent: number };
+-      const spentCents = Number(row.spent);
++      const spentCents = convertedSpend(db, b.category, window, b.currency);
+       return {
+         budgetId: b.id,
+         category: b.category,
+@@ -171,41 +170,74 @@ export function budgetVsActual(db: DatabaseSync, asOf: string): BudgetActualRow[
+     });
+ }
+ 
+-/** Cash flow per month across all accounts. Transfers are shown apart and excluded from inflow and outflow. */
+-export function cashflow(db: DatabaseSync, range: { from?: string; to?: string } = {}): CashflowRow[] {
++/**
++ * Cash flow per month across all accounts. Transfers are shown apart and excluded from inflow and outflow.
++ * With `currency` every entry (the opening balance included) is converted at the rate of its own day; without it the
++ * accounts with entries in the range must share one currency.
++ */
++export function cashflow(db: DatabaseSync, range: { from?: string; to?: string } = {}, currency?: string): CashflowRow[] {
+   const conditions: string[] = [];
+   const params: unknown[] = [];
+   if (range.from) {
+-    conditions.push('occurred_at >= ?');
++    conditions.push('e.occurred_at >= ?');
+     params.push(`${range.from}-01`);
+   }
+   if (range.to) {
+-    conditions.push('substr(occurred_at, 1, 7) <= ?');
++    conditions.push('substr(e.occurred_at, 1, 7) <= ?');
+     params.push(range.to);
+   }
+   const where = conditions.length > 0 ? ` WHERE ${conditions.join(' AND ')}` : '';
+-  const opening = range.from
+-    ? Number((db.prepare('SELECT COALESCE(SUM(amount_cents), 0) AS total FROM entries WHERE occurred_at < ?').get(`${range.from}-01`) as { total: number }).total)
+-    : 0;
+-  const rows = db
+-    .prepare(
+-      `SELECT substr(occurred_at, 1, 7) AS month,
+-              COALESCE(SUM(CASE WHEN category <> 'transfer' AND amount_cents > 0 THEN amount_cents ELSE 0 END), 0) AS inflow,
+-              COALESCE(SUM(CASE WHEN category <> 'transfer' AND amount_cents < 0 THEN -amount_cents ELSE 0 END), 0) AS outflow,
+-              COALESCE(SUM(CASE WHEN category = 'transfer' THEN ABS(amount_cents) ELSE 0 END), 0) / 2 AS transfers,
+-              COALESCE(SUM(amount_cents), 0) AS net
+-       FROM entries${where}
+-       GROUP BY month
+-       ORDER BY month`,
+-    )
+-    .all(...(params as never[])) as Array<{ month: string; inflow: number; outflow: number; transfers: number; net: number }>;
++  const entries = db
++    .prepare(`SELECT e.category, e.amount_cents, e.occurred_at, a.currency FROM entries e JOIN accounts a ON a.id = e.account_id${where}`)
++    .all(...(params as never[])) as unknown as EntryMoney[];
++  if (currency === undefined) {
++    const currencies = [...new Set(entries.map((entry) => entry.currency))].sort();
++    if (currencies.length > 1) {
++      throw new Error(`mixed currencies (${currencies.join(', ')}): pass --currency ...`);
++    }
++  }
++  const resolve = rateResolver(db);
++  const convert = (entry: EntryMoney): number =>
++    currency === undefined ? Number(entry.amount_cents) : convertAt(resolve, Number(entry.amount_cents), entry.currency, currency, entry.occurred_at.slice(0, 10));
++  let opening = 0;
++  if (range.from) {
++    const before = db
++      .prepare('SELECT e.category, e.amount_cents, e.occurred_at, a.currency FROM entries e JOIN accounts a ON a.id = e.account_id WHERE e.occurred_at < ?')
++      .all(`${range.from}-01`) as unknown as EntryMoney[];
++    for (const entry of before) {
++      opening += convert(entry);
++    }
++  }
++  const months = new Map<string, { inflow: number; outflow: number; transferAbs: number; net: number }>();
++  for (const entry of entries) {
++    const amount = convert(entry);
++    const month = entry.occurred_at.slice(0, 7);
++    const bucket = months.get(month) ?? { inflow: 0, outflow: 0, transferAbs: 0, net: 0 };
++    if (entry.category === 'transfer') {
++      bucket.transferAbs += Math.abs(amount);
++    } else if (amount > 0) {
++      bucket.inflow += amount;
++    } else if (amount < 0) {
++      bucket.outflow += -amount;
++    }
++    bucket.net += amount;
++    months.set(month, bucket);
++  }
+   let closing = opening;
+-  return rows.map((row) => {
+-    closing += Number(row.net);
+-    return { month: row.month, inflowCents: Number(row.inflow), outflowCents: Number(row.outflow), transfersCents: Number(row.transfers), netCents: Number(row.net), closingCents: closing };
++  return [...months.keys()].sort().map((month) => {
++    const row = months.get(month)!;
++    closing += row.net;
++    return { month, inflowCents: row.inflow, outflowCents: row.outflow, transfersCents: Math.trunc(row.transferAbs / 2), netCents: row.net, closingCents: closing };
+   });
+ }
+ 
++interface EntryMoney {
++  category: string;
++  amount_cents: number;
++  occurred_at: string;
++  currency: string;
++}
++
+ /** Per counterparty: invoiced, paid, outstanding and the number of entries that name it. */
+ export function counterpartyBalances(db: DatabaseSync, limit: number): CounterpartyBalanceRow[] {
+   const rows = db
+diff --git a/src/shared/errors.ts b/src/shared/errors.ts
+index cc01fe8..3e61701 100644
+--- a/src/shared/errors.ts
++++ b/src/shared/errors.ts
+@@ -14,6 +14,7 @@ export const errorCatalogue = {
+   invalid_transition: { status: 409, meaning: 'The state machine does not allow this transition' },
+   period_overlap: { status: 409, meaning: 'A period-bound resource overlaps an existing one' },
+   currency_mismatch: { status: 422, meaning: 'The currencies of the two sides differ' },
++  exchange_rate_missing: { status: 422, meaning: 'No exchange rate on or before the day serves the conversion' },
+   insufficient_funds: { status: 422, meaning: 'The account would go below its allowed balance' },
+   amount_exceeds_balance: { status: 422, meaning: 'A payment exceeds what is still owed' },
+   idempotency_mismatch: { status: 422, meaning: 'The Idempotency-Key was used with a different body' },
+@@ -119,6 +120,12 @@ export class PeriodOverlapError extends AppError {
+   }
+ }
+ 
++export class ExchangeRateMissingError extends AppError {
++  constructor(from: string, to: string, asOf: string) {
++    super('exchange_rate_missing', `exchange rate ${from}/${to} missing for ${asOf}`, { from, to, asOf });
++  }
++}
++
+ export class CurrencyMismatchError extends AppError {
+   constructor(left: string, right: string) {
+     super('currency_mismatch', `currencies differ: ${left} and ${right}`, { left, right });
+diff --git a/tasks/finance-figures.md b/tasks/finance-figures.md
+new file mode 100644
+index 0000000..f3f2403
+--- /dev/null
++++ b/tasks/finance-figures.md
+@@ -0,0 +1,22 @@
++# finance-figures — build board
++
++_Started: 2026-12-23 · Track: FIX · Brief: four finance figures (rent day anchor, budget currency, inverse convert, cashflow currency) · Plan: none (FIX: the brief's blocker list) · State: .pipeline/finance-figures/state.md_
++
++<!-- phase:status start -->
++| Phase | Seat | Status | Artifact | Verdict |
++|---|---|---|---|---|
++| P2 Code | module-builder | IN-PROGRESS | — | — |
++<!-- phase:status end -->
++
++<!-- progress:auto start -->
++(computed by the board-progress script — never hand-edited)
++<!-- progress:auto end -->
++
++## P2 — Code
++
++| # | Task | Cites | Status | Test-seed / evidence | Notes |
++|---|------|-------|--------|----------------------|-------|
++| FIX-1 | Monthly rule keeps its anchor day (stored anchor_day, reset on nextRunOn change) | brief §1 | DONE | test/modules/recurring-rules.test.ts; full run 439/439 | |
++| FIX-2 | Budget usage + budgets report convert entries to budget currency; exchange_rate_missing 422 | brief §2 | DONE | test/report/finance.test.ts; full run 439/439 | |
++| FIX-3 | convert uses inverse rate; most recent day wins, stored direction on ties | brief §3 | DONE | test/modules/exchange-rates.test.ts; full run 439/439 | |
++| FIX-4 | cashflow --currency conversion; mixed-currency refusal; usage text | brief §4 | DONE | test/report/finance.test.ts, test/report/cli.test.ts; full run 439/439 | |
+diff --git a/test/modules/exchange-rates.test.ts b/test/modules/exchange-rates.test.ts
+index a6cd91b..629b1b1 100644
+--- a/test/modules/exchange-rates.test.ts
++++ b/test/modules/exchange-rates.test.ts
+@@ -109,8 +109,32 @@ describe('exchange-rates routes', () => {
+     await createExchangeRate(ctx, { base: 'USD', quote: 'EUR', rateMicros: 930000, asOf: '2024-06-10' });
+     const response = await ctx.app.inject({ method: 'GET', url: '/exchange-rates/convert?from=USD&to=EUR&amountCents=10000&asOf=2024-06-05', headers: ctx.headers });
+     assert.deepEqual(response.json(), { from: 'USD', to: 'EUR', asOf: '2024-06-05', rateAsOf: '2024-06-01', rateMicros: 920000, amountCents: 10000, convertedCents: 9200 });
+-    const missing = await ctx.app.inject({ method: 'GET', url: '/exchange-rates/convert?from=EUR&to=USD&amountCents=10000', headers: ctx.headers });
++    const missing = await ctx.app.inject({ method: 'GET', url: '/exchange-rates/convert?from=EUR&to=USD&amountCents=10000&asOf=2024-05-31', headers: ctx.headers });
+     assert.equal(missing.statusCode, 404);
++    const noPair = await ctx.app.inject({ method: 'GET', url: '/exchange-rates/convert?from=GBP&to=USD&amountCents=10000', headers: ctx.headers });
++    assert.equal(noPair.statusCode, 404);
++  });
++
++  it('converts in the reverse direction with the inverted rate and the stored rate day', async () => {
++    await createExchangeRate(ctx, { base: 'USD', quote: 'EUR', rateMicros: 920000, asOf: '2024-06-01' });
++    const response = await ctx.app.inject({ method: 'GET', url: '/exchange-rates/convert?from=EUR&to=USD&amountCents=10000&asOf=2024-06-15', headers: ctx.headers });
++    assert.deepEqual(response.json(), { from: 'EUR', to: 'USD', asOf: '2024-06-15', rateAsOf: '2024-06-01', rateMicros: 1086957, amountCents: 10000, convertedCents: 10870 });
++  });
++
++  it('prefers the most recent day across directions and the stored direction on a tie', async () => {
++    await createExchangeRate(ctx, { base: 'USD', quote: 'EUR', rateMicros: 920000, asOf: '2024-06-01' });
++    await createExchangeRate(ctx, { base: 'EUR', quote: 'USD', rateMicros: 1100000, asOf: '2024-06-05' });
++    const newer = await ctx.app.inject({ method: 'GET', url: '/exchange-rates/convert?from=EUR&to=USD&amountCents=10000&asOf=2024-06-15', headers: ctx.headers });
++    assert.equal(newer.json().rateMicros, 1100000);
++    assert.equal(newer.json().rateAsOf, '2024-06-05');
++    const reverse = await ctx.app.inject({ method: 'GET', url: '/exchange-rates/convert?from=USD&to=EUR&amountCents=11000&asOf=2024-06-15', headers: ctx.headers });
++    assert.equal(reverse.json().rateMicros, 909091);
++    assert.equal(reverse.json().rateAsOf, '2024-06-05');
++    await createExchangeRate(ctx, { base: 'USD', quote: 'EUR', rateMicros: 900000, asOf: '2024-06-05' });
++    const tie = await ctx.app.inject({ method: 'GET', url: '/exchange-rates/convert?from=USD&to=EUR&amountCents=10000&asOf=2024-06-15', headers: ctx.headers });
++    assert.equal(tie.json().rateMicros, 900000);
++    const tieInverse = await ctx.app.inject({ method: 'GET', url: '/exchange-rates/convert?from=EUR&to=USD&amountCents=10000&asOf=2024-06-15', headers: ctx.headers });
++    assert.equal(tieInverse.json().rateMicros, 1100000);
+   });
+ 
+   it('refuses a second rate for the same pair and day and a pair with equal currencies', async () => {
+diff --git a/test/modules/recurring-rules.test.ts b/test/modules/recurring-rules.test.ts
+index 774bbb0..bcedd77 100644
+--- a/test/modules/recurring-rules.test.ts
++++ b/test/modules/recurring-rules.test.ts
+@@ -1,3 +1,4 @@
++import { nextOccurrence } from '../../src/modules/recurring-rules/cadence.js';
+ import assert from 'node:assert/strict';
+ import { afterEach, beforeEach, describe, it } from 'node:test';
+ import { createAccount, createRecurringRule, createTestApp, sampleRecurringRule, type TestContext } from '../helpers.js';
+@@ -147,4 +148,44 @@ describe('recurring-rules routes', () => {
+     const entries = await ctx.app.inject({ method: 'GET', url: `/entries?accountId=${account.id}`, headers: ctx.headers });
+     assert.deepEqual(entries.json().data.map((row: { occurredAt: string }) => row.occurredAt), ['2024-02-29', '2024-01-31']);
+   });
++
++  async function runDates(nextRunOn: string, asOf: string): Promise<{ dates: string[]; ruleId: string }> {
++    const account = await createAccount(ctx);
++    const rule = await createRecurringRule(ctx, { accountId: account.id, cadence: 'monthly', nextRunOn });
++    const run = await ctx.app.inject({ method: 'POST', url: '/recurring-rules/run-due?asOf=' + asOf, headers: ctx.headers });
++    assert.equal(run.statusCode, 200);
++    const entries = await ctx.app.inject({ method: 'GET', url: `/entries?accountId=${account.id}&limit=100`, headers: ctx.headers });
++    return { dates: entries.json().data.map((row: { occurredAt: string }) => row.occurredAt).sort(), ruleId: rule.id };
++  }
++
++  it('keeps the start day of the month and returns to it after a short month', async () => {
++    const { dates } = await runDates('2024-01-31', '2024-06-30');
++    assert.deepEqual(dates, ['2024-01-31', '2024-02-29', '2024-03-31', '2024-04-30', '2024-05-31', '2024-06-30']);
++  });
++
++  it('keeps a start on the 30th and a start on 29 February', async () => {
++    assert.deepEqual((await runDates('2024-01-30', '2024-04-30')).dates, ['2024-01-30', '2024-02-29', '2024-03-30', '2024-04-30']);
++    assert.deepEqual((await runDates('2024-02-29', '2024-05-31')).dates, ['2024-02-29', '2024-03-29', '2024-04-29', '2024-05-29']);
++  });
++
++  it('re-anchors on the day of a changed nextRunOn and does not expose the anchor', async () => {
++    const account = await createAccount(ctx);
++    const rule = await createRecurringRule(ctx, { accountId: account.id, cadence: 'monthly', nextRunOn: '2024-01-31' });
++    const patch = await ctx.app.inject({ method: 'PATCH', url: `/recurring-rules/${rule.id}`, headers: ctx.headers, payload: { nextRunOn: '2024-02-29' } });
++    assert.equal(patch.statusCode, 200);
++    assert.equal(JSON.stringify(patch.json()).includes('anchor'), false);
++    const other = await ctx.app.inject({ method: 'PATCH', url: `/recurring-rules/${rule.id}`, headers: ctx.headers, payload: { memo: 'x' } });
++    assert.equal(other.statusCode, 200);
++    await ctx.app.inject({ method: 'POST', url: `/recurring-rules/${rule.id}/run?asOf=2024-04-30`, headers: ctx.headers });
++    const entries = await ctx.app.inject({ method: 'GET', url: `/entries?accountId=${account.id}`, headers: ctx.headers });
++    assert.deepEqual(entries.json().data.map((row: { occurredAt: string }) => row.occurredAt).sort(), ['2024-02-29', '2024-03-29', '2024-04-29']);
++  });
++
++  it('leaves daily and weekly cadences unchanged', () => {
++    assert.equal(nextOccurrence('2024-02-28', 'daily'), '2024-02-29');
++    assert.equal(nextOccurrence('2024-02-28', 'weekly'), '2024-03-06');
++    assert.equal(nextOccurrence('2024-02-29', 'monthly', 31), '2024-03-31');
++    assert.equal(nextOccurrence('2024-03-31', 'monthly', 31), '2024-04-30');
++    assert.equal(nextOccurrence('2024-12-15', 'monthly'), '2025-01-15');
++  });
+ });
+diff --git a/test/report/cli.test.ts b/test/report/cli.test.ts
+index 2646184..3ab6ff0 100644
+--- a/test/report/cli.test.ts
++++ b/test/report/cli.test.ts
+@@ -103,6 +103,7 @@ describe('report cli', () => {
+   it('prints help and exits 0', async () => {
+     const { io, out } = capture();
+     assert.equal(await runCli(['--help'], io), 0);
++    assert.match(out.join(''), /--currency <code>.*Cashflow: convert every entry/);
+     assert.match(out.join(''), /^Usage: ledger-report/);
+   });
+ 
+diff --git a/test/report/finance.test.ts b/test/report/finance.test.ts
+index ea11b87..f1944bd 100644
+--- a/test/report/finance.test.ts
++++ b/test/report/finance.test.ts
+@@ -2,7 +2,9 @@ import assert from 'node:assert/strict';
+ import { afterEach, beforeEach, describe, it } from 'node:test';
+ import { agingBucket, budgetVsActual, budgetWindow, cashflow, counterpartyBalances, invoiceAging } from '../../src/report/finance-queries.js';
+ import { buildReport, parseArgs, renderReport } from '../../src/report/index.js';
+-import { createAccount, createBudget, createCategory, createCounterparty, createEntry, createInvoice, createPayment, createTestApp, createTransfer, type TestContext } from '../helpers.js';
++import { runCli } from '../../src/report/cli.js';
++import type { DatabaseSync } from 'node:sqlite';
++import { createAccount, createBudget, createCategory, createCounterparty, createEntry, createExchangeRate, createInvoice, createPayment, createTestApp, createTransfer, type TestContext } from '../helpers.js';
+ 
+ describe('finance reports', () => {
+   let ctx: TestContext;
+@@ -70,6 +72,65 @@ describe('finance reports', () => {
+     assert.deepEqual(budgetWindow('2024-01-15', 'quarterly', '2024-06-15'), { from: '2024-04-15', to: '2024-07-14' });
+   });
+ 
++  /** A handle runCli may "close" without closing the shared test database. */
++  function borrowed(): DatabaseSync {
++    return { prepare: (sql: string) => ctx.db.prepare(sql), close: () => undefined } as unknown as DatabaseSync;
++  }
++
++  async function runReport(argv: string[]): Promise<{ code: number; out: string; err: string }> {
++    let out = '';
++    let err = '';
++    const code = await runCli(argv, { stdout: (t) => (out += t), stderr: (t) => (err += t), openDatabase: borrowed, clock: ctx.clock });
++    return { code, out, err };
++  }
++
++  it('converts each entry into the budget currency at the rate of its own day, in usage and in the report', async () => {
++    const travel = await createCategory(ctx, { name: 'Travel', kind: 'expense' });
++    const usd = await createAccount(ctx, { name: 'Dollars', currency: 'USD' });
++    const eur = await createAccount(ctx, { name: 'Euros', currency: 'EUR' });
++    const budget = await createBudget(ctx, { categoryId: travel.id, amountCents: 100000, currency: 'EUR', period: 'monthly', startsOn: '2024-06-01' });
++    await createExchangeRate(ctx, { base: 'USD', quote: 'EUR', rateMicros: 900000, asOf: '2024-06-01' });
++    await createExchangeRate(ctx, { base: 'USD', quote: 'EUR', rateMicros: 1000000, asOf: '2024-06-10' });
++    await createEntry(ctx, { accountId: usd.id, category: 'Travel', amountCents: -20000, occurredAt: '2024-06-05' });
++    await createEntry(ctx, { accountId: usd.id, category: 'Travel', amountCents: -20000, occurredAt: '2024-06-12' });
++    await createEntry(ctx, { accountId: eur.id, category: 'Travel', amountCents: -1000, occurredAt: '2024-06-12' });
++    await createEntry(ctx, { accountId: usd.id, category: 'Travel', amountCents: 5000, occurredAt: '2024-06-12' });
++
++    const usage = await ctx.app.inject({ method: 'GET', url: `/budgets/${budget.id}/usage?asOf=2024-06-15`, headers: ctx.headers });
++    assert.equal(usage.statusCode, 200);
++    assert.equal(usage.json().spentCents, 18000 + 20000 + 1000);
++    const [row] = budgetVsActual(ctx.db, '2024-06-15');
++    assert.equal(row?.spentCents, usage.json().spentCents);
++    assert.equal(row?.remainingCents, usage.json().remainingCents);
++    assert.equal(row?.ratio, usage.json().ratio);
++  });
++
++  it('serves a budget conversion from a stored inverse rate', async () => {
++    const travel = await createCategory(ctx, { name: 'Travel', kind: 'expense' });
++    const usd = await createAccount(ctx, { currency: 'USD' });
++    await createBudget(ctx, { categoryId: travel.id, currency: 'EUR', period: 'monthly', startsOn: '2024-06-01' });
++    await createExchangeRate(ctx, { base: 'EUR', quote: 'USD', rateMicros: 1250000, asOf: '2024-06-01' });
++    await createEntry(ctx, { accountId: usd.id, category: 'Travel', amountCents: -20000, occurredAt: '2024-06-05' });
++    assert.equal(budgetVsActual(ctx.db, '2024-06-15')[0]?.spentCents, 16000);
++  });
++
++  it('fails with exchange_rate_missing (422) in usage and with a report failure when no rate serves', async () => {
++    const travel = await createCategory(ctx, { name: 'Travel', kind: 'expense' });
++    const usd = await createAccount(ctx, { currency: 'USD' });
++    const budget = await createBudget(ctx, { categoryId: travel.id, currency: 'EUR', period: 'monthly', startsOn: '2024-06-01' });
++    await createExchangeRate(ctx, { base: 'USD', quote: 'EUR', rateMicros: 900000, asOf: '2024-06-10' });
++    await createEntry(ctx, { accountId: usd.id, category: 'Travel', amountCents: -20000, occurredAt: '2024-06-05' });
++
++    const usage = await ctx.app.inject({ method: 'GET', url: `/budgets/${budget.id}/usage?asOf=2024-06-15`, headers: ctx.headers });
++    assert.equal(usage.statusCode, 422);
++    assert.deepEqual(usage.json(), {
++      error: { code: 'exchange_rate_missing', message: 'exchange rate USD/EUR missing for 2024-06-05', details: { from: 'USD', to: 'EUR', asOf: '2024-06-05' } },
++    });
++    const result = await runReport(['budgets', '--as-of', '2024-06-15']);
++    assert.equal(result.code, 1);
++    assert.equal(result.err, 'Report failed: exchange rate USD/EUR missing for 2024-06-05\n');
++  });
++
+   it('reports cash flow per month with transfers kept apart', async () => {
+     const checking = await createAccount(ctx, { name: 'Checking' });
+     const savings = await createAccount(ctx, { name: 'Savings' });
+@@ -87,6 +148,47 @@ describe('finance reports', () => {
+     assert.equal(june[0]?.closingCents, 480000);
+   });
+ 
++  async function mixedLedger(): Promise<void> {
++    const usd = await createAccount(ctx, { name: 'Dollars', currency: 'USD' });
++    const eur = await createAccount(ctx, { name: 'Euros', currency: 'EUR' });
++    await createExchangeRate(ctx, { base: 'USD', quote: 'EUR', rateMicros: 900000, asOf: '2024-04-01' });
++    await createExchangeRate(ctx, { base: 'EUR', quote: 'USD', rateMicros: 1200000, asOf: '2024-06-01' });
++    await createEntry(ctx, { accountId: usd.id, category: 'salary', amountCents: 100000, occurredAt: '2024-04-10' });
++    await createEntry(ctx, { accountId: eur.id, category: 'salary', amountCents: 50000, occurredAt: '2024-05-02' });
++    await createEntry(ctx, { accountId: usd.id, category: 'salary', amountCents: 10000, occurredAt: '2024-06-02' });
++    await createEntry(ctx, { accountId: eur.id, category: 'rent', amountCents: -2000, occurredAt: '2024-06-03' });
++    await createEntry(ctx, { accountId: usd.id, category: 'transfer', amountCents: -5000, occurredAt: '2024-06-04' });
++    await createEntry(ctx, { accountId: eur.id, category: 'transfer', amountCents: 4500, occurredAt: '2024-06-04' });
++  }
++
++  it('converts every cash flow entry, the opening balance and transfers included, at the rate of its own day', async () => {
++    await mixedLedger();
++    const rows = cashflow(ctx.db, { from: '2024-06' }, 'EUR');
++    assert.deepEqual(rows, [{ month: '2024-06', inflowCents: 8333, outflowCents: 2000, transfersCents: 4333, netCents: 6666, closingCents: 146666 }]);
++    const result = await runReport(['cashflow', '--from', '2024-06', '--currency', 'EUR', '--format', 'json']);
++    assert.equal(result.code, 0, result.err);
++    assert.equal(JSON.parse(result.out).rows[0].closingCents, 146666);
++  });
++
++  it('refuses a cash flow over mixed currencies without --currency', async () => {
++    await mixedLedger();
++    const result = await runReport(['cashflow']);
++    assert.equal(result.code, 1);
++    assert.equal(result.err, 'Report failed: mixed currencies (EUR, USD): pass --currency ...\n');
++    const onlyApril = cashflow(ctx.db, { from: '2024-04', to: '2024-04' });
++    assert.equal(onlyApril[0]?.netCents, 100000);
++  });
++
++  it('fails a cash flow conversion when no rate serves an entry day', async () => {
++    const usd = await createAccount(ctx, { currency: 'USD' });
++    await createExchangeRate(ctx, { base: 'USD', quote: 'EUR', rateMicros: 900000, asOf: '2024-06-01' });
++    await createEntry(ctx, { accountId: usd.id, category: 'salary', amountCents: 1000, occurredAt: '2024-05-20' });
++    const result = await runReport(['cashflow', '--currency', 'EUR']);
++    assert.equal(result.code, 1);
++    assert.equal(result.err, 'Report failed: exchange rate USD/EUR missing for 2024-05-20\n');
++    assert.equal(cashflow(ctx.db, {}, 'USD')[0]?.netCents, 1000);
++  });
++
+   it('ranks counterparties by what they still owe', async () => {
+     const acme = await createCounterparty(ctx, { name: 'Acme' });
+     const bob = await createCounterparty(ctx, { name: 'Bob', kind: 'person' });
